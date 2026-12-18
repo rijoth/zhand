@@ -125,6 +125,15 @@ fn sessionInfoJ(io: Io, a: Allocator, dir: []const u8) J {
         JS.put(a, &o, "cwd", if (i.cwd()) |c| JS.str(c) else .null) catch {};
         JS.putStr(a, &o, "created", JS.string(i.data, "created") orelse "") catch {};
         JS.putBool(a, &o, "interactive", i.interactive()) catch {};
+        JS.putBool(a, &o, "pinned", JS.truthy(JS.get(i.data, "pinned") orelse .null)) catch {};
+        JS.putBool(a, &o, "archived", JS.truthy(JS.get(i.data, "archived") orelse .null)) catch {};
+    } else {
+        JS.putStr(a, &o, "title", "") catch {};
+        JS.putNull(a, &o, "cwd") catch {};
+        JS.putStr(a, &o, "created", "") catch {};
+        JS.putBool(a, &o, "interactive", false) catch {};
+        JS.putBool(a, &o, "pinned", false) catch {};
+        JS.putBool(a, &o, "archived", false) catch {};
     }
     JS.put(a, &o, "status", JS.get(meta, "status") orelse JS.str("unknown")) catch {};
     JS.putInt(a, &o, "turns", JS.intField(meta, "turn")) catch {};
@@ -141,18 +150,48 @@ fn listSessions(io: Io, a: Allocator, params: J) J {
         if (JS.string(params, "cursor")) |c| break :blk std.fmt.parseInt(usize, c, 10) catch 0;
         break :blk 0;
     };
-    const all = session.allSessions(io, a) catch &.{};
-    var arr = JS.arr(a);
-    var i = cursor;
-    var count: usize = 0;
-    while (i < all.len and count < limit) : (i += 1) {
-        const d = all[i].path;
-        arr.array.append(sessionInfoJ(io, a, d)) catch {};
-        count += 1;
+    const q = std.mem.trim(u8, JS.string(params, "q") orelse JS.string(params, "search") orelse "", " \t\r\n");
+    const cwd_filter = JS.string(params, "cwd") orelse "";
+    const status_filter = JS.string(params, "status") orelse "";
+    const pinned_filter: ?bool = if (JS.get(params, "pinned")) |v| (if (v == .bool) v.bool else null) else null;
+    const archived_filter: ?bool = if (JS.get(params, "archived")) |v| (if (v == .bool) v.bool else null) else null;
+    const dirs = session.sessionDirs(io, a) catch &.{};
+    var matched: std.ArrayList(session.SessionInfo) = .empty;
+    defer matched.deinit(a);
+    for (dirs) |d| {
+        const info = (session.info(io, a, d) catch continue) orelse continue;
+        if (cwd_filter.len != 0 and !std.mem.eql(u8, info.cwd() orelse "", cwd_filter)) continue;
+        if (status_filter.len != 0 and !std.mem.eql(u8, JS.string(info.meta, "status") orelse "unknown", status_filter)) continue;
+        if (pinned_filter) |pf| if (JS.truthy(JS.get(info.data, "pinned") orelse .null) != pf) continue;
+        if (archived_filter) |af| if (JS.truthy(JS.get(info.data, "archived") orelse .null) != af) continue;
+        if (q.len != 0) {
+            const hay_id = std.mem.indexOf(u8, std.ascii.allocLowerString(a, info.id) catch info.id, std.ascii.allocLowerString(a, q) catch q) != null;
+            const ltitle = std.ascii.allocLowerString(a, info.title) catch info.title;
+            const lq = std.ascii.allocLowerString(a, q) catch q;
+            const hay_title = std.mem.indexOf(u8, ltitle, lq) != null;
+            const lcwd = std.ascii.allocLowerString(a, info.cwd() orelse "") catch "";
+            const hay_cwd = std.mem.indexOf(u8, lcwd, lq) != null;
+            if (!(hay_id or hay_title or hay_cwd)) continue;
+        }
+        matched.append(a, info) catch {};
     }
+    std.mem.sort(session.SessionInfo, matched.items, {}, struct {
+        fn less(_: void, x: session.SessionInfo, y: session.SessionInfo) bool {
+            if (x.updated != y.updated) return x.updated > y.updated;
+            return std.mem.lessThan(u8, x.id, y.id);
+        }
+    }.less);
+    const total = matched.items.len;
+    const start = @min(cursor, total);
+    const end = @min(start + limit, total);
+    var arr = JS.arr(a);
+    for (matched.items[start..end]) |si| arr.array.append(sessionInfoJ(io, a, si.path)) catch {};
     var o = JS.obj();
     JS.put(a, &o, "sessions", arr) catch {};
-    if (i < all.len) JS.putStr(a, &o, "next_cursor", std.fmt.allocPrint(a, "{d}", .{i}) catch "") catch {} else JS.putNull(a, &o, "next_cursor") catch {};
+    JS.putInt(a, &o, "total", @intCast(total)) catch {};
+    JS.putInt(a, &o, "limit", @intCast(limit)) catch {};
+    if (end < total) JS.putStr(a, &o, "next_cursor", std.fmt.allocPrint(a, "{d}", .{end}) catch "") catch {} else JS.putNull(a, &o, "next_cursor") catch {};
+    if (q.len != 0) JS.putStr(a, &o, "query", q) catch {};
     return o;
 }
 
@@ -300,6 +339,76 @@ fn dispatchSession(io: Io, a: Allocator, method: []const u8, params: J) CallResu
         }
     }
     if (std.mem.eql(u8, method, "session.list")) return ok(listSessions(io, a, params));
+    if (std.mem.eql(u8, method, "session.search")) {
+        const q = std.mem.trim(u8, JS.string(params, "q") orelse JS.string(params, "search") orelse "", " \t\r\n");
+        if (q.len == 0) return errFmt(a, -32602, "session.search needs q", .{});
+        return ok(listSessions(io, a, params));
+    }
+    if (std.mem.eql(u8, method, "session.update")) {
+        const id = JS.string(params, "id") orelse return errFmt(a, -32602, "session.update needs id", .{});
+        const dir = resolveSession(io, a, id) orelse return errFmt(a, -32004, "session not found", .{});
+        const path = std.fs.path.join(a, &.{ dir, "session.json" }) catch return errFmt(a, -32603, "out of memory", .{});
+        var data = fsutil.readJson(io, a, path) orelse return errFmt(a, -32603, "session metadata is unreadable", .{});
+        if (data != .object) return errFmt(a, -32603, "session metadata is not an object", .{});
+        var changed = JS.arr(a);
+        if (JS.get(params, "title")) |v| {
+            if (v == .string) {
+                const title = providers.utf8Take(std.mem.trim(u8, v.string, " \t\r\n"), 200);
+                JS.putStr(a, &data, "title", title) catch {};
+                changed.array.append(JS.str("title")) catch {};
+            } else if (v == .null) {
+                _ = data.object.orderedRemove("title");
+                changed.array.append(JS.str("title")) catch {};
+            } else return errFmt(a, -32602, "session.update title must be a string or null", .{});
+        }
+        for ([_][]const u8{ "pinned", "archived" }) |key| {
+            if (JS.get(params, key)) |v| {
+                if (v != .bool) return errFmt(a, -32602, "session.update {s} must be a boolean", .{key});
+                JS.putBool(a, &data, key, v.bool) catch {};
+                changed.array.append(JS.str(key)) catch {};
+            }
+        }
+        if (JS.get(params, "config")) |cv| {
+            if (cv != .object) return errFmt(a, -32602, "session.update config must be an object", .{});
+            const cfg_path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return errFmt(a, -32603, "out of memory", .{});
+            var cfg_j = fsutil.readJson(io, a, cfg_path) orelse JS.obj();
+            if (cfg_j != .object) cfg_j = JS.obj();
+            const allowed_keys = [_][]const u8{ "model", "reasoning_effort", "max_turns", "compaction", "progress_updates", "extended_tools", "mcp_tools", "sandbox_profile", "workspace_read_only", "context_window", "max_output_tokens", "request_extra" };
+            var touched = false;
+            var cit = cv.object.iterator();
+            while (cit.next()) |e| {
+                var ok_key = false;
+                for (allowed_keys) |k| if (std.mem.eql(u8, k, e.key_ptr.*)) {
+                    ok_key = true;
+                };
+                if (!ok_key) return errFmt(a, -32602, "that config key cannot be changed through API v1", .{});
+                if (e.value_ptr.* == .null) _ = cfg_j.object.orderedRemove(e.key_ptr.*) else JS.put(a, &cfg_j, e.key_ptr.*, e.value_ptr.*) catch {};
+                touched = true;
+            }
+            if (touched) {
+                fsutil.atomicWriteJson(io, a, cfg_path, cfg_j, null) catch return errFmt(a, -32603, "could not save session config", .{});
+                changed.array.append(JS.str("config")) catch {};
+            }
+        }
+        if (changed.array.items.len == 0) return errFmt(a, -32602, "session.update needs title, pinned, archived, or config", .{});
+        fsutil.atomicWriteJson(io, a, path, data, null) catch return errFmt(a, -32603, "could not save session metadata", .{});
+        const info = sessionInfoJ(io, a, dir);
+        var out = JS.clone(a, info) catch JS.obj();
+        JS.put(a, &out, "session", info) catch {};
+        JS.put(a, &out, "updated_fields", changed) catch {};
+        return ok(out);
+    }
+    if (std.mem.eql(u8, method, "session.delete")) {
+        const id = JS.string(params, "id") orelse return errFmt(a, -32602, "session.delete needs id", .{});
+        const dir = resolveSession(io, a, id) orelse return errFmt(a, -32004, "session not found", .{});
+        const sid = std.fs.path.basename(dir);
+        const trash = session.removeToTrash(io, a, dir, sid) catch |e| return errFmt(a, -32603, "could not delete session: {s}", .{@errorName(e)});
+        var o = JS.obj();
+        JS.putBool(a, &o, "deleted", true) catch {};
+        JS.putStr(a, &o, "id", sid) catch {};
+        JS.putStr(a, &o, "trash", trash) catch {};
+        return ok(o);
+    }
     if (std.mem.eql(u8, method, "session.get")) {
         const id = JS.string(params, "id") orelse return errFmt(a, -32602, "session.get needs id", .{});
         const dir = resolveSession(io, a, id) orelse return errFmt(a, -32004, "session not found", .{});
@@ -544,8 +653,20 @@ fn approvalDecisionFromString(s: []const u8) ?permissions.ApprovalState {
 fn dispatchApproval(io: Io, a: Allocator, method: []const u8, params: J) CallResult {
     if (std.mem.eql(u8, method, "approval.list")) {
         const list = permissions.listApprovals(io, a, JS.string(params, "session") orelse "", JS.string(params, "status") orelse "");
+        const limit_i = JS.intField(params, "limit");
+        const limit: usize = if (limit_i > 0) @intCast(@min(limit_i, 200)) else 100;
+        const cursor: usize = blk: {
+            if (JS.string(params, "cursor")) |c| break :blk std.fmt.parseInt(usize, c, 10) catch 0;
+            break :blk 0;
+        };
+        const total = list.len;
+        const start = @min(cursor, total);
+        const end = @min(start + limit, total);
         var o = JS.obj();
-        JS.put(a, &o, "approvals", permissions.approvalsListJ(a, list)) catch {};
+        JS.put(a, &o, "approvals", permissions.approvalsListJ(a, list[start..end])) catch {};
+        JS.putInt(a, &o, "total", @intCast(total)) catch {};
+        JS.putInt(a, &o, "limit", @intCast(limit)) catch {};
+        if (end < total) JS.putStr(a, &o, "next_cursor", std.fmt.allocPrint(a, "{d}", .{end}) catch "") catch {} else JS.putNull(a, &o, "next_cursor") catch {};
         return ok(o);
     }
     if (std.mem.eql(u8, method, "approval.get")) {

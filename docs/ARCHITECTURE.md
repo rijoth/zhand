@@ -28,18 +28,19 @@
   policy, orphan process/worktree cleanup audit, evidence-preserving GC; `race.zig` Git-worktree or bounded copy-fallback
   racers, validation, multi-judge/tie/objective policy v2, journaled apply/rollback/recovery, evidence-preserving GC;
   `workflow.zig` trusted v1 JSON runner with journal/resume; `sdk.zig`
-  Zig SDK + stdio JSON-RPC; `a2a.zig` A2A card/task store; `adapters.zig` signed webhook verification/replay;
+  Zig SDK + stdio JSON-RPC; `a2a.zig` A2A card/task store, tenant policies/quotas, bounded task event/artifact support; `adapters.zig` signed webhook verification/replay;
   `cmd_ext.zig` experimental CLI commands; `c_api.zig` optional C ABI over the SDK.
 - **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` (raw-mode line editor and filtered `/` command menu with Tab
-  completion), `web.zig` + embedded assets under `src/web/` (API v1, resumable SSE, A2A/webhook routes gated off by
-  default).
+  completion), `web.zig` + `web_journal.zig` + embedded assets under `src/web/` (API v1, durable bounded resumable SSE
+  journal, structured audit/rate limits, A2A/webhook routes gated off by default).
 
 ## Ownership and lifetimes
 
 JSON trees and request/response documents are allocated from an explicit `std.mem.Allocator` (usually a per-request or
 per-agent arena). The agent owns its transcript/meta/config JSON; long-lived file state is written atomically and
-re-read rather than shared by pointer. Shared web-hub event strings and session pid maps use `std.heap.c_allocator`
-and are guarded by `std.Io.Mutex`; each connection task owns a private arena that is freed when the task returns.
+re-read rather than shared by pointer. Shared web-hub session pid maps use `std.heap.c_allocator` and `std.Io.Mutex`;
+the bounded SSE journal/audit log and rate limiter own c-allocator state (journal/audit persisted under
+`$FREEHAND_HOME/web`, files 0600, directory 0700), and each connection task owns a private arena freed on return.
 
 ## Effects, deadlines, cancellation
 
@@ -116,8 +117,13 @@ and are guarded by `std.Io.Mutex`; each connection task owns a private arena tha
   `sandbox_profile` (`workspace_write`, `read_only`, `strict`) uses Linux Landlock filesystems + TCP/socket seccomp
   denial + rlimits via hidden `_sandbox_exec`, failing closed if unavailable; other platforms fail closed.
 - Phase 8-10 routes/commands/tools are feature-gated (config keys or `TOKENCODE_*`); API v1 requires `--api-v1`, A2A
-  requires `--a2a`, webhooks require `--webhooks` plus a configured HMAC secret. A2A is behind the same loopback web
-  token/cookie/Bearer auth and Host/Origin checks; its task store enforces owner isolation.
+  requires `--a2a`, webhooks require `--webhooks` plus a configured HMAC secret. API v1 requires the local loopback
+  token/cookie/Bearer with Host/Origin/JSON checks, fixed-window rate limiting, bounded headers/bodies, and writes only
+  structured non-secret audit metadata (no headers/query/body/tokens). A2A accepts the local token plus optional
+  configured multi-tenant bearer tokens mapped to isolated owners with per-tenant task/concurrency/rate/request/file
+  quotas; tenant tokens cannot access API v1. A2A file parts and output artifacts are MIME/size/count bounded and
+  path-confined to the canonical workspace; push notifications are explicitly disabled while streaming/resubscribe is
+  incremental from a bounded per-task event log.
 - Typed tools and race/agent workspaces confine paths to canonical capability roots and reject traversal/symlink escape;
   agent/race/apply operations acquire exclusive workspace/target leases and roll back failed applies with safeguard
   backups (including file modes); copy-fallback manifests reject symlinks/special files/oversized trees. Agent worktree

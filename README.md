@@ -118,8 +118,8 @@ Enable with trusted config keys in `$FREEHAND_HOME/config.json` or environment v
 | Bounded multi-agent runtime | `agents_enabled` / `TOKENCODE_AGENTS` | Trusted definitions (`agent_definitions` settings), isolated workspaces/write leases, managed Git worktrees, inherited depth/tool/permission caps, hierarchical budgets, bounded mailboxes, cancellation cascade, sidecar recovery with explicit `ResumePolicy` (interrupted children never auto-run), identity-checked orphan process/worktree cleanup with audit, and evidence-preserving GC (unknown directories never deleted); bounded concurrent worker slots (`max_active`, provider/tool limits, reserved interactive capacity, root fairness); optional nested `spawn_agent` model tool with real-turn budget rollup. |
 | Race engine | `race_enabled` / `TOKENCODE_RACE` | `tokencode race start ...`, TUI `/race`, API v1; isolated Git worktrees or bounded non-Git copy-fallback workspaces (manifest/mode checks, symlink/special/oversize rejection), bounded concurrent racers/validation checks (`racer_concurrency`, `validation_concurrency`), objective checks, multi-judge agreement/tie policies/objective weighting (`POLICY_VERSION` v2), blind judge JSON/repair/abstain, journaled explicit `race apply ID --yes` with failure/crash recovery and rollback safeguards, evidence-preserving `race gc`; never auto-applies. |
 | OS sandbox adapter | `sandbox_profile` (`legacy_compat`, `workspace_write`, `read_only`, `strict`) | Linux Landlock filesystem rules + TCP/socket denial + rlimits through `_sandbox_exec`, fail-closed; default remains explicitly unsandboxed `legacy_compat`. |
-| HTTP API v1 + resumable SSE | `--api-v1` or `api_v1` / `TOKENCODE_API_V1` | Envelope `{ok,result|error}`; sessions/messages with idempotency keys, SSE cursor/resync, agents/race/workflows/RPC routes, health/capabilities/sandbox. |
-| A2A adapter | `--a2a` or `a2a_enabled` / `TOKENCODE_A2A` | Agent Card at `/.well-known/agent-card.json`; JSON-RPC `/a2a`: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`; local web-token tenant boundary. |
+| HTTP API v1 + resumable SSE | `--api-v1` or `api_v1` / `TOKENCODE_API_V1` | Envelope `{ok,result|error}`; session CRUD/PATCH/search/pagination, messages with idempotency keys, paginated approvals/resolve/cancel, agents/race/workflows/RPC/audit routes, health/capabilities/sandbox. Durable bounded SSE journal (`$FREEHAND_HOME/web/events.jsonl`; `web_sse_retention`/`web_sse_journal_bytes`) resumes across restarts with cursor/resync. Bounded body/header limits, local v1 rate limiting (`api_rate_limit`), and structured bounded audit JSONL (`$FREEHAND_HOME/web/audit.jsonl`, `GET /api/v1/audit`) exclude tokens/headers/bodies/query. |
+| A2A adapter | `--a2a` or `a2a_enabled` / `TOKENCODE_A2A` | Agent Card at `/.well-known/agent-card.json`; JSON-RPC `/a2a`: `message/send`, incremental `message/stream` (live status/artifact events), `tasks/get`, `tasks/cancel`, SSE `tasks/subscribe`/`tasks/resubscribe`; push notifications explicitly unsupported. Strict text + bounded file parts (`file://` confined to workspace, inline base64, MIME/size/part limits) and workspace-confined output file artifacts. Optional multi-tenant bearer mapping (`a2a_tenants` / `TOKENCODE_A2A_TENANTS`) with owner isolation and per-tenant task/concurrency/request/rate/file quotas; local web token remains the `local` tenant. |
 | Zig SDK / stdio JSON-RPC / C ABI | `sdk` / `_jsonrpc` command; Zig module `tokencode` | `src/sdk.zig`; concurrent bounded stdio request handling with backpressure, `notifications/cancelled`/`$/cancelRequest`, graceful shutdown drain/cancel; optional C static/shared libraries and header installed under `zig-out/lib/libtokencode.{a,so}` / `zig-out/include/tokencode.h`. |
 | Workflows + signed webhooks | `workflows_enabled` / `TOKENCODE_WORKFLOWS`; `--webhooks` or `webhooks_enabled` / `TOKENCODE_WEBHOOKS` | Versioned trusted JSON workflows (agent, parallel, branch, retry, caps, journal, resume); generic team webhook adapter with HMAC-SHA256, timestamp window, replay protection, and rate limiting (`webhook_secret` / `TOKENCODE_WEBHOOK_SECRET`). |
 
@@ -171,7 +171,7 @@ src/hooks.zig, shellenv.zig      lifecycle hooks, subprocess env policy
 src/process.zig                  polling wait/timeout/process-group cleanup
 src/cli.zig, commands.zig, tui.zig, runargs.zig, suggestions.zig, cliargs.zig
 src/features.zig, scheduler.zig, permissions.zig, tools.zig, sandbox.zig, gitutil.zig, agents.zig, race.zig, workflow.zig, sdk.zig, a2a.zig, adapters.zig, cmd_ext.zig, c_api.zig
-src/web.zig, workbench.zig, terminals.zig, snapshots.zig, web_assets.zig, src/web/*
+src/web.zig, web_journal.zig, workbench.zig, terminals.zig, snapshots.zig, web_assets.zig, src/web/*
 include/tokencode.h                optional C ABI header
 tests/integration.zig, tests/conformance.zig, tests/web.zig, tests/extensions.zig
 src/tests.zig                    unit tests (compiled only in test builds)
@@ -198,4 +198,9 @@ docs/ARCHITECTURE.md, docs/PARITY.md
   by FreeHand/TokenCode.
 - The web server binds 127.0.0.1 only and requires the per-process token (cookie or bearer) plus matching Host/Origin and
   JSON Content-Type for changing requests. API v1, A2A, and webhooks are additional opt-in flags; when off their routes
-  return 404 and are not advertised.
+  return 404 and are not advertised. A2A may additionally accept configured tenant bearer tokens, but those never grant
+  API v1 or legacy web access. The SSE journal and structured audit log live under a 0700 `$FREEHAND_HOME/web` directory
+  with 0600 files; they record event payloads/request metadata only (no auth headers, tokens, query strings, request
+  bodies, or credential values), are bounded by event/byte limits, and audit/tenant rate-limit checks fail closed.
+  Request heads are capped at 32 KiB and bodies by `web_body_max_bytes` (default 8 MiB); duplicate Content-Length and
+  chunked encoding are rejected.

@@ -38,6 +38,7 @@ pub const snapshots = @import("snapshots.zig");
 pub const workbench = @import("workbench.zig");
 pub const terminals = @import("terminals.zig");
 pub const web = @import("web.zig");
+pub const web_journal = @import("web_journal.zig");
 pub const cliargs = @import("cliargs.zig");
 pub const features = @import("features.zig");
 pub const tools = @import("tools.zig");
@@ -89,6 +90,7 @@ test {
     _ = workflow;
     _ = sdk;
     _ = a2a;
+    _ = web_journal;
     _ = adapters;
     _ = @import("c_api.zig");
 }

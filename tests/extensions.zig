@@ -1744,3 +1744,499 @@ test "race gc and agents cleanup/gc CLI preserve unknown directories and report 
     try std.testing.expect(tk.fsutil.exists(io, race_file));
     try std.testing.expect(tk.fsutil.exists(io, agent_file));
 }
+
+fn rawHttpGet(a: std.mem.Allocator, io: Io, port: u16, cookie: []const u8, path: []const u8) ![]u8 {
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", port);
+    var s = try addr.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    const raw = try std.fmt.allocPrint(a, "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: {s}\r\nConnection: close\r\n\r\n", .{ path, port, cookie });
+    var wbuf: [4096]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    try w.interface.writeAll(raw);
+    try w.interface.flush();
+    var rbuf: [4096]u8 = undefined;
+    var rd = s.reader(io, &rbuf);
+    var all: std.ArrayList(u8) = .empty;
+    defer all.deinit(a);
+    var tmp: [4096]u8 = undefined;
+    while (all.items.len < 300_000) {
+        const n = rd.interface.readSliceShort(&tmp) catch break;
+        if (n == 0) break;
+        try all.appendSlice(a, tmp[0..n]);
+    }
+    return all.toOwnedSlice(a);
+}
+
+test "API v1 durable SSE journal, lifecycle completeness, limits, audit, and approvals" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-v1-full-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-v1-full-work-{s}", .{rnd});
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    const cfg_path = try std.fs.path.join(a, &.{ home, "config.json" });
+    try tk.fsutil.writeFile(io, a, cfg_path, "{\"model\":\"fake-model\",\"web_sse_retention\":2,\"web_body_max_bytes\":1024,\"api_rate_limit\":0}\n", null);
+
+    // Seed three pending approvals for route/DTO/pagination coverage.
+    const apr_dir = try std.fs.path.join(a, &.{ home, "approvals" });
+    tk.fsutil.makePath(io, apr_dir);
+    const now = tk.core.now();
+    const apr_ids = [_][]const u8{ "apr-snap0001", "apr-snap0002", "apr-snap0003" };
+    for (apr_ids, 0..) |id, i| {
+        var rec = JS.obj();
+        try JS.putStr(a, &rec, "id", id);
+        try JS.putStr(a, &rec, "session", "sess-snap");
+        try JS.putStr(a, &rec, "agent", "default");
+        try JS.putStr(a, &rec, "tool", "bash");
+        try JS.putStr(a, &rec, "digest", "digest-placeholder");
+        try JS.putStr(a, &rec, "preview", "{\"command\":\"echo hi\"}");
+        try JS.putStr(a, &rec, "state", "pending");
+        try JS.putFloat(a, &rec, "created_at", now + @as(f64, @floatFromInt(i)) * 0.01);
+        try JS.putFloat(a, &rec, "expires_at", now + 60);
+        try JS.putNull(a, &rec, "decided_at");
+        try JS.putStr(a, &rec, "decided_by", "");
+        try JS.putStr(a, &rec, "reason", "");
+        const p = try std.fs.path.join(a, &.{ apr_dir, try std.fmt.allocPrint(a, "{s}.json", .{id}) });
+        try tk.fsutil.writeFile(io, a, p, JS.default(a, rec) catch "", 0o600);
+    }
+
+    var wsrv = try startWebServer(a, io, home, work, &.{"--api-v1"});
+    defer stopWebServer(io, &wsrv);
+    const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{wsrv.port});
+    const cookie = try cookieFor(a, wsrv.port, wsrv.token);
+    const cookie_h = [_]std.http.Header{.{ .name = "Cookie", .value = cookie }};
+    const post_headers = [_]std.http.Header{
+        .{ .name = "Cookie", .value = cookie },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "Origin", .value = base },
+    };
+    var r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/health", .{base}), &cookie_h, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+
+    // Stable session DTO and lifecycle: create, patch, get, list pagination, search, delete.
+    const create_body = try std.fmt.allocPrint(a, "{{\"cwd\":\"{s}\",\"interactive\":false}}", .{work});
+    r = try httpRequest(a, io, .POST, try std.fmt.allocPrint(a, "{s}/api/v1/sessions", .{base}), &post_headers, create_body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    var env_j = JS.parseMaybe(a, r.body).?;
+    try std.testing.expect(JS.truthy(JS.get(env_j, "ok").?));
+    const sid1 = try a.dupe(u8, JS.string(JS.get(env_j, "result").?, "id").?);
+    const sess1_url = try std.fmt.allocPrint(a, "{s}/api/v1/sessions/{s}", .{ base, sid1 });
+    r = try httpRequest(a, io, .PATCH, sess1_url, &post_headers, "{\"title\":\"Alpha Session\",\"pinned\":true}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    env_j = JS.parseMaybe(a, r.body).?;
+    const patched = JS.get(env_j, "result").?;
+    try std.testing.expectEqualStrings("Alpha Session", JS.string(patched, "title").?);
+    try std.testing.expect(JS.truthy(JS.get(patched, "pinned").?));
+    try std.testing.expectEqualStrings("Alpha Session", JS.string(JS.get(patched, "session").?, "title").?);
+    try std.testing.expectEqual(@as(usize, 2), JS.get(patched, "updated_fields").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 12), JS.get(patched, "session").?.object.count());
+    const sess_dto_keys = [_][]const u8{ "id", "title", "cwd", "created", "interactive", "pinned", "archived", "status", "turns", "input_tokens", "output_tokens", "cost_usd" };
+    for (sess_dto_keys) |k| try std.testing.expect(JS.get(JS.get(patched, "session").?, k) != null);
+    r = try httpRequest(a, io, .GET, sess1_url, &cookie_h, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    env_j = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqualStrings(sid1, JS.string(JS.get(JS.get(env_j, "result").?, "session").?, "id").?);
+    try std.testing.expectEqualStrings("Alpha Session", JS.string(JS.get(JS.get(env_j, "result").?, "state").?, "title").?);
+
+    r = try httpRequest(a, io, .POST, try std.fmt.allocPrint(a, "{s}/api/v1/sessions", .{base}), &post_headers, create_body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    env_j = JS.parseMaybe(a, r.body).?;
+    const sid2 = try a.dupe(u8, JS.string(JS.get(env_j, "result").?, "id").?);
+    try std.testing.expect(!std.mem.eql(u8, sid1, sid2));
+
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/sessions?limit=1", .{base}), &cookie_h, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    env_j = JS.parseMaybe(a, r.body).?;
+    var page1 = JS.get(env_j, "result").?;
+    try std.testing.expectEqual(@as(i64, 2), JS.intField(page1, "total"));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(page1, "sessions").?.array.items.len);
+    const next_cursor = try a.dupe(u8, JS.string(page1, "next_cursor").?);
+    const first_id = try a.dupe(u8, JS.string(JS.get(page1, "sessions").?.array.items[0], "id").?);
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/sessions?limit=1&cursor={s}", .{ base, next_cursor }), &cookie_h, null);
+    env_j = JS.parseMaybe(a, r.body).?;
+    page1 = JS.get(env_j, "result").?;
+    const second_id = JS.string(JS.get(page1, "sessions").?.array.items[0], "id").?;
+    try std.testing.expect(!std.mem.eql(u8, first_id, second_id));
+    try std.testing.expect(JS.get(page1, "next_cursor") == null or JS.get(page1, "next_cursor").? == .null);
+
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/sessions/search?q=Alpha%20Session", .{base}), &cookie_h, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    env_j = JS.parseMaybe(a, r.body).?;
+    const search_res = JS.get(env_j, "result").?;
+    try std.testing.expectEqual(@as(usize, 1), JS.get(search_res, "sessions").?.array.items.len);
+    try std.testing.expectEqualStrings(sid1, JS.string(JS.get(search_res, "sessions").?.array.items[0], "id").?);
+    // Case-insensitive metadata search also matches cwd/id fragments.
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/sessions?q=alpha&limit=10", .{base}), &cookie_h, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqual(@as(usize, 1), JS.get(JS.get(JS.parseMaybe(a, r.body).?, "result").?, "sessions").?.array.items.len);
+
+    const sess2_url = try std.fmt.allocPrint(a, "{s}/api/v1/sessions/{s}", .{ base, sid2 });
+    r = try httpRequest(a, io, .DELETE, sess2_url, &post_headers, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    env_j = JS.parseMaybe(a, r.body).?;
+    try std.testing.expect(JS.truthy(JS.get(JS.get(env_j, "result").?, "deleted").?));
+    const trash_path = try a.dupe(u8, JS.string(JS.get(env_j, "result").?, "trash").?);
+    try std.testing.expect(tk.fsutil.isDir(io, trash_path));
+    r = try httpRequest(a, io, .GET, sess2_url, &cookie_h, null);
+    try std.testing.expectEqual(@as(u16, 404), r.status);
+    try std.testing.expect(!JS.truthy(JS.get(JS.parseMaybe(a, r.body).?, "ok").?));
+
+    // Approval routes: stable DTO, pagination, PATCH decision, POST cancel, DELETE cancel.
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/approvals?limit=2", .{base}), &cookie_h, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    env_j = JS.parseMaybe(a, r.body).?;
+    const alist = JS.get(env_j, "result").?;
+    try std.testing.expectEqual(@as(i64, 3), JS.intField(alist, "total"));
+    try std.testing.expectEqual(@as(usize, 2), JS.get(alist, "approvals").?.array.items.len);
+    try std.testing.expect(JS.string(alist, "next_cursor") != null);
+    const ap0 = JS.get(alist, "approvals").?.array.items[0];
+    try std.testing.expectEqual(@as(usize, 12), ap0.object.count());
+    const apr_keys = [_][]const u8{ "id", "session", "agent", "tool", "digest", "preview", "state", "created_at", "expires_at", "decided_at", "decided_by", "reason" };
+    for (apr_keys) |k| try std.testing.expect(JS.get(ap0, k) != null);
+    r = try httpRequest(a, io, .PATCH, try std.fmt.allocPrint(a, "{s}/api/v1/approvals/apr-snap0001", .{base}), &post_headers, "{\"decision\":\"deny\",\"reason\":\"patch\"}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqualStrings("denied", JS.string(JS.get(JS.get(JS.parseMaybe(a, r.body).?, "result").?, "approval").?, "state").?);
+    r = try httpRequest(a, io, .POST, try std.fmt.allocPrint(a, "{s}/api/v1/approvals/apr-snap0002/cancel", .{base}), &post_headers, "{}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqualStrings("canceled", JS.string(JS.get(JS.get(JS.parseMaybe(a, r.body).?, "result").?, "approval").?, "state").?);
+    r = try httpRequest(a, io, .DELETE, try std.fmt.allocPrint(a, "{s}/api/v1/approvals/apr-snap0003", .{base}), &post_headers, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqualStrings("canceled", JS.string(JS.get(JS.get(JS.parseMaybe(a, r.body).?, "result").?, "approval").?, "state").?);
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/approvals?status=pending", .{base}), &cookie_h, null);
+    try std.testing.expectEqual(@as(i64, 0), JS.intField(JS.get(JS.parseMaybe(a, r.body).?, "result").?, "total"));
+
+    // Bounded body request returns the v1 envelope and is audited.
+    var huge = std.ArrayList(u8).empty;
+    defer huge.deinit(a);
+    try huge.appendSlice(a, "{\"cwd\":\"");
+    try huge.appendSlice(a, work);
+    try huge.appendSlice(a, "\",\"padding\":\"");
+    var k: usize = 0;
+    while (k < 1500) : (k += 1) try huge.append(a, 'x');
+    try huge.appendSlice(a, "\"}");
+    r = try httpRequest(a, io, .POST, try std.fmt.allocPrint(a, "{s}/api/v1/sessions", .{base}), &post_headers, huge.items);
+    try std.testing.expectEqual(@as(u16, 413), r.status);
+    env_j = JS.parseMaybe(a, r.body).?;
+    try std.testing.expect(!JS.truthy(JS.get(env_j, "ok").?));
+    try std.testing.expectEqual(@as(i64, -32030), JS.intField(JS.get(env_j, "error").?, "code"));
+
+    // Structured audit is paginated and contains no bearer/cookie token or query strings.
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/audit?limit=500", .{base}), &cookie_h, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const audit_res = JS.get(JS.parseMaybe(a, r.body).?, "result").?;
+    const audit_events = JS.get(audit_res, "events").?;
+    try std.testing.expect(audit_events.array.items.len > 10);
+    var saw_patch = false;
+    var saw_large = false;
+    var saw_post = false;
+    for (audit_events.array.items) |ev| {
+        try std.testing.expect(JS.get(ev, "ts") != null and JS.get(ev, "tenant") != null and JS.get(ev, "actor") != null);
+        try std.testing.expect(JS.get(ev, "method") != null and JS.get(ev, "path") != null and JS.get(ev, "status") != null);
+        try std.testing.expect(JS.get(ev, "outcome") != null and JS.get(ev, "duration_ms") != null and JS.get(ev, "bytes_in") != null);
+        if (std.mem.eql(u8, JS.string(ev, "method") orelse "", "PATCH") and std.mem.startsWith(u8, JS.string(ev, "path") orelse "", "/api/v1/sessions/")) saw_patch = true;
+        if (JS.intField(ev, "status") == 413 and std.mem.eql(u8, JS.string(ev, "outcome") orelse "", "request_too_large")) saw_large = true;
+        if (std.mem.eql(u8, JS.string(ev, "method") orelse "", "POST") and std.mem.eql(u8, JS.string(ev, "path") orelse "", "/api/v1/sessions")) saw_post = true;
+    }
+    try std.testing.expect(saw_patch and saw_large and saw_post);
+    const audit_raw = tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ home, "web", "audit.jsonl" })) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, audit_raw, wsrv.token) == null);
+    try std.testing.expect(std.mem.indexOf(u8, audit_raw, "?token") == null);
+
+    // Three session title events exceed the configured retention of two (seq 1 is evicted).
+    const legacy_title = try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/title", .{ base, sid1 });
+    for ([_][]const u8{ "journal-1", "journal-2", "journal-3" }) |title| {
+        r = try httpRequest(a, io, .POST, legacy_title, &post_headers, try std.fmt.allocPrint(a, "{{\"title\":\"{s}\"}}", .{title}));
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+    }
+    const journal_path = try std.fs.path.join(a, &.{ home, "web", "events.jsonl" });
+    try std.testing.expect(tk.fsutil.exists(io, journal_path));
+    const journal_raw = tk.fsutil.readFileNoLimit(io, a, journal_path) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, journal_raw, wsrv.token) == null);
+    stopWebServer(io, &wsrv);
+
+    // Restart the server: the persisted bounded journal resumes seq 2/3 and reports the gap.
+    var wsrv2 = try startWebServer(a, io, home, work, &.{"--api-v1"});
+    defer stopWebServer(io, &wsrv2);
+    const base2 = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{wsrv2.port});
+    const cookie2 = try cookieFor(a, wsrv2.port, wsrv2.token);
+    const raw_path = try std.fmt.allocPrint(a, "/api/v1/sessions/{s}/events?after=0&max_wait_ms=1000", .{sid1});
+    const sse1 = try rawHttpGet(a, io, wsrv2.port, cookie2, raw_path);
+    try std.testing.expect(std.mem.startsWith(u8, sse1, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, sse1, "event: resync") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse1, "retention_gap") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse1, "event: ready") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse1, "id: 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse1, "id: 3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse1, "journal-2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse1, "journal-3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse1, "journal-1") == null);
+    // A new event after restart continues at seq 4; resuming at 3 replays only it, without resync.
+    const legacy_title2 = try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/title", .{ base2, sid1 });
+    const post_headers2 = [_]std.http.Header{
+        .{ .name = "Cookie", .value = cookie2 },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "Origin", .value = base2 },
+    };
+    r = try httpRequest(a, io, .POST, legacy_title2, &post_headers2, "{\"title\":\"journal-4\"}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const raw_path2 = try std.fmt.allocPrint(a, "/api/v1/sessions/{s}/events?after=3&max_wait_ms=1000", .{sid1});
+    const sse2 = try rawHttpGet(a, io, wsrv2.port, cookie2, raw_path2);
+    try std.testing.expect(std.mem.startsWith(u8, sse2, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, sse2, "event: resync") == null);
+    try std.testing.expect(std.mem.indexOf(u8, sse2, "id: 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse2, "journal-4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sse2, "journal-3") == null);
+    const journal_final = tk.fsutil.readFileNoLimit(io, a, journal_path) orelse "";
+    var line_count: usize = 0;
+    var lit = std.mem.splitScalar(u8, journal_final, '\n');
+    while (lit.next()) |line| if (line.len != 0) {
+        line_count += 1;
+    };
+    try std.testing.expectEqual(@as(usize, 2), line_count);
+    try std.testing.expect(std.mem.indexOf(u8, journal_final, wsrv2.token) == null);
+    stopWebServer(io, &wsrv2);
+
+    // Per-minute API v1 rate limit returns 429 with Retry-After and a structured audit record.
+    try tk.fsutil.writeFile(io, a, cfg_path, "{\"model\":\"fake-model\",\"api_rate_limit\":3}\n", null);
+    var wsrv3 = try startWebServer(a, io, home, work, &.{"--api-v1"});
+    defer stopWebServer(io, &wsrv3);
+    const base3 = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{wsrv3.port});
+    const cookie3 = try cookieFor(a, wsrv3.port, wsrv3.token);
+    const cookie_h3 = [_]std.http.Header{.{ .name = "Cookie", .value = cookie3 }};
+    var i: usize = 0;
+    while (i < 4) : (i += 1) {
+        r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/health", .{base3}), &cookie_h3, null);
+        if (i < 3) {
+            try std.testing.expectEqual(@as(u16, 200), r.status);
+        } else {
+            try std.testing.expectEqual(@as(u16, 429), r.status);
+            try std.testing.expect(std.mem.indexOf(u8, r.headers, "Retry-After") != null or std.mem.indexOf(u8, r.headers, "retry-after") != null);
+            const limited = JS.parseMaybe(a, r.body).?;
+            try std.testing.expect(!JS.truthy(JS.get(limited, "ok").?));
+            try std.testing.expectEqual(@as(i64, -32029), JS.intField(JS.get(limited, "error").?, "code"));
+        }
+    }
+    const audit_final = tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ home, "web", "audit.jsonl" })) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, audit_final, "\"outcome\":\"rate_limited\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audit_final, wsrv3.token) == null);
+}
+
+fn a2aTaskIdFromSse(body: []const u8) ?[]const u8 {
+    const marker = "\"taskId\":\"";
+    if (std.mem.indexOf(u8, body, marker)) |i| {
+        const rest = body[i + marker.len ..];
+        if (std.mem.indexOfScalar(u8, rest, '"')) |end| return rest[0..end];
+    }
+    const marker2 = "\"id\":\"task-";
+    if (std.mem.indexOf(u8, body, marker2)) |i| {
+        const start = i + "\"id\":\"".len;
+        const rest = body[start..];
+        if (std.mem.indexOfScalar(u8, rest, '"')) |end| return rest[0..end];
+    }
+    return null;
+}
+
+test "A2A tenant auth, incremental streaming/resubscribe, file limits, artifacts, quotas" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-a2a-full-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-a2a-full-work-{s}", .{rnd});
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "note.txt" }), "workspace secret note\n", null);
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    const resps = [_][]const u8{
+        try callSse(a, "bash", "{\"command\":\"printf made > made.txt\",\"description\":\"create artifact\"}", "a2a_call_1"),
+        try replySse(a, "stream final"),
+        try replySse(a, "gamma done"),
+    };
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &resps, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |req| std.testing.allocator.free(req);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"a2a_workspace\":\"{s}\",\"a2a_tenants\":{{" ++
+        "\"acme\":{{\"token\":\"acme-token-1\",\"max_tasks\":3,\"max_active\":1,\"rate_limit\":50,\"max_request_bytes\":65536,\"max_file_bytes\":4096,\"max_file_parts\":1,\"allowed_mime_types\":[\"text/plain\",\"text/markdown\",\"application/json\"]}}," ++
+        "\"beta\":{{\"token\":\"beta-token-2\",\"max_tasks\":1,\"max_active\":1,\"rate_limit\":1,\"max_file_bytes\":4096,\"max_file_parts\":1}}," ++
+        "\"gamma\":{{\"token\":\"gamma-token-3\",\"max_tasks\":1,\"max_active\":1,\"rate_limit\":50,\"max_file_bytes\":4096,\"max_file_parts\":1}}," ++
+        "\"delta\":{{\"token\":\"delta-token-4\",\"max_tasks\":1,\"max_active\":1,\"rate_limit\":50,\"max_request_bytes\":1024}}" ++
+        "}}}}\n", .{ api_base, work });
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var wsrv = try startWebServer(a, io, home, work, &.{ "--a2a", "--api-v1" });
+    defer stopWebServer(io, &wsrv);
+    const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{wsrv.port});
+    const cookie = try cookieFor(a, wsrv.port, wsrv.token);
+    const a2a_url = try std.fmt.allocPrint(a, "{s}/a2a", .{base});
+    const acme_h = [_]std.http.Header{
+        .{ .name = "Authorization", .value = "Bearer acme-token-1" },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "Origin", .value = base },
+    };
+    const beta_h = [_]std.http.Header{
+        .{ .name = "Authorization", .value = "Bearer beta-token-2" },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "Origin", .value = base },
+    };
+    const gamma_h = [_]std.http.Header{
+        .{ .name = "Authorization", .value = "Bearer gamma-token-3" },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "Origin", .value = base },
+    };
+    const delta_h = [_]std.http.Header{
+        .{ .name = "Authorization", .value = "Bearer delta-token-4" },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "Origin", .value = base },
+    };
+    const acme_get_h = [_]std.http.Header{.{ .name = "Authorization", .value = "Bearer acme-token-1" }};
+
+    // Card is reachable with a tenant token and advertises the explicit capability decisions.
+    var r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/.well-known/agent-card.json", .{base}), &acme_get_h, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const card = JS.parseMaybe(a, r.body).?;
+    try std.testing.expect(!JS.truthy(JS.getPath(card, &.{ "capabilities", "pushNotifications" }).?));
+    try std.testing.expect(JS.truthy(JS.getPath(card, &.{ "capabilities", "streaming" }).?));
+    try std.testing.expect(JS.truthy(JS.getPath(card, &.{ "capabilities", "stateTransitionHistory" }).?));
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "text/plain") != null and std.mem.indexOf(u8, r.body, "application/json") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "acme-token-1") == null and std.mem.indexOf(u8, r.body, work) == null);
+    // Tenant tokens never grant the local v1 surface.
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/v1/health", .{base}), &acme_get_h, null);
+    try std.testing.expectEqual(@as(u16, 403), r.status);
+    // Missing/wrong bearer fails closed and is audited without the presented token.
+    r = try httpRequest(a, io, .POST, a2a_url, &.{ .{ .name = "Content-Type", .value = "application/json" }, .{ .name = "Origin", .value = base } }, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tasks/get\",\"params\":{\"id\":\"x\"}}");
+    try std.testing.expectEqual(@as(u16, 403), r.status);
+
+    // File policy rejects exfil/oversize/traversal/type/count violations before task creation.
+    const uri_ok = try std.fmt.allocPrint(a, "file://{s}/note.txt", .{work});
+    const bad_file_bodies = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"message/send\",\"params\":{\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"file\",\"file\":{\"uri\":\"file:///etc/passwd\",\"mimeType\":\"text/plain\"}}]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"message/send\",\"params\":{\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"file\",\"file\":{\"uri\":\"https://example.com/x.txt\",\"mimeType\":\"text/plain\"}}]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"message/send\",\"params\":{\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"file\",\"file\":{\"name\":\"../x.txt\",\"mimeType\":\"text/plain\",\"bytes\":\"aGk=\"}}]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"message/send\",\"params\":{\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"file\",\"file\":{\"name\":\"x.exe\",\"mimeType\":\"application/x-msdownload\",\"bytes\":\"aGk=\"}}]}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"message/send\",\"params\":{\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"file\",\"file\":{\"name\":\"a.txt\",\"mimeType\":\"text/plain\",\"bytes\":\"aGk=\"}},{\"type\":\"file\",\"file\":{\"name\":\"b.txt\",\"mimeType\":\"text/plain\",\"bytes\":\"aGk=\"}}]}}}",
+    };
+    for (bad_file_bodies) |body| {
+        r = try httpRequest(a, io, .POST, a2a_url, &acme_h, body);
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        const bad = JS.parseMaybe(a, r.body).?;
+        try std.testing.expectEqual(@as(i64, -32602), JS.intField(JS.get(bad, "error").?, "code"));
+    }
+    const big_b64 = try a.alloc(u8, 6000);
+    @memset(big_b64, 'A');
+    const big_body = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"message/send\",\"params\":{{\"message\":{{\"role\":\"user\",\"parts\":[{{\"type\":\"file\",\"file\":{{\"name\":\"big.txt\",\"mimeType\":\"text/plain\",\"bytes\":\"{s}\"}}}}]}}}}}}", .{big_b64});
+    r = try httpRequest(a, io, .POST, a2a_url, &acme_h, big_body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const big_bad = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqual(@as(i64, -32602), JS.intField(JS.get(big_bad, "error").?, "code"));
+
+    // The one allowed file part is staged into the session and visible to the agent prompt.
+    const stream_body = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"message/stream\",\"params\":{{\"message\":{{\"role\":\"user\",\"contextId\":\"ctx-a2a\",\"parts\":[{{\"type\":\"text\",\"text\":\"Please inspect\"}},{{\"type\":\"file\",\"file\":{{\"name\":\"note.txt\",\"mimeType\":\"text/plain\",\"uri\":\"{s}\"}}}}]}}}}}}", .{uri_ok});
+    r = try httpRequest(a, io, .POST, a2a_url, &acme_h, stream_body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.content_type, "text/event-stream") != null);
+    const stream_out = r.body;
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "id: 1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "\"state\":\"working\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "\"kind\":\"status-update\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "\"kind\":\"artifact-update\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "stream final") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "\"kind\":\"task\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "\"state\":\"completed\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "made.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_out, "bWFkZQ==") != null);
+    const task_id = try a.dupe(u8, a2aTaskIdFromSse(stream_out) orelse return error.TestUnexpectedResult);
+    try std.testing.expect(std.mem.startsWith(u8, task_id, "task-"));
+
+    // Provider saw the safely staged attachment text; no auth token leaked into provider payloads.
+    try std.testing.expect(ctx.requests.items.len >= 1);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "workspace secret note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "note.txt") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "acme-token-1") == null);
+
+    // tasks/get returns completed task with file artifact; another tenant cannot see it.
+    const get_body = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tasks/get\",\"params\":{{\"id\":\"{s}\"}}}}", .{task_id});
+    r = try httpRequest(a, io, .POST, a2a_url, &acme_h, get_body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const got_task = JS.get(JS.get(JS.parseMaybe(a, r.body).?, "result").?, "artifacts").?;
+    var saw_file = false;
+    for (got_task.array.items) |art| {
+        if (std.mem.eql(u8, JS.string(art, "name") orelse "", "made.txt")) {
+            saw_file = true;
+            const p0 = JS.get(art, "parts").?.array.items[0];
+            try std.testing.expectEqualStrings("file", JS.string(p0, "type").?);
+            try std.testing.expectEqualStrings("bWFkZQ==", JS.string(JS.get(p0, "file").?, "bytes").?);
+            try std.testing.expectEqualStrings("text/plain", JS.string(JS.get(p0, "file").?, "mimeType").?);
+        }
+    }
+    try std.testing.expect(saw_file);
+
+    // Resubscribe replays bounded events after a cursor and then closes on the terminal task.
+    const resub_body = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tasks/resubscribe\",\"params\":{{\"id\":\"{s}\",\"after\":1,\"max_wait_ms\":1000}}}}", .{task_id});
+    r = try httpRequest(a, io, .POST, a2a_url, &acme_h, resub_body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.content_type, "text/event-stream") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "id: 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "id: 1\n") == null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"state\":\"completed\"") != null);
+
+    // Per-tenant rate limit and owner isolation: beta's first request resolves as not found,
+    // its second is rate limited; acme still works.
+    r = try httpRequest(a, io, .POST, a2a_url, &beta_h, get_body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqual(@as(i64, -32001), JS.intField(JS.get(JS.parseMaybe(a, r.body).?, "error").?, "code"));
+    r = try httpRequest(a, io, .POST, a2a_url, &beta_h, get_body);
+    try std.testing.expectEqual(@as(u16, 429), r.status);
+    try std.testing.expectEqual(@as(i64, -32029), JS.intField(JS.get(JS.parseMaybe(a, r.body).?, "error").?, "code"));
+    r = try httpRequest(a, io, .POST, a2a_url, &acme_h, get_body);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+
+    // Per-tenant task quota: one completed task fills gamma's quota even though it is terminal.
+    r = try httpRequest(a, io, .POST, a2a_url, &gamma_h, "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"message/send\",\"params\":{\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"gamma one\"}]}}}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const gamma_res = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqualStrings("completed", JS.string(JS.get(JS.get(gamma_res, "result").?, "status").?, "state").?);
+    r = try httpRequest(a, io, .POST, a2a_url, &gamma_h, "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"message/send\",\"params\":{\"message\":{\"role\":\"user\",\"parts\":[{\"type\":\"text\",\"text\":\"gamma two\"}]}}}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const quota_err = JS.get(JS.parseMaybe(a, r.body).?, "error").?;
+    try std.testing.expectEqual(@as(i64, -32000), JS.intField(quota_err, "code"));
+    try std.testing.expect(std.mem.indexOf(u8, JS.string(quota_err, "message").?, "quota") != null);
+
+    // Per-tenant request-body limit happens after auth and before JSON-RPC handling.
+    var delta_body = std.ArrayList(u8).empty;
+    defer delta_body.deinit(a);
+    try delta_body.appendSlice(a, "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tasks/get\",\"params\":{\"id\":\"x\",\"pad\":\"");
+    var d: usize = 0;
+    while (d < 2000) : (d += 1) try delta_body.append(a, 'y');
+    try delta_body.appendSlice(a, "\"}}");
+    r = try httpRequest(a, io, .POST, a2a_url, &delta_h, delta_body.items);
+    try std.testing.expectEqual(@as(u16, 413), r.status);
+
+    // All three fake-provider connections were consumed and no token reached logs/events.
+    try group.await(io);
+    const audit_raw = tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ home, "web", "audit.jsonl" })) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, audit_raw, "\"tenant\":\"acme\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audit_raw, "\"outcome\":\"rate_limited\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, audit_raw, "acme-token-1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, audit_raw, "beta-token-2") == null);
+    const events_raw = tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ home, "web", "events.jsonl" })) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, events_raw, "acme-token-1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, events_raw, wsrv.token) == null);
+    _ = cookie;
+}

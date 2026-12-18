@@ -25,12 +25,19 @@ const sandbox = @import("sandbox.zig");
 const race_mod = @import("race.zig");
 const workflow_mod = @import("workflow.zig");
 const permissions = @import("permissions.zig");
+const web_journal = @import("web_journal.zig");
+const providers = @import("providers.zig");
 
 pub const VERSION = "0.1.1";
 const PAGE_CSP = "default-src 'self'; img-src 'self' data: blob: https://www.google.com https://*.gstatic.com; frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'";
-const BODY_MAX: usize = 8 * 1024 * 1024;
+const DEFAULT_BODY_MAX: usize = 8 * 1024 * 1024;
+const MIN_BODY_MAX: usize = 64;
+const MAX_HEAD: usize = 32 * 1024;
+const MAX_TURN_LINE: usize = 8 * 1024 * 1024;
+const DEFAULT_SSE_RETENTION: usize = web_journal.DEFAULT_MAX_EVENTS;
+const DEFAULT_API_RATE_LIMIT: u32 = 600;
 
-const Event = struct { seq: u64, session: ?[]const u8, line: []const u8 };
+const Event = web_journal.Event;
 
 const TurnInfo = struct { pid: std.posix.pid_t };
 const IdemEntry = struct { status: u16, body: []const u8, content_type: []const u8 };
@@ -41,9 +48,9 @@ const Hub = struct {
     token: []const u8,
     port: u16,
     mutex: Io.Mutex = .init,
-    events: std.ArrayList(Event) = .empty,
-    next_seq: u64 = 1,
-    session_seq: std.StringHashMapUnmanaged(u64) = .empty,
+    journal: web_journal.EventJournal = undefined,
+    audit: web_journal.AuditLog = undefined,
+    limiter: web_journal.RateLimiter = undefined,
     turns: std.StringHashMapUnmanaged(TurnInfo) = .empty,
     terminals: terminals_mod.Manager = undefined,
     api_v1: bool = false,
@@ -51,6 +58,7 @@ const Hub = struct {
     webhooks_enabled: bool = false,
     idem: std.StringHashMapUnmanaged(IdemEntry) = .empty,
     a2a: a2a_mod.Store = undefined,
+    a2a_tenants: a2a_mod.TenantRegistry = undefined,
     webhooks: adapters.Store = undefined,
     hook_window: f64 = 0,
     hook_count: u32 = 0,
@@ -88,18 +96,26 @@ const Hub = struct {
     }
 
     fn addEvent(self: *Hub, sid: ?[]const u8, line: []const u8) void {
-        const c_alloc = std.heap.c_allocator;
-        const line_copy = c_alloc.dupe(u8, line) catch return;
-        const sid_copy: ?[]const u8 = if (sid) |s| (c_alloc.dupe(u8, s) catch null) else null;
         self.mutex.lock(self.io) catch return;
         defer self.mutex.unlock(self.io);
-        const seq = self.next_seq;
-        self.next_seq += 1;
-        self.events.append(c_alloc, .{ .seq = seq, .session = sid_copy, .line = line_copy }) catch {};
-        if (sid_copy) |s| self.session_seq.put(c_alloc, s, seq) catch {};
-        if (self.events.items.len > 500) {
-            _ = self.events.orderedRemove(0);
-        }
+        _ = self.journal.appendLocked(sid, line);
+    }
+
+    fn auditEvent(self: *Hub, method: []const u8, path: []const u8, status: u16, outcome: []const u8, tenant: []const u8, actor: []const u8, duration_ms: f64, bytes_in: usize) void {
+        var tmp = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer tmp.deinit();
+        const ta = tmp.allocator();
+        var o = JS.obj();
+        JS.putFloat(ta, &o, "ts", core.now()) catch return;
+        JS.putStr(ta, &o, "tenant", providers.utf8Take(tenant, 64)) catch {};
+        JS.putStr(ta, &o, "actor", providers.utf8Take(actor, 64)) catch {};
+        JS.putStr(ta, &o, "method", providers.utf8Take(method, 16)) catch {};
+        JS.putStr(ta, &o, "path", providers.utf8Take(path, 256)) catch {};
+        JS.putInt(ta, &o, "status", @intCast(status)) catch {};
+        JS.putStr(ta, &o, "outcome", outcome) catch {};
+        JS.putFloat(ta, &o, "duration_ms", duration_ms) catch {};
+        JS.putInt(ta, &o, "bytes_in", @intCast(bytes_in)) catch {};
+        self.audit.append(o);
     }
 
     fn setBusy(self: *Hub, sid: []const u8, pid: ?std.posix.pid_t) void {
@@ -143,6 +159,7 @@ const Resp = struct {
     content_disposition: ?[]const u8 = null,
     csp: ?[]const u8 = null,
     cache_control: ?[]const u8 = null,
+    retry_after: ?[]const u8 = null,
 };
 
 fn jsonResp(a: Allocator, value: J) Resp {
@@ -219,21 +236,25 @@ fn ownHost(req: *const Request, port: u16, a: Allocator) bool {
     return std.mem.eql(u8, host, h1) or std.mem.eql(u8, host, h2);
 }
 
-fn allowed(hub: *Hub, a: Allocator, req: *const Request, changing: bool) bool {
-    if (!ownHost(req, hub.port, a)) return false;
+fn originAllowed(hub: *Hub, a: Allocator, req: *const Request) bool {
     if (headerOf(req, "origin")) |origin| {
         const o1 = std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{hub.port}) catch return false;
         const o2 = std.fmt.allocPrint(a, "http://localhost:{d}", .{hub.port}) catch return false;
         if (!std.mem.eql(u8, origin, o1) and !std.mem.eql(u8, origin, o2)) return false;
     }
-    if (changing) {
-        const ctype = headerOf(req, "content-type") orelse "";
-        const base = if (std.mem.indexOfScalar(u8, ctype, ';')) |i| ctype[0..i] else ctype;
-        if (!std.mem.eql(u8, std.mem.trim(u8, base, " \t"), "application/json")) return false;
-    }
+    return true;
+}
+
+fn jsonContentType(req: *const Request) bool {
+    const ctype = headerOf(req, "content-type") orelse "";
+    const base = if (std.mem.indexOfScalar(u8, ctype, ';')) |i| ctype[0..i] else ctype;
+    return std.mem.eql(u8, std.mem.trim(u8, base, " \t"), "application/json");
+}
+
+fn presentedToken(hub: *Hub, a: Allocator, req: *const Request) []const u8 {
     var given: []const u8 = "";
     if (headerOf(req, "cookie")) |cookie| {
-        const cname = cookieName(a, hub.port) catch return false;
+        const cname = cookieName(a, hub.port) catch return "";
         var it = std.mem.splitScalar(u8, cookie, ';');
         while (it.next()) |part| {
             const trimmed = std.mem.trim(u8, part, " \t");
@@ -242,9 +263,129 @@ fn allowed(hub: *Hub, a: Allocator, req: *const Request, changing: bool) bool {
         }
     }
     if (headerOf(req, "authorization")) |auth| {
-        if (std.mem.startsWith(u8, auth, "Bearer ")) given = auth["Bearer ".len..];
+        const trimmed = std.mem.trim(u8, auth, " \t");
+        if (trimmed.len > 7 and std.ascii.eqlIgnoreCase(trimmed[0..7], "bearer ")) given = trimmed[7..];
     }
-    return constantEq(given, hub.token);
+    return given;
+}
+
+fn allowed(hub: *Hub, a: Allocator, req: *const Request, changing: bool) bool {
+    if (!ownHost(req, hub.port, a)) return false;
+    if (!originAllowed(hub, a, req)) return false;
+    if (changing and !jsonContentType(req)) return false;
+    return constantEq(presentedToken(hub, a, req), hub.token);
+}
+
+/// A2A accepts the local web token (cookie/bearer) as the local tenant plus optional per-tenant
+/// bearer tokens mapped by `a2a_tenants` / TOKENCODE_A2A_TENANTS.
+fn resolveA2AAuth(hub: *Hub, a: Allocator, req: *const Request, changing: bool) ?*const a2a_mod.TenantPolicy {
+    if (!ownHost(req, hub.port, a)) return null;
+    if (!originAllowed(hub, a, req)) return null;
+    if (changing and !jsonContentType(req)) return null;
+    return hub.a2a_tenants.resolve(a, presentedToken(hub, a, req));
+}
+
+fn bodyLimit(st: J) usize {
+    for ([_][]const u8{ "web_body_max_bytes", "api_body_max_bytes", "web_max_body_bytes" }) |key| {
+        if (JS.get(st, key)) |v| {
+            if (v == .integer and v.integer > 0) return @intCast(std.math.clamp(v.integer, @as(i64, MIN_BODY_MAX), @as(i64, DEFAULT_BODY_MAX)));
+        }
+    }
+    for ([_][]const u8{ "TOKENCODE_WEB_BODY_MAX_BYTES", "TOKENCODE_API_BODY_MAX_BYTES" }) |name| {
+        if (env.get(name)) |raw| {
+            if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| {
+                if (n > 0) return std.math.clamp(n, MIN_BODY_MAX, DEFAULT_BODY_MAX);
+            } else |_| {}
+        }
+    }
+    return DEFAULT_BODY_MAX;
+}
+
+fn apiRateLimit(st: J) u32 {
+    for ([_][]const u8{ "api_rate_limit", "api_rate_limit_per_min", "web_rate_limit" }) |key| {
+        if (JS.get(st, key)) |v| {
+            const n = JS.intOf(v);
+            if (n == 0) return 0;
+            if (n > 0) return @intCast(@min(n, @as(i64, 100000)));
+        }
+    }
+    for ([_][]const u8{ "TOKENCODE_API_RATE_LIMIT", "TOKENCODE_API_RATE_LIMIT_PER_MIN" }) |name| {
+        if (env.get(name)) |raw| {
+            if (std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| return @min(n, 100000) else |_| {}
+        }
+    }
+    return DEFAULT_API_RATE_LIMIT;
+}
+
+fn journalRetention(st: J) usize {
+    for ([_][]const u8{ "web_sse_retention", "web_sse_max_events", "sse_retention" }) |key| {
+        if (JS.get(st, key)) |v| {
+            if (v == .integer and v.integer > 0) return @intCast(std.math.clamp(v.integer, 1, @as(i64, web_journal.MAX_EVENTS)));
+        }
+    }
+    for ([_][]const u8{ "TOKENCODE_WEB_SSE_RETENTION", "TOKENCODE_SSE_RETENTION" }) |name| {
+        if (env.get(name)) |raw| {
+            if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| {
+                return std.math.clamp(n, 1, web_journal.MAX_EVENTS);
+            } else |_| {}
+        }
+    }
+    return DEFAULT_SSE_RETENTION;
+}
+
+fn journalMaxBytes(st: J) usize {
+    if (JS.get(st, "web_sse_journal_bytes")) |v| {
+        if (v == .integer and v.integer > 0) return @intCast(std.math.clamp(v.integer, 64 * 1024, 64 * 1024 * 1024));
+    }
+    if (env.get("TOKENCODE_WEB_SSE_JOURNAL_BYTES")) |raw| {
+        if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| {
+            return std.math.clamp(n, 64 * 1024, 64 * 1024 * 1024);
+        } else |_| {}
+    }
+    return web_journal.DEFAULT_JOURNAL_BYTES;
+}
+
+fn urlDecodeQuery(a: Allocator, text: []const u8) []const u8 {
+    if (std.mem.indexOfAny(u8, text, "%+") == null) return text;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (c == '+') {
+            out.append(a, ' ') catch return text;
+        } else if (c == '%' and i + 2 < text.len) {
+            const hi = std.fmt.charToDigit(text[i + 1], 16) catch {
+                out.append(a, c) catch return text;
+                continue;
+            };
+            const lo = std.fmt.charToDigit(text[i + 2], 16) catch {
+                out.append(a, c) catch return text;
+                continue;
+            };
+            out.append(a, (hi << 4) | lo) catch return text;
+            i += 2;
+        } else {
+            out.append(a, c) catch return text;
+        }
+    }
+    return out.toOwnedSlice(a) catch text;
+}
+
+fn queryDecoded(a: Allocator, query: []const u8, key: []const u8) ?[]const u8 {
+    const raw = queryValue(query, key) orelse return null;
+    return urlDecodeQuery(a, raw);
+}
+
+fn outcomeForStatus(status: u16) []const u8 {
+    if (status >= 200 and status < 300) return "ok";
+    if (status == 401 or status == 403) return "unauthorized";
+    if (status == 404) return "not_found";
+    if (status == 409) return "conflict";
+    if (status == 413) return "request_too_large";
+    if (status == 429) return "rate_limited";
+    if (status >= 500) return "error";
+    return "rejected";
 }
 
 fn statusText(status: u16) []const u8 {
@@ -258,6 +399,8 @@ fn statusText(status: u16) []const u8 {
         409 => "Conflict",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
@@ -282,6 +425,7 @@ fn writeResp(stream: *Io.net.Stream, io: Io, a: Allocator, resp: Resp) bool {
     if (resp.content_disposition) |cd| head.appendSlice(a, std.fmt.allocPrint(a, "Content-Disposition: {s}\r\n", .{cd}) catch return false) catch return false;
     if (resp.csp) |csp| head.appendSlice(a, std.fmt.allocPrint(a, "Content-Security-Policy: {s}\r\n", .{csp}) catch return false) catch return false;
     if (resp.cache_control) |cc| head.appendSlice(a, std.fmt.allocPrint(a, "Cache-Control: {s}\r\n", .{cc}) catch return false) catch return false;
+    if (resp.retry_after) |ra| head.appendSlice(a, std.fmt.allocPrint(a, "Retry-After: {s}\r\n", .{ra}) catch return false) catch return false;
     head.appendSlice(a, "\r\n") catch return false;
     var buf: [8192]u8 = undefined;
     var sw = stream.writer(io, &buf);
@@ -646,21 +790,28 @@ fn mapTurnEvent(a: Allocator, kind: []const u8, data: J) ?J {
     return null;
 }
 
-fn readChildLines(io: Io, a: Allocator, file: Io.File) []const u8 {
-    var rbuf: [4096]u8 = undefined;
-    var r = file.reader(io, &rbuf);
-    var all: std.ArrayList(u8) = .empty;
-    defer all.deinit(a);
-    var tmp: [8192]u8 = undefined;
-    while (true) {
-        const n = r.interface.readSliceShort(&tmp) catch break;
-        if (n == 0) break;
-        all.appendSlice(a, tmp[0..n]) catch break;
+const RunObserver = struct {
+    ctx: *anyopaque,
+    onEvent: *const fn (ctx: *anyopaque, a: Allocator, ev: J) void,
+};
+
+fn processTurnOutputLine(hub: *Hub, a: Allocator, sid: []const u8, line: []const u8, end_obj: *J, observer: ?RunObserver) void {
+    const trimmed = std.mem.trim(u8, line, " \t\r");
+    if (trimmed.len == 0) return;
+    const msg = JS.parseMaybe(a, trimmed) orelse return;
+    if (JS.get(msg, "ev")) |ev_j| {
+        if (ev_j != .string) return;
+        const data = JS.get(msg, "data") orelse JS.obj();
+        if (mapTurnEvent(a, ev_j.string, data)) |ev| {
+            hub.addEvent(sid, JS.default(a, ev) catch "{}");
+            if (observer) |ob| ob.onEvent(ob.ctx, a, ev);
+        }
+    } else if (JS.get(msg, "end")) |end_v| {
+        end_obj.* = end_v;
     }
-    return all.toOwnedSlice(a) catch "";
 }
 
-fn runTurnProcess(hub: *Hub, sid: []const u8, dir: []const u8, text: []const u8, fresh: bool, snaps: ?*snapshots_mod.Snapshots, commit_id: ?[]const u8) void {
+fn runTurnProcess(hub: *Hub, sid: []const u8, dir: []const u8, text: []const u8, fresh: bool, snaps: ?*snapshots_mod.Snapshots, commit_id: ?[]const u8, observer: ?RunObserver) void {
     const io = hub.io;
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
@@ -700,25 +851,35 @@ fn runTurnProcess(hub: *Hub, sid: []const u8, dir: []const u8, text: []const u8,
     }
     const stdout_file = child.stdout orelse return;
     child.stdout = null;
-    const raw = readChildLines(io, a, stdout_file);
+    var end_obj: J = JS.obj();
+    {
+        var rbuf: [4096]u8 = undefined;
+        var rd = stdout_file.reader(io, &rbuf);
+        var pending: std.ArrayList(u8) = .empty;
+        defer pending.deinit(a);
+        var discarding = false;
+        var chunk: [8192]u8 = undefined;
+        while (true) {
+            const n = rd.interface.readSliceShort(&chunk) catch break;
+            if (n == 0) break;
+            pending.appendSlice(a, chunk[0..n]) catch break;
+            while (std.mem.indexOfScalar(u8, pending.items, '\n')) |nl| {
+                const line = pending.items[0..nl];
+                if (!discarding) processTurnOutputLine(hub, a, sid, line, &end_obj, observer);
+                discarding = false;
+                const rest_len = pending.items.len - (nl + 1);
+                std.mem.copyForwards(u8, pending.items[0..rest_len], pending.items[nl + 1 ..]);
+                pending.shrinkRetainingCapacity(rest_len);
+            }
+            if (pending.items.len > MAX_TURN_LINE) {
+                pending.clearRetainingCapacity();
+                discarding = true;
+            }
+        }
+        if (!discarding and pending.items.len > 0) processTurnOutputLine(hub, a, sid, pending.items, &end_obj, observer);
+    }
     stdout_file.close(io);
     processWait(io, &child, 5.0);
-    var end_obj: J = JS.obj();
-    var it = std.mem.splitScalar(u8, raw, '\n');
-    while (it.next()) |line| {
-        const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        const msg = JS.parseMaybe(a, trimmed) orelse continue;
-        if (JS.get(msg, "ev")) |ev_j| {
-            if (ev_j != .string) continue;
-            const data = JS.get(msg, "data") orelse JS.obj();
-            if (mapTurnEvent(a, ev_j.string, data)) |ev| {
-                hub.addEvent(sid, JS.default(a, ev) catch "{}");
-            }
-        } else if (JS.get(msg, "end")) |end_v| {
-            end_obj = end_v;
-        }
-    }
     const outcome = JS.string(end_obj, "outcome") orelse "error";
     const status = JS.string(end_obj, "status") orelse (if (std.mem.eql(u8, outcome, "cancelled")) "interrupted" else "error");
     const summary = JS.string(end_obj, "summary") orelse "";
@@ -789,25 +950,58 @@ fn respondJson(stream: *Io.net.Stream, io: Io, a: Allocator, resp: Resp) bool {
     return writeResp(stream, io, a, resp);
 }
 
+fn parseJsonObject(a: Allocator, body: []const u8) union(enum) { ok: J, err: []const u8 } {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len == 0) return .{ .ok = JS.obj() };
+    const parsed = JS.parseMaybe(a, trimmed) orelse return .{ .err = "The request body is not JSON." };
+    if (parsed != .object) return .{ .err = "The request body must be a JSON object." };
+    return .{ .ok = parsed };
+}
+
+fn writeJsonStatus(stream: *Io.net.Stream, io: Io, a: Allocator, status: u16, body: J) void {
+    _ = writeResp(stream, io, a, .{ .status = status, .body = JS.unicode(a, body) catch "{}", .content_type = "application/json; charset=utf-8", .cache_control = "no-store" });
+}
+
+fn v1RateResp(hub: *Hub, a: Allocator, req: *const Request, st: J) ?Resp {
+    const limit = apiRateLimit(st);
+    if (limit == 0) return null;
+    const dec = hub.limiter.check("api:local", limit, core.now());
+    if (dec.allowed) return null;
+    var rr = v1WrapError(a, 429, -32029, "rate limit exceeded");
+    rr.retry_after = std.fmt.allocPrint(a, "{d}", .{dec.retry_after_s}) catch "1";
+    hub.auditEvent(req.method, req.path, 429, "rate_limited", "local", "local", 0, req.body.len);
+    return rr;
+}
+
 fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
     const io = hub.io;
+    const started = core.now();
     var stream = stream_in;
     defer stream.close(io);
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // Read the request head.
+
+    // Read the bounded request head (headers are capped independently from the body).
     var rbuf: [4096]u8 = undefined;
     var r = stream.reader(io, &rbuf);
     var head_buf: std.ArrayList(u8) = .empty;
     defer head_buf.deinit(a);
-    while (head_buf.items.len < 32 * 1024) {
+    var head_done = false;
+    while (head_buf.items.len < MAX_HEAD) {
         const b = r.interface.takeByte() catch break;
         head_buf.append(a, b) catch break;
-        if (head_buf.items.len >= 4 and std.mem.eql(u8, head_buf.items[head_buf.items.len - 4 ..], "\r\n\r\n")) break;
+        if (head_buf.items.len >= 4 and std.mem.eql(u8, head_buf.items[head_buf.items.len - 4 ..], "\r\n\r\n")) {
+            head_done = true;
+            break;
+        }
     }
     const head = head_buf.items;
     if (head.len < 4) return;
+    if (!head_done) {
+        _ = writeResp(&stream, io, a, .{ .status = 431, .body = "Request headers are too large.\n", .content_type = "text/plain; charset=utf-8" });
+        return;
+    }
     const line_end = std.mem.indexOf(u8, head, "\r\n") orelse return;
     const first = head[0..line_end];
     var parts_it = std.mem.splitScalar(u8, first, ' ');
@@ -816,35 +1010,81 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
     const qm = std.mem.indexOfScalar(u8, target, '?');
     const path = if (qm) |i| target[0..i] else target;
     const query = if (qm) |i| target[i + 1 ..] else "";
+
     var content_length: usize = 0;
+    var saw_cl = false;
+    var bad_header = false;
+    var chunked = false;
+    var header_count: usize = 0;
     {
         var it = std.mem.splitSequence(u8, head, "\r\n");
         _ = it.next();
         while (it.next()) |line| {
             if (line.len == 0) break;
+            header_count += 1;
+            if (header_count > 200) bad_header = true;
             if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
-                content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10) catch 0;
+                const raw = std.mem.trim(u8, line["content-length:".len..], " \t");
+                if (saw_cl or raw.len == 0) {
+                    bad_header = true;
+                } else {
+                    saw_cl = true;
+                    content_length = std.fmt.parseInt(usize, raw, 10) catch blk: {
+                        bad_header = true;
+                        break :blk 0;
+                    };
+                }
+            } else if (std.ascii.startsWithIgnoreCase(line, "transfer-encoding:")) {
+                const raw = std.mem.trim(u8, line["transfer-encoding:".len..], " \t");
+                if (raw.len != 0 and !std.ascii.eqlIgnoreCase(raw, "identity")) chunked = true;
             }
         }
     }
-    if (content_length > BODY_MAX) {
-        _ = respondJson(&stream, io, a, errResp(a, 413, "The request is too large."));
+    if (bad_header) {
+        _ = respondJson(&stream, io, a, errResp(a, 400, "Malformed request headers."));
+        return;
+    }
+    if (chunked) {
+        _ = respondJson(&stream, io, a, errResp(a, 400, "Chunked request bodies are not supported."));
+        return;
+    }
+    const boot_st = settings.loadSettings(io, a);
+    const max_body = bodyLimit(boot_st);
+    var req = Request{ .method = method, .target = target, .path = path, .query = query, .head = head, .body = "" };
+    if (content_length > max_body) {
+        if (std.mem.startsWith(u8, path, "/api/v1/") or std.mem.eql(u8, path, "/a2a")) {
+            hub.auditEvent(method, path, 413, "request_too_large", "local", "anonymous", 0, content_length);
+        }
+        const resp = if (std.mem.startsWith(u8, path, "/api/v1/")) v1WrapError(a, 413, -32030, "request body too large") else errResp(a, 413, "The request is too large.");
+        _ = respondJson(&stream, io, a, resp);
         return;
     }
     var body_buf: std.ArrayList(u8) = .empty;
     defer body_buf.deinit(a);
     var left = content_length;
     var tmp: [8192]u8 = undefined;
+    var incomplete = false;
     while (left > 0) {
         const want = @min(left, tmp.len);
-        const n = r.interface.readSliceShort(tmp[0..want]) catch break;
-        if (n == 0) break;
+        const n = r.interface.readSliceShort(tmp[0..want]) catch blk: {
+            incomplete = true;
+            break :blk 0;
+        };
+        if (n == 0) {
+            incomplete = true;
+            break;
+        }
         body_buf.appendSlice(a, tmp[0..n]) catch break;
         left -= n;
     }
-    const req = Request{ .method = method, .target = target, .path = path, .query = query, .head = head, .body = body_buf.items };
+    if (incomplete) {
+        if (std.mem.startsWith(u8, path, "/api/v1/")) hub.auditEvent(method, path, 400, "incomplete_body", "local", "anonymous", 0, body_buf.items.len);
+        _ = respondJson(&stream, io, a, errResp(a, 400, "The request body is incomplete."));
+        return;
+    }
+    req.body = body_buf.items;
 
-    // Static UI and token bootstrap.
+    // Static UI, token bootstrap, API v1 reads, SSE streams, and the legacy GET surface.
     if (std.mem.eql(u8, method, "GET") or std.mem.eql(u8, method, "HEAD")) {
         if (std.mem.eql(u8, path, "/") and queryValue(query, "token") != null) {
             const tok = queryValue(query, "token").?;
@@ -857,51 +1097,72 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
             }
             return;
         }
-        if (!allowed(hub, a, &req, false)) {
-            _ = writeResp(&stream, io, a, .{ .status = 403, .body = "Open TokenCode with the address `tokencode web` printed; this one carries no sign-in.\n", .content_type = "text/plain; charset=utf-8" });
-            return;
-        }
-        // A2A Agent Card (only when the adapter is enabled).
-        if (hub.a2a_enabled and (std.mem.eql(u8, path, "/.well-known/agent-card.json") or std.mem.eql(u8, path, "/api/v1/a2a/card"))) {
+        const is_card_path = std.mem.eql(u8, path, "/.well-known/agent-card.json") or std.mem.eql(u8, path, "/api/v1/a2a/card");
+        if (hub.a2a_enabled and is_card_path) {
+            const tenant = resolveA2AAuth(hub, a, &req, false) orelse {
+                hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, 0);
+                _ = writeResp(&stream, io, a, .{ .status = 403, .body = "Open TokenCode with the address `tokencode web` printed; this one carries no sign-in.\n", .content_type = "text/plain; charset=utf-8" });
+                return;
+            };
             const base_url = std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{hub.port}) catch return;
             const card = a2a_mod.agentCard(a, base_url) catch return;
             _ = writeResp(&stream, io, a, .{ .status = 200, .body = JS.unicode(a, card) catch "{}", .content_type = "application/json; charset=utf-8", .cache_control = "no-store" });
+            hub.auditEvent(method, path, 200, "ok", tenant.id, tenant.id, (core.now() - started) * 1000.0, 0);
+            return;
+        }
+        if (!allowed(hub, a, &req, false)) {
+            if (std.mem.startsWith(u8, path, "/api/v1/") or std.mem.eql(u8, path, "/a2a") or is_card_path) {
+                hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, 0);
+            }
+            _ = writeResp(&stream, io, a, .{ .status = 403, .body = "Open TokenCode with the address `tokencode web` printed; this one carries no sign-in.\n", .content_type = "text/plain; charset=utf-8" });
             return;
         }
         // Versioned resumable SSE stream (opt-in API v1).
-        {
-            const path_parts = splitPath(a, path) catch &.{};
-            if (path_parts.len == 5 and std.mem.eql(u8, path_parts[0], "api") and std.mem.eql(u8, path_parts[1], "v1") and std.mem.eql(u8, path_parts[2], "sessions") and std.mem.eql(u8, path_parts[4], "events")) {
-                if (!hub.api_v1) {
-                    _ = respondJson(&stream, io, a, errResp(a, 404, "API v1 is disabled."));
-                    return;
-                }
-                const sid = path_parts[3];
-                const dir = sessionDir(hub, a, sid) orelse {
-                    _ = respondJson(&stream, io, a, errResp(a, 404, "No such session."));
-                    return;
-                };
-                const after: u64 = blk: {
-                    if (headerOf(&req, "last-event-id")) |v| if (std.fmt.parseInt(u64, v, 10)) |x| break :blk x else |_| {};
-                    if (queryValue(query, "after")) |v| if (std.fmt.parseInt(u64, v, 10)) |x| break :blk x else |_| {};
-                    break :blk 0;
-                };
-                const wait_ms: u64 = blk: {
-                    if (queryValue(query, "max_wait_ms")) |v| if (std.fmt.parseInt(u64, v, 10)) |x| break :blk std.math.clamp(x, 1000, 600000) else |_| {};
-                    break :blk 60000;
-                };
-                streamEventsV1(hub, &stream, a, sid, dir, after, wait_ms);
+        const sse_parts = splitPath(a, path) catch &.{};
+        if (sse_parts.len == 5 and std.mem.eql(u8, sse_parts[0], "api") and std.mem.eql(u8, sse_parts[1], "v1") and std.mem.eql(u8, sse_parts[2], "sessions") and std.mem.eql(u8, sse_parts[4], "events")) {
+            if (!hub.api_v1) {
+                _ = respondJson(&stream, io, a, errResp(a, 404, "API v1 is disabled."));
                 return;
             }
+            const st = settings.loadSettings(io, a);
+            if (v1RateResp(hub, a, &req, st)) |rr| {
+                _ = respondJson(&stream, io, a, rr);
+                return;
+            }
+            const sid = sse_parts[3];
+            const dir = sessionDir(hub, a, sid) orelse {
+                const rr = v1WrapError(a, 404, -32004, "session not found");
+                _ = respondJson(&stream, io, a, rr);
+                hub.auditEvent(method, path, 404, "not_found", "local", "local", (core.now() - started) * 1000.0, 0);
+                return;
+            };
+            const after: u64 = blk: {
+                if (headerOf(&req, "last-event-id")) |v| if (std.fmt.parseInt(u64, v, 10)) |x| break :blk x else |_| {};
+                if (queryValue(query, "after")) |v| if (std.fmt.parseInt(u64, v, 10)) |x| break :blk x else |_| {};
+                break :blk 0;
+            };
+            const wait_ms: u64 = blk: {
+                if (queryValue(query, "max_wait_ms")) |v| if (std.fmt.parseInt(u64, v, 10)) |x| break :blk std.math.clamp(x, 1000, 600000) else |_| {};
+                break :blk 60000;
+            };
+            hub.auditEvent(method, path, 200, "stream", "local", "local", (core.now() - started) * 1000.0, 0);
+            streamEventsV1(hub, &stream, a, sid, dir, after, wait_ms);
+            return;
         }
         if (std.mem.startsWith(u8, path, "/api/v1/")) {
             if (!hub.api_v1) {
                 _ = respondJson(&stream, io, a, errResp(a, 404, "API v1 is disabled."));
                 return;
             }
+            const st = settings.loadSettings(io, a);
+            if (v1RateResp(hub, a, &req, st)) |rr| {
+                _ = respondJson(&stream, io, a, rr);
+                return;
+            }
             const vparts = splitPath(a, path) catch &.{};
             const vresp = apiV1Get(hub, a, &req, vparts);
             _ = respondJson(&stream, io, a, vresp);
+            hub.auditEvent(method, path, vresp.status, outcomeForStatus(vresp.status), "local", "local", (core.now() - started) * 1000.0, 0);
             return;
         }
         if (assets.find(path)) |f| {
@@ -913,7 +1174,6 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
             _ = writeResp(&stream, io, a, .{ .status = 200, .body = body, .content_type = f.mime, .csp = PAGE_CSP });
             return;
         }
-        // Events stream.
         const parts = splitPath(a, path) catch &.{};
         if (parts.len == 4 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "sessions") and std.mem.eql(u8, parts[3], "events")) {
             const sid = parts[2];
@@ -937,76 +1197,159 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
         _ = respondJson(&stream, io, a, resp);
         return;
     }
-    if (std.mem.eql(u8, method, "POST")) {
+
+    if (std.mem.eql(u8, method, "POST") or std.mem.eql(u8, method, "PATCH") or std.mem.eql(u8, method, "DELETE")) {
+        const is_a2a_path = std.mem.eql(u8, path, "/a2a") or std.mem.eql(u8, path, "/api/v1/a2a");
+        if (std.mem.eql(u8, method, "POST") and is_a2a_path) {
+            if (!hub.a2a_enabled) {
+                if (resolveA2AAuth(hub, a, &req, true) == null) {
+                    hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, req.body.len);
+                    _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from TokenCode's own page."));
+                } else {
+                    _ = respondJson(&stream, io, a, errResp(a, 404, "A2A adapter is disabled."));
+                }
+                return;
+            }
+            const tenant = resolveA2AAuth(hub, a, &req, true) orelse {
+                hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, req.body.len);
+                _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from TokenCode's own page."));
+                return;
+            };
+            if (req.body.len > tenant.max_request_bytes) {
+                hub.auditEvent(method, path, 413, "request_too_large", tenant.id, tenant.id, 0, req.body.len);
+                _ = respondJson(&stream, io, a, errResp(a, 413, "The request is too large for this tenant."));
+                return;
+            }
+            const parsed = parseJsonObject(a, req.body);
+            const data = switch (parsed) {
+                .ok => |v| v,
+                .err => |m| {
+                    hub.auditEvent(method, path, 400, "rejected", tenant.id, tenant.id, 0, req.body.len);
+                    _ = respondJson(&stream, io, a, errResp(a, 400, m));
+                    return;
+                },
+            };
+            if (tenant.rate_limit > 0) {
+                const rkey = std.fmt.allocPrint(a, "a2a:{s}", .{tenant.id}) catch "a2a:local";
+                const dec = hub.limiter.check(rkey, tenant.rate_limit, core.now());
+                if (!dec.allowed) {
+                    const id_j: J = JS.get(data, "id") orelse .null;
+                    writeJsonStatus(&stream, io, a, 429, a2aErrorJ(a, id_j, -32029, "tenant rate limit exceeded"));
+                    hub.auditEvent(method, path, 429, "rate_limited", tenant.id, tenant.id, 0, req.body.len);
+                    return;
+                }
+            }
+            const ar = handleA2A(hub, &stream, a, &req, data, tenant);
+            hub.auditEvent(method, path, ar.status, ar.outcome, tenant.id, tenant.id, (core.now() - started) * 1000.0, req.body.len);
+            return;
+        }
         if (!allowed(hub, a, &req, true)) {
+            if (std.mem.startsWith(u8, path, "/api/v1/")) {
+                hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, req.body.len);
+            }
             _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from TokenCode's own page."));
             return;
         }
-        const trimmed = std.mem.trim(u8, req.body, " \t\r\n");
-        const data: J = if (trimmed.len == 0) JS.obj() else blk: {
-            const parsed = JS.parseMaybe(a, trimmed) orelse {
-                _ = respondJson(&stream, io, a, errResp(a, 400, "The request body is not JSON."));
+        const parsed_body = parseJsonObject(a, req.body);
+        const data = switch (parsed_body) {
+            .ok => |v| v,
+            .err => |m| {
+                if (std.mem.startsWith(u8, path, "/api/v1/")) hub.auditEvent(method, path, 400, "rejected", "local", "local", 0, req.body.len);
+                _ = respondJson(&stream, io, a, errResp(a, 400, m));
                 return;
-            };
-            if (parsed != .object) {
-                _ = respondJson(&stream, io, a, errResp(a, 400, "The request body must be a JSON object."));
-                return;
-            }
-            break :blk parsed;
+            },
         };
         const parts = splitPath(a, path) catch &.{};
-        // A2A JSON-RPC adapter endpoint.
-        if (std.mem.eql(u8, path, "/a2a") or std.mem.eql(u8, path, "/api/v1/a2a")) {
-            if (!hub.a2a_enabled) {
-                _ = respondJson(&stream, io, a, errResp(a, 404, "A2A adapter is disabled."));
+        if (std.mem.startsWith(u8, path, "/api/v1/")) {
+            if (!hub.api_v1) {
+                _ = respondJson(&stream, io, a, errResp(a, 404, "API v1 is disabled."));
                 return;
             }
-            handleA2A(hub, &stream, a, &req, data);
-            return;
-        }
-        // Signed team webhook adapter.
-        if (std.mem.eql(u8, path, "/api/v1/webhooks/team")) {
-            if (!hub.api_v1 or !hub.webhooks_enabled) {
-                _ = respondJson(&stream, io, a, errResp(a, 404, "Webhook adapter is disabled."));
+            const st = settings.loadSettings(io, a);
+            if (v1RateResp(hub, a, &req, st)) |rr| {
+                _ = respondJson(&stream, io, a, rr);
                 return;
             }
-            const wr = handleWebhook(hub, a, &req, data);
-            _ = respondJson(&stream, io, a, wr);
-            return;
-        }
-        // API v1 message/turn endpoint accepts an idempotency key and streams t=
-        // progress through the v1 SSE stream after returning 202.
-        {
-            const vp = splitPath(a, path) catch &.{};
-            const is_msg = vp.len == 5 and std.mem.eql(u8, vp[0], "api") and std.mem.eql(u8, vp[1], "v1") and std.mem.eql(u8, vp[2], "sessions") and (std.mem.eql(u8, vp[4], "messages") or std.mem.eql(u8, vp[4], "turns"));
-            if (is_msg) {
-                if (!hub.api_v1) {
-                    _ = respondJson(&stream, io, a, errResp(a, 404, "API v1 is disabled."));
+            if (std.mem.eql(u8, method, "POST") and std.mem.eql(u8, path, "/api/v1/webhooks/team")) {
+                if (!hub.webhooks_enabled) {
+                    const rr = v1WrapError(a, 404, -32601, "Webhook adapter is disabled.");
+                    _ = respondJson(&stream, io, a, rr);
+                    hub.auditEvent(method, path, 404, "not_found", "local", "local", (core.now() - started) * 1000.0, req.body.len);
                     return;
                 }
-                const sid = vp[3];
+                const wr = handleWebhook(hub, a, &req, data);
+                _ = respondJson(&stream, io, a, wr);
+                hub.auditEvent(method, path, wr.status, outcomeForStatus(wr.status), "local", "local", (core.now() - started) * 1000.0, req.body.len);
+                return;
+            }
+            if (std.mem.eql(u8, method, "PATCH")) {
+                var rr: Resp = undefined;
+                if (parts.len == 4 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "v1") and std.mem.eql(u8, parts[2], "sessions")) {
+                    const p = cloneParamsWithId(a, data, parts[3]);
+                    rr = v1Call(hub, a, "session.update", p);
+                } else if (parts.len == 4 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "v1") and std.mem.eql(u8, parts[2], "approvals")) {
+                    const p = cloneParamsWithId(a, data, parts[3]);
+                    rr = v1Call(hub, a, "approval.decide", p);
+                } else {
+                    rr = v1WrapError(a, 404, -32601, "route not found");
+                }
+                _ = respondJson(&stream, io, a, rr);
+                hub.auditEvent(method, path, rr.status, outcomeForStatus(rr.status), "local", "local", (core.now() - started) * 1000.0, req.body.len);
+                return;
+            }
+            if (std.mem.eql(u8, method, "DELETE")) {
+                var rr: Resp = undefined;
+                if (parts.len == 4 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "v1") and std.mem.eql(u8, parts[2], "sessions")) {
+                    var p = JS.obj();
+                    JS.putStr(a, &p, "id", parts[3]) catch {};
+                    rr = v1Call(hub, a, "session.delete", p);
+                } else if (parts.len == 4 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "v1") and std.mem.eql(u8, parts[2], "approvals")) {
+                    var p = JS.obj();
+                    JS.putStr(a, &p, "id", parts[3]) catch {};
+                    rr = v1Call(hub, a, "approval.cancel", p);
+                } else {
+                    rr = v1WrapError(a, 404, -32601, "route not found");
+                }
+                _ = respondJson(&stream, io, a, rr);
+                hub.auditEvent(method, path, rr.status, outcomeForStatus(rr.status), "local", "local", (core.now() - started) * 1000.0, req.body.len);
+                return;
+            }
+            // API v1 message/turn endpoint accepts an idempotency key and streams
+            // progress through the v1 SSE stream after returning 202.
+            const is_msg = parts.len == 5 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "v1") and std.mem.eql(u8, parts[2], "sessions") and (std.mem.eql(u8, parts[4], "messages") or std.mem.eql(u8, parts[4], "turns"));
+            if (is_msg) {
+                const sid = parts[3];
                 const dir = sessionDir(hub, a, sid) orelse {
-                    _ = respondJson(&stream, io, a, errResp(a, 404, "No such session."));
+                    const rr = v1WrapError(a, 404, -32004, "session not found");
+                    _ = respondJson(&stream, io, a, rr);
+                    hub.auditEvent(method, path, 404, "not_found", "local", "local", (core.now() - started) * 1000.0, req.body.len);
                     return;
                 };
                 const idem_key = headerOf(&req, "idempotency-key") orelse JS.string(data, "idempotency_key") orelse "";
                 if (idem_key.len > 200) {
-                    _ = respondJson(&stream, io, a, errResp(a, 400, "Idempotency key is too long."));
+                    const rr = v1WrapError(a, 400, -32602, "idempotency key is too long");
+                    _ = respondJson(&stream, io, a, rr);
+                    hub.auditEvent(method, path, 400, "rejected", "local", "local", (core.now() - started) * 1000.0, req.body.len);
                     return;
                 }
                 if (idem_key.len > 0) {
                     if (hub.idemGet(idem_key)) |ent| {
                         _ = respondJson(&stream, io, a, .{ .status = ent.status, .body = ent.body, .content_type = ent.content_type });
+                        hub.auditEvent(method, path, ent.status, "ok", "local", "local", (core.now() - started) * 1000.0, req.body.len);
                         return;
                     }
                 }
                 const text = std.mem.trim(u8, JS.string(data, "text") orelse "", " \t\r\n");
                 if (text.len == 0) {
-                    _ = respondJson(&stream, io, a, errResp(a, 400, "The message is empty."));
+                    const rr = v1WrapError(a, 400, -32602, "the message is empty");
+                    _ = respondJson(&stream, io, a, rr);
+                    hub.auditEvent(method, path, 400, "rejected", "local", "local", (core.now() - started) * 1000.0, req.body.len);
                     return;
                 }
                 if (hub.busy(sid)) {
-                    _ = respondJson(&stream, io, a, errResp(a, 409, "Session is busy with another turn."));
+                    const rr = v1WrapError(a, 409, -32009, "session is busy with another turn");
+                    _ = respondJson(&stream, io, a, rr);
+                    hub.auditEvent(method, path, 409, "conflict", "local", "local", (core.now() - started) * 1000.0, req.body.len);
                     return;
                 }
                 const turn_id = std.fmt.allocPrint(a, "turn-{s}", .{core.randomHex(io, a, 6) catch "000000"}) catch "turn";
@@ -1020,28 +1363,30 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
                 const resp_acc = Resp{ .status = 202, .body = JS.unicode(a, accepted) catch "{}", .content_type = "application/json; charset=utf-8", .cache_control = "no-store" };
                 if (idem_key.len > 0) hub.idemPut(idem_key, resp_acc);
                 _ = respondJson(&stream, io, a, resp_acc);
+                hub.auditEvent(method, path, 202, "accepted", "local", "local", (core.now() - started) * 1000.0, req.body.len);
                 io.sleep(.fromMilliseconds(10), .awake) catch {};
                 maybeRunMessage(hub, sid, dir, data, null, null);
                 return;
             }
-            if (vp.len >= 3 and std.mem.eql(u8, vp[0], "api") and std.mem.eql(u8, vp[1], "v1")) {
-                if (!hub.api_v1) {
-                    _ = respondJson(&stream, io, a, errResp(a, 404, "API v1 is disabled."));
+            const idem_key = headerOf(&req, "idempotency-key") orelse JS.string(data, "idempotency_key") orelse "";
+            if (idem_key.len > 0 and idem_key.len <= 200) {
+                if (hub.idemGet(idem_key)) |ent| {
+                    _ = respondJson(&stream, io, a, .{ .status = ent.status, .body = ent.body, .content_type = ent.content_type });
+                    hub.auditEvent(method, path, ent.status, "ok", "local", "local", (core.now() - started) * 1000.0, req.body.len);
                     return;
                 }
-                const idem_key = headerOf(&req, "idempotency-key") orelse JS.string(data, "idempotency_key") orelse "";
-                if (idem_key.len > 0 and idem_key.len <= 200) {
-                    if (hub.idemGet(idem_key)) |ent| {
-                        _ = respondJson(&stream, io, a, .{ .status = ent.status, .body = ent.body, .content_type = ent.content_type });
-                        return;
-                    }
-                }
-                const r_v1 = apiV1Post(hub, a, &req, vp, data);
-                if (idem_key.len > 0 and idem_key.len <= 200 and r_v1.status >= 200 and r_v1.status < 300) hub.idemPut(idem_key, r_v1);
-                _ = respondJson(&stream, io, a, r_v1);
-                return;
             }
+            const r_v1 = apiV1Post(hub, a, &req, parts, data);
+            if (idem_key.len > 0 and idem_key.len <= 200 and r_v1.status >= 200 and r_v1.status < 300) hub.idemPut(idem_key, r_v1);
+            _ = respondJson(&stream, io, a, r_v1);
+            hub.auditEvent(method, path, r_v1.status, outcomeForStatus(r_v1.status), "local", "local", (core.now() - started) * 1000.0, req.body.len);
+            return;
         }
+        if (!std.mem.eql(u8, method, "POST")) {
+            _ = respondJson(&stream, io, a, errResp(a, 404, "Not found."));
+            return;
+        }
+        // Legacy POST surface.
         if (parts.len == 4 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "sessions") and std.mem.eql(u8, parts[3], "message")) {
             const sid = parts[2];
             const dir = sessionDir(hub, a, sid) orelse {
@@ -1065,10 +1410,9 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
             var snaps = snapshots_mod.Snapshots.create(io, a, dir, workdir);
             const first_line = if (std.mem.indexOfScalar(u8, text, '\n')) |i| text[0..i] else text;
             const commit_id = snaps.checkpoint(first_line);
-            var started = JS.obj();
-            JS.putStr(a, &started, "result", "started") catch {};
-            _ = respondJson(&stream, io, a, jsonResp(a, started));
-            // Give the response bytes a moment to reach the browser before this task blocks on the turn.
+            var started_j = JS.obj();
+            JS.putStr(a, &started_j, "result", "started") catch {};
+            _ = respondJson(&stream, io, a, jsonResp(a, started_j));
             io.sleep(.fromMilliseconds(10), .awake) catch {};
             maybeRunMessage(hub, sid, dir, data, &snaps, commit_id);
             return;
@@ -1118,10 +1462,11 @@ fn streamEvents(hub: *Hub, stream: *Io.net.Stream, a: Allocator, sid: []const u8
         var batch: std.ArrayList(Event) = .empty;
         defer batch.deinit(a);
         hub.mutex.lock(io) catch return;
-        for (hub.events.items) |ev| {
+        for (hub.journal.events.items) |ev| {
             if (ev.seq <= last_seq) continue;
             if (ev.session != null and !std.mem.eql(u8, ev.session.?, sid)) continue;
-            batch.append(a, ev) catch {};
+            const lc = a.dupe(u8, ev.line) catch continue;
+            batch.append(a, .{ .seq = ev.seq, .session = null, .line = lc }) catch {};
         }
         hub.mutex.unlock(io);
         for (batch.items) |ev| {
@@ -1164,14 +1509,10 @@ fn streamEventsV1(hub: *Hub, stream: *Io.net.Stream, a: Allocator, sid: []const 
     var oldest_sid: u64 = 0;
     var has_oldest = false;
     hub.mutex.lock(io) catch return;
-    last_sid = hub.session_seq.get(sid) orelse 0;
-    for (hub.events.items) |ev| {
-        if (ev.session) |es| if (std.mem.eql(u8, es, sid)) {
-            if (!has_oldest or ev.seq < oldest_sid) {
-                oldest_sid = ev.seq;
-                has_oldest = true;
-            }
-        };
+    last_sid = hub.journal.lastSeqFor(sid);
+    if (hub.journal.oldestFor(sid)) |oldest| {
+        oldest_sid = oldest;
+        has_oldest = true;
     }
     hub.mutex.unlock(io);
     if (!sendSseHead(stream, io, a)) return;
@@ -1198,13 +1539,15 @@ fn streamEventsV1(hub: *Hub, stream: *Io.net.Stream, a: Allocator, sid: []const 
         defer batch.deinit(a);
         var sid_last: u64 = last_sid;
         hub.mutex.lock(io) catch return;
-        sid_last = hub.session_seq.get(sid) orelse last_sid;
-        for (hub.events.items) |ev| {
+        sid_last = hub.journal.lastSeqFor(sid);
+        if (sid_last < last_sid) sid_last = last_sid;
+        for (hub.journal.events.items) |ev| {
             if (ev.seq <= last) continue;
             if (ev.session) |es| {
                 if (!std.mem.eql(u8, es, sid)) continue;
             } else continue;
-            batch.append(a, ev) catch {};
+            const lc = a.dupe(u8, ev.line) catch continue;
+            batch.append(a, .{ .seq = ev.seq, .session = null, .line = lc }) catch {};
         }
         hub.mutex.unlock(io);
         if (batch.items.len > 0 and batch.items[0].seq > last + 1 and last < sid_last) {
@@ -1265,28 +1608,77 @@ fn cloneParamsWithId(a: Allocator, data: J, id: []const u8) J {
     return o;
 }
 
+fn putQueryParam(a: Allocator, target: *J, query: []const u8, key: []const u8) void {
+    if (queryDecoded(a, query, key)) |v| JS.putStr(a, target, key, v) catch {};
+}
+
 fn apiV1Get(hub: *Hub, a: Allocator, req: *const Request, parts: []const []const u8) Resp {
     const io = hub.io;
     const query = queryToObj(a, req.query);
     if (parts.len == 3 and std.mem.eql(u8, parts[2], "health")) return v1WrapResult(a, healthJ(hub, a));
-    if (parts.len == 3 and std.mem.eql(u8, parts[2], "permissions")) return v1WrapResult(a, permissions.diagnosticsJ(io, a, permissions.globalConfigView(a, settings.loadSettings(io, a)), "default", .{}));
-    if (parts.len == 3 and std.mem.eql(u8, parts[2], "approvals")) {
-        var p = JS.obj();
-        if (JS.string(query, "session")) |v| JS.putStr(a, &p, "session", v) catch {};
-        if (JS.string(query, "status")) |v| JS.putStr(a, &p, "status", v) catch {};
-        return v1Call(hub, a, "approval.list", p);
+    if (parts.len == 3 and std.mem.eql(u8, parts[2], "audit")) {
+        var after: u64 = 0;
+        if (queryDecoded(a, req.query, "after")) |v| {
+            if (std.fmt.parseInt(u64, v, 10)) |n| after = n else |_| {}
+        }
+        const limit_i = if (queryDecoded(a, req.query, "limit")) |v| (std.fmt.parseInt(usize, v, 10) catch 100) else 100;
+        const page = hub.audit.page(a, after, limit_i);
+        var entries = JS.arr(a);
+        for (page.entries) |e| {
+            if (JS.parseMaybe(a, e.line)) |ev| entries.array.append(ev) catch {};
+        }
+        var o = JS.obj();
+        JS.put(a, &o, "events", entries) catch {};
+        if (page.next_after) |n| JS.putStr(a, &o, "next_cursor", std.fmt.allocPrint(a, "{d}", .{n}) catch "") catch {} else JS.putNull(a, &o, "next_cursor") catch {};
+        return v1WrapResult(a, o);
     }
+    if (parts.len == 3 and std.mem.eql(u8, parts[2], "permissions")) return v1WrapResult(a, permissions.diagnosticsJ(io, a, permissions.globalConfigView(a, settings.loadSettings(io, a)), "default", .{}));
     if (parts.len == 4 and std.mem.eql(u8, parts[2], "approvals")) {
         var p = JS.obj();
         JS.putStr(a, &p, "id", parts[3]) catch {};
         return v1Call(hub, a, "approval.get", p);
     }
+    if (parts.len == 3 and (std.mem.eql(u8, parts[2], "search"))) {
+        const q = queryDecoded(a, req.query, "q") orelse queryDecoded(a, req.query, "search") orelse "";
+        if (std.mem.trim(u8, q, " \t\r\n").len == 0) return v1WrapError(a, 400, -32602, "session search needs q");
+        var p = JS.obj();
+        JS.putStr(a, &p, "q", q) catch {};
+        putQueryParam(a, &p, req.query, "limit");
+        putQueryParam(a, &p, req.query, "cursor");
+        return v1Call(hub, a, "session.search", p);
+    }
+    if (parts.len == 3 and std.mem.eql(u8, parts[2], "approvals")) {
+        var p = JS.obj();
+        putQueryParam(a, &p, req.query, "session");
+        putQueryParam(a, &p, req.query, "status");
+        putQueryParam(a, &p, req.query, "limit");
+        putQueryParam(a, &p, req.query, "cursor");
+        if (JS.get(p, "cursor") == null) putQueryParam(a, &p, req.query, "offset");
+        return v1Call(hub, a, "approval.list", p);
+    }
     if (parts.len == 3 and std.mem.eql(u8, parts[2], "capabilities")) return v1Call(hub, a, "capabilities", JS.obj());
     if (parts.len == 3 and std.mem.eql(u8, parts[2], "sessions")) {
         var p = JS.obj();
-        if (JS.string(query, "limit")) |v| JS.putStr(a, &p, "limit", v) catch {};
-        if (JS.string(query, "cursor")) |v| JS.putStr(a, &p, "cursor", v) catch {};
+        putQueryParam(a, &p, req.query, "limit");
+        putQueryParam(a, &p, req.query, "cursor");
+        putQueryParam(a, &p, req.query, "q");
+        putQueryParam(a, &p, req.query, "search");
+        putQueryParam(a, &p, req.query, "cwd");
+        putQueryParam(a, &p, req.query, "status");
+        const raw_pin = queryDecoded(a, req.query, "pinned");
+        if (raw_pin) |v| JS.putBool(a, &p, "pinned", std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "1")) catch {};
+        const raw_arch = queryDecoded(a, req.query, "archived");
+        if (raw_arch) |v| JS.putBool(a, &p, "archived", std.mem.eql(u8, v, "true") or std.mem.eql(u8, v, "1")) catch {};
         return v1Call(hub, a, "session.list", p);
+    }
+    if (parts.len == 4 and std.mem.eql(u8, parts[2], "sessions") and std.mem.eql(u8, parts[3], "search")) {
+        const q = queryDecoded(a, req.query, "q") orelse queryDecoded(a, req.query, "search") orelse "";
+        if (std.mem.trim(u8, q, " \t\r\n").len == 0) return v1WrapError(a, 400, -32602, "session search needs q");
+        var p = JS.obj();
+        JS.putStr(a, &p, "q", q) catch {};
+        putQueryParam(a, &p, req.query, "limit");
+        putQueryParam(a, &p, req.query, "cursor");
+        return v1Call(hub, a, "session.search", p);
     }
     if (parts.len == 4 and std.mem.eql(u8, parts[2], "sessions")) {
         const dir = sessionDir(hub, a, parts[3]) orelse return v1WrapError(a, 404, -32004, "session not found");
@@ -1299,6 +1691,12 @@ fn apiV1Get(hub: *Hub, a: Allocator, req: *const Request, parts: []const []const
         JS.put(a, &o, "history", historyFor(io, a, dir)) catch {};
         JS.putStr(a, &o, "context", session.contextBlock(io, a, cwd, trusted) catch "") catch {};
         JS.put(a, &o, "config", cfg.v) catch {};
+        var gp = JS.obj();
+        JS.putStr(a, &gp, "id", parts[3]) catch {};
+        switch (sdk.dispatch(io, a, "session.get", gp)) {
+            .ok => |v| JS.put(a, &o, "session", v) catch {},
+            .err => {},
+        }
         return v1WrapResult(a, o);
     }
     if (parts.len == 5 and std.mem.eql(u8, parts[2], "sessions")) {
@@ -1354,6 +1752,21 @@ fn apiV1Post(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
     if (parts.len == 3 and std.mem.eql(u8, parts[2], "sessions")) return v1Call(hub, a, "session.create", data);
     if (parts.len >= 4 and std.mem.eql(u8, parts[2], "approvals")) {
         const id = parts[3];
+        if (parts.len == 5 and (std.mem.eql(u8, parts[4], "decision") or std.mem.eql(u8, parts[4], "resolve"))) {
+            var p = JS.obj();
+            JS.putStr(a, &p, "id", id) catch {};
+            if (JS.string(data, "decision")) |d| JS.putStr(a, &p, "decision", d) catch {};
+            if (JS.string(data, "reason")) |r| JS.putStr(a, &p, "reason", r) catch {};
+            if (JS.string(data, "actor")) |r| JS.putStr(a, &p, "actor", r) catch {};
+            return v1Call(hub, a, "approval.decide", p);
+        }
+        if (parts.len == 5 and std.mem.eql(u8, parts[4], "cancel")) {
+            var p = JS.obj();
+            JS.putStr(a, &p, "id", id) catch {};
+            if (JS.string(data, "reason")) |r| JS.putStr(a, &p, "reason", r) catch {};
+            if (JS.string(data, "actor")) |r| JS.putStr(a, &p, "actor", r) catch {};
+            return v1Call(hub, a, "approval.cancel", p);
+        }
         if (parts.len == 4 or (parts.len == 5 and std.mem.eql(u8, parts[4], "decision"))) {
             var p = JS.obj();
             JS.putStr(a, &p, "id", id) catch {};
@@ -1367,6 +1780,11 @@ fn apiV1Post(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
     if (parts.len == 5 and std.mem.eql(u8, parts[2], "sessions")) {
         const sid = parts[3];
         const dir = sessionDir(hub, a, sid) orelse return v1WrapError(a, 404, -32004, "session not found");
+        if (std.mem.eql(u8, parts[4], "delete")) {
+            var p = JS.obj();
+            JS.putStr(a, &p, "id", sid) catch {};
+            return v1Call(hub, a, "session.delete", p);
+        }
         if (std.mem.eql(u8, parts[4], "interrupt")) {
             const ok_int = hub.interrupt(sid);
             var o = JS.obj();
@@ -1491,7 +1909,7 @@ fn handleWebhook(hub: *Hub, a: Allocator, req: *const Request, data: J) Resp {
             .ok => |d| d,
             .err => |m| return v1WrapError(a, 500, -32000, m),
         };
-        runTurnProcess(hub, std.fs.path.basename(dir), dir, text, true, null, null);
+        runTurnProcess(hub, std.fs.path.basename(dir), dir, text, true, null, null, null);
         const meta = sessionMeta(io, a, dir);
         var o = JS.obj();
         JS.putStr(a, &o, "session", std.fs.path.basename(dir)) catch {};
@@ -1522,65 +1940,245 @@ fn a2aResultJ(a: Allocator, id: J, result: J) J {
 }
 
 fn writeJsonResp(stream: *Io.net.Stream, hub: *Hub, a: Allocator, body: J) void {
-    _ = writeResp(stream, hub.io, a, .{ .status = 200, .body = JS.unicode(a, body) catch "{}", .content_type = "application/json; charset=utf-8", .cache_control = "no-store" });
+    writeJsonStatus(stream, hub.io, a, 200, body);
 }
 
-fn writeA2aSseEvent(stream: *Io.net.Stream, io: Io, a: Allocator, payload: J) bool {
+fn writeA2aSseEventId(stream: *Io.net.Stream, io: Io, a: Allocator, seq: ?u32, payload: J) bool {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
+    if (seq) |s| out.appendSlice(a, std.fmt.allocPrint(a, "id: {d}\n", .{s}) catch "") catch return false;
     out.appendSlice(a, "data: ") catch return false;
     out.appendSlice(a, JS.compact(a, payload) catch "{}") catch return false;
     out.appendSlice(a, "\n\n") catch return false;
     return writeAll(stream, io, out.items);
 }
 
-fn handleA2A(hub: *Hub, stream: *Io.net.Stream, a: Allocator, req: *const Request, data: J) void {
-    _ = req;
+fn writeA2aSseEvent(stream: *Io.net.Stream, io: Io, a: Allocator, payload: J) bool {
+    return writeA2aSseEventId(stream, io, a, null, payload);
+}
+
+const A2AResult = struct {
+    status: u16 = 200,
+    outcome: []const u8 = "ok",
+};
+
+fn a2aReplyError(stream: *Io.net.Stream, hub: *Hub, a: Allocator, id_j: J, code: i64, message: []const u8, outcome: []const u8) A2AResult {
+    writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, code, message));
+    return .{ .status = 200, .outcome = outcome };
+}
+
+fn a2aStatusEventJ(a: Allocator, task_id: []const u8, context_id: []const u8, state: a2a_mod.State, message: []const u8, final: bool) J {
+    var o = JS.obj();
+    JS.putStr(a, &o, "taskId", task_id) catch {};
+    JS.putStr(a, &o, "contextId", context_id) catch {};
+    JS.putStr(a, &o, "kind", "status-update") catch {};
+    var st = JS.obj();
+    JS.putStr(a, &st, "state", state.wire()) catch {};
+    JS.putStr(a, &st, "timestamp", core.isoUtc(a, core.now()) catch "") catch {};
+    if (message.len != 0) {
+        var m = JS.obj();
+        JS.putStr(a, &m, "role", "agent") catch {};
+        JS.putStr(a, &m, "messageId", std.fmt.allocPrint(a, "msg-{s}-status", .{task_id}) catch "msg-status") catch {};
+        var ps = JS.arr(a);
+        var part = JS.obj();
+        JS.putStr(a, &part, "type", "text") catch {};
+        JS.putStr(a, &part, "text", message) catch {};
+        ps.array.append(part) catch {};
+        JS.put(a, &m, "parts", ps) catch {};
+        JS.put(a, &st, "message", m) catch {};
+    }
+    JS.put(a, &o, "status", st) catch {};
+    JS.putBool(a, &o, "final", final) catch {};
+    return o;
+}
+
+fn a2aArtifactEventJ(a: Allocator, task_id: []const u8, context_id: []const u8, artifact: J, append_flag: bool, last_chunk: bool) J {
+    var o = JS.obj();
+    JS.putStr(a, &o, "taskId", task_id) catch {};
+    JS.putStr(a, &o, "contextId", context_id) catch {};
+    JS.putStr(a, &o, "kind", "artifact-update") catch {};
+    JS.put(a, &o, "artifact", artifact) catch {};
+    JS.putBool(a, &o, "append", append_flag) catch {};
+    JS.putBool(a, &o, "lastChunk", last_chunk) catch {};
+    return o;
+}
+
+fn textArtifactJ(a: Allocator, task_id: []const u8, artifact_id: []const u8, text: []const u8) J {
+    var art = JS.obj();
+    JS.putStr(a, &art, "artifactId", artifact_id) catch {};
+    JS.putStr(a, &art, "name", std.fmt.allocPrint(a, "result-{s}", .{task_id}) catch "result") catch {};
+    var ps = JS.arr(a);
+    var part = JS.obj();
+    JS.putStr(a, &part, "type", "text") catch {};
+    JS.putStr(a, &part, "text", text) catch {};
+    ps.array.append(part) catch {};
+    JS.put(a, &art, "parts", ps) catch {};
+    return art;
+}
+
+fn publishTaskEvent(hub: *Hub, a: Allocator, stream_opt: ?*Io.net.Stream, id_j: J, task_id: []const u8, owner: []const u8, payload: J, write_stream: bool) ?u32 {
+    const line = JS.compact(a, payload) catch return null;
+    const seq = hub.a2a.publish(task_id, owner, line) orelse return null;
+    if (write_stream) {
+        if (stream_opt) |st| {
+            const wrapped = a2aResultJ(a, id_j, payload);
+            _ = writeA2aSseEventId(st, hub.io, a, seq, wrapped);
+        }
+    }
+    return seq;
+}
+
+const A2AObserver = struct {
+    hub: *Hub,
+    stream: ?*Io.net.Stream,
+    id_j: J,
+    task_id: []const u8,
+    context_id: []const u8,
+    owner: []const u8,
+
+    fn onEvent(ctx: *anyopaque, a: Allocator, ev: J) void {
+        const self: *A2AObserver = @ptrCast(@alignCast(ctx));
+        const typ = JS.string(ev, "type") orelse return;
+        var payload: ?J = null;
+        if (std.mem.eql(u8, typ, "text")) {
+            const delta = JS.string(ev, "delta") orelse return;
+            if (delta.len == 0) return;
+            const artifact = textArtifactJ(a, self.task_id, std.fmt.allocPrint(a, "artifact-{s}-stream", .{self.task_id}) catch "artifact-stream", delta);
+            payload = a2aArtifactEventJ(a, self.task_id, self.context_id, artifact, true, false);
+        } else if (std.mem.eql(u8, typ, "tool_start")) {
+            const name = JS.string(ev, "name") orelse "tool";
+            payload = a2aStatusEventJ(a, self.task_id, self.context_id, .working, std.fmt.allocPrint(a, "tool {s} started", .{providers.utf8Take(name, 80)}) catch "tool started", false);
+        } else if (std.mem.eql(u8, typ, "tool_end")) {
+            const name = JS.string(ev, "name") orelse "tool";
+            payload = a2aStatusEventJ(a, self.task_id, self.context_id, .working, std.fmt.allocPrint(a, "tool {s} finished", .{providers.utf8Take(name, 80)}) catch "tool finished", false);
+        }
+        if (payload) |p| {
+            _ = publishTaskEvent(self.hub, a, self.stream, self.id_j, self.task_id, self.owner, p, self.stream != null);
+        }
+    }
+};
+
+fn stageAttachments(io: Io, a: Allocator, dir: []const u8, text: []const u8, attachments: []const a2a_mod.Attachment) []const u8 {
+    if (attachments.len == 0) return text;
+    const att_dir = std.fs.path.join(a, &.{ dir, "attachments" }) catch return text;
+    fsutil.makePath(io, att_dir);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    out.appendSlice(a, text) catch return text;
+    for (attachments) |att| {
+        const path = std.fs.path.join(a, &.{ att_dir, att.name }) catch continue;
+        fsutil.writeFile(io, a, path, att.bytes, 0o600) catch continue;
+        const header = std.fmt.allocPrint(a, "\n\n[attachment name={s} mimeType={s} bytes={d} path={s}]\n", .{ att.name, att.mime_type, att.bytes.len, path }) catch continue;
+        if (out.items.len + header.len > a2a_mod.MAX_TEXT) continue;
+        out.appendSlice(a, header) catch return text;
+        const textual = std.mem.startsWith(u8, att.mime_type, "text/") or std.mem.eql(u8, att.mime_type, "application/json");
+        if (textual and att.bytes.len <= 32 * 1024 and out.items.len + att.bytes.len <= a2a_mod.MAX_TEXT and std.unicode.utf8ValidateSlice(att.bytes)) {
+            out.appendSlice(a, att.bytes) catch return text;
+        }
+    }
+    return out.toOwnedSlice(a) catch text;
+}
+
+fn pathInsideRoot(root: []const u8, target: []const u8) bool {
+    if (std.mem.eql(u8, root, "/")) return target.len > 0 and target[0] == '/';
+    return target.len > root.len and std.mem.startsWith(u8, target, root) and target[root.len] == '/';
+}
+
+fn collectA2AFileArtifacts(hub: *Hub, a: Allocator, stream_opt: ?*Io.net.Stream, id_j: J, task_id: []const u8, context_id: []const u8, owner: []const u8, cwd: []const u8, tenant: *const a2a_mod.TenantPolicy, snaps: *snapshots_mod.Snapshots, write_stream: bool) void {
+    const io = hub.io;
+    const entries = snaps.readEntries();
+    if (entries != .array or entries.array.items.len == 0) return;
+    const last = entries.array.items[entries.array.items.len - 1];
+    const commit_id = JS.string(last, "commit") orelse return;
+    switch (snaps.diff(commit_id, null, 400_000, "")) {
+        .ok => |d| {
+            const root = fsutil.canonicalize(io, a, cwd);
+            var count: usize = 0;
+            for (d.files.array.items) |f| {
+                if (count >= 8) break;
+                const raw_path = JS.string(f, "path") orelse continue;
+                const status = JS.string(f, "status") orelse "";
+                if (std.mem.indexOf(u8, status, "delet") != null or std.mem.indexOf(u8, status, "remov") != null) continue;
+                const joined = if (std.fs.path.isAbsolute(raw_path)) raw_path else (std.fs.path.join(a, &.{ cwd, raw_path }) catch continue);
+                const target = fsutil.canonicalize(io, a, joined);
+                if (!pathInsideRoot(root, target)) continue;
+                const st = Io.Dir.cwd().statFile(io, target, .{}) catch continue;
+                if (st.kind != .file or st.size <= 0 or st.size > tenant.max_file_bytes) continue;
+                const name = std.fs.path.basename(target);
+                const mime = a2a_mod.mimeForName(name) orelse continue;
+                if (!a2a_mod.mimeAllowed(mime, tenant.allowed_mime_types)) continue;
+                const bytes = fsutil.readFile(io, a, target, tenant.max_file_bytes + 1) orelse continue;
+                if (bytes.len > tenant.max_file_bytes) continue;
+                const artifact = a2a_mod.fileArtifactJ(a, std.fmt.allocPrint(a, "artifact-{s}-file-{d}", .{ task_id, count }) catch "artifact-file", name, mime, bytes) catch continue;
+                const art_line = JS.compact(a, artifact) catch continue;
+                if (!hub.a2a.addArtifact(task_id, owner, art_line)) break;
+                const payload = a2aArtifactEventJ(a, task_id, context_id, artifact, false, true);
+                _ = publishTaskEvent(hub, a, stream_opt, id_j, task_id, owner, payload, write_stream);
+                count += 1;
+            }
+        },
+        .err => {},
+    }
+}
+
+fn handleA2A(hub: *Hub, stream: *Io.net.Stream, a: Allocator, req: *const Request, data: J, tenant: *const a2a_mod.TenantPolicy) A2AResult {
     const io = hub.io;
     const id_j: J = JS.get(data, "id") orelse .null;
     if (!std.mem.eql(u8, JS.string(data, "jsonrpc") orelse "", "2.0")) {
-        writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32600, "jsonrpc must be \"2.0\""));
-        return;
+        return a2aReplyError(stream, hub, a, id_j, -32600, "jsonrpc must be \"2.0\"", "rejected");
     }
     const method = JS.string(data, "method") orelse {
-        writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32600, "missing method"));
-        return;
+        return a2aReplyError(stream, hub, a, id_j, -32600, "missing method", "rejected");
     };
     const params = JS.get(data, "params") orelse JS.obj();
-    const owner = core.sha256Hex(a, hub.token) catch "local-owner";
+    const owner = tenant.owner;
     if (std.mem.eql(u8, method, "message/send") or std.mem.eql(u8, method, "message/stream")) {
-        const ex = switch (a2a_mod.extractMessage(a, params)) {
-            .ok => |v| v,
-            .err => |m| {
-                writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32602, m));
-                return;
-            },
-        };
         const st = settings.loadSettings(io, a);
         const cwd = if (JS.string(st, "a2a_workspace")) |w| (if (std.fs.path.isAbsolute(w) and fsutil.isDir(io, w)) w else hub.cwd) else hub.cwd;
+        const ex = switch (a2a_mod.extractMessageForWorkspace(a, io, params, cwd, tenant.filePolicy())) {
+            .ok => |v| v,
+            .err => |m| return a2aReplyError(stream, hub, a, id_j, -32602, m, "rejected"),
+        };
         const created = session.create(io, a, cwd, false, JS.obj(), false) catch |e| {
-            writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32603, @errorName(e)));
-            return;
+            return a2aReplyError(stream, hub, a, id_j, -32603, @errorName(e), "error");
         };
         const dir = switch (created) {
             .ok => |d| d,
-            .err => |m| {
-                writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32000, m));
-                return;
-            },
+            .err => |m| return a2aReplyError(stream, hub, a, id_j, -32000, m, "error"),
         };
         const sid = std.fs.path.basename(dir);
-        const task = hub.a2a.create(owner, sid, ex.text, ex.context_id) orelse {
-            writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32000, "task store is full or unavailable"));
-            return;
+        const prompt_text = stageAttachments(io, a, dir, ex.text, ex.attachments);
+        const task = switch (hub.a2a.createWithQuota(owner, sid, prompt_text, ex.context_id, tenant.max_tasks, tenant.max_active)) {
+            .ok => |t| t,
+            .err => |m| return a2aReplyError(stream, hub, a, id_j, -32000, m, "quota_rejected"),
         };
         _ = hub.a2a.update(task.id, .working, "", null);
         const is_stream = std.mem.eql(u8, method, "message/stream");
+        var stream_opt: ?*Io.net.Stream = null;
         if (is_stream) {
-            if (!sendSseHead(stream, io, a)) return;
-            _ = writeA2aSseEvent(stream, io, a, a2aResultJ(a, id_j, a2a_mod.taskJ(a, task)));
+            if (!sendSseHead(stream, io, a)) {
+                _ = hub.a2a.update(task.id, .failed, "", "stream disconnected");
+                return .{ .outcome = "stream_error" };
+            }
+            stream_opt = stream;
         }
-        runTurnProcess(hub, sid, dir, ex.text, true, null, null);
+        var observer_ctx = A2AObserver{
+            .hub = hub,
+            .stream = stream_opt,
+            .id_j = id_j,
+            .task_id = task.id,
+            .context_id = task.context_id,
+            .owner = owner,
+        };
+        const observer = RunObserver{ .ctx = @ptrCast(&observer_ctx), .onEvent = A2AObserver.onEvent };
+        const initial_task = a2a_mod.taskJ(a, task);
+        const init_seq = publishTaskEvent(hub, a, stream_opt, id_j, task.id, owner, initial_task, is_stream);
+        if (is_stream and init_seq == null) {
+            _ = writeA2aSseEventId(stream, io, a, null, a2aResultJ(a, id_j, initial_task));
+        }
+        var snaps = snapshots_mod.Snapshots.create(io, a, dir, cwd);
+        const commit_id = snaps.checkpoint("a2a");
+        runTurnProcess(hub, sid, dir, prompt_text, true, &snaps, commit_id, observer);
         const meta = sessionMeta(io, a, dir);
         const status_s = JS.string(meta, "status") orelse "error";
         const summary = JS.string(meta, "finish_summary") orelse "";
@@ -1591,45 +2189,96 @@ fn handleA2A(hub: *Hub, stream: *Io.net.Stream, a: Allocator, req: *const Reques
         } else {
             _ = hub.a2a.update(task.id, .failed, "", if (summary.len != 0) summary else "turn failed");
         }
+        collectA2AFileArtifacts(hub, a, stream_opt, id_j, task.id, task.context_id, owner, cwd, tenant, &snaps, is_stream);
         const final_task = if (hub.a2a.findOwned(task.id, owner)) |t| a2a_mod.taskJ(a, t) else a2a_mod.taskJ(a, task);
-        const resp = a2aResultJ(a, id_j, final_task);
+        const final_seq = publishTaskEvent(hub, a, stream_opt, id_j, task.id, owner, final_task, is_stream);
         if (is_stream) {
-            _ = writeA2aSseEvent(stream, io, a, resp);
-        } else writeJsonResp(stream, hub, a, resp);
-        return;
+            if (final_seq == null) _ = writeA2aSseEventId(stream, io, a, null, a2aResultJ(a, id_j, final_task));
+        } else {
+            writeJsonResp(stream, hub, a, a2aResultJ(a, id_j, final_task));
+        }
+        return .{ .outcome = if (is_stream) "stream_ok" else "ok" };
     }
-    if (std.mem.eql(u8, method, "tasks/get") or std.mem.eql(u8, method, "tasks/subscribe") or std.mem.eql(u8, method, "tasks/resubscribe")) {
-        const id = JS.string(params, "id") orelse {
-            writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32602, "tasks/get needs id"));
-            return;
-        };
-        const tj = hub.a2a.getJ(a, id, owner) orelse {
-            writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32001, "task not found"));
-            return;
-        };
+    if (std.mem.eql(u8, method, "tasks/get")) {
+        const id = JS.string(params, "id") orelse return a2aReplyError(stream, hub, a, id_j, -32602, "tasks/get needs id", "rejected");
+        const tj = hub.a2a.getJ(a, id, owner) orelse return a2aReplyError(stream, hub, a, id_j, -32001, "task not found", "not_found");
         writeJsonResp(stream, hub, a, a2aResultJ(a, id_j, tj));
-        return;
+        return .{};
+    }
+    if (std.mem.eql(u8, method, "tasks/subscribe") or std.mem.eql(u8, method, "tasks/resubscribe")) {
+        const id = JS.string(params, "id") orelse return a2aReplyError(stream, hub, a, id_j, -32602, "task subscription needs id", "rejected");
+        const first_task = hub.a2a.getJ(a, id, owner) orelse return a2aReplyError(stream, hub, a, id_j, -32001, "task not found", "not_found");
+        const want_stream = !(JS.get(params, "stream") != null and JS.get(params, "stream").? == .bool and !JS.get(params, "stream").?.bool);
+        if (!want_stream) {
+            writeJsonResp(stream, hub, a, a2aResultJ(a, id_j, first_task));
+            return .{};
+        }
+        var after: u32 = 0;
+        if (JS.get(params, "after")) |v| {
+            const n = JS.intOf(v);
+            if (n > 0) after = @intCast(@min(n, @as(i64, std.math.maxInt(u32))));
+        } else if (headerOf(req, "last-event-id")) |v| {
+            if (std.fmt.parseInt(u32, v, 10)) |n| after = n else |_| {}
+        } else if (queryValue(req.query, "after")) |v| {
+            if (std.fmt.parseInt(u32, v, 10)) |n| after = n else |_| {}
+        }
+        const wait_ms: u64 = blk: {
+            if (JS.get(params, "max_wait_ms")) |v| {
+                const n = JS.intOf(v);
+                if (n > 0) break :blk std.math.clamp(@as(u64, @intCast(n)), 1000, 600000);
+            }
+            break :blk 60000;
+        };
+        if (!sendSseHead(stream, io, a)) return .{ .outcome = "stream_error" };
+        var last_seq = after;
+        var last_was_task = false;
+        const wait_start = core.now();
+        while (!core.requested()) {
+            var snap_opt: ?a2a_mod.EventSnapshot = null;
+            {
+                var poll_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+                defer poll_arena.deinit();
+                const pa = poll_arena.allocator();
+                const snap = hub.a2a.eventsSince(pa, id, owner, last_seq, 64) orelse break;
+                snap_opt = snap;
+                for (snap.events) |ev| {
+                    const parsed = JS.parseMaybe(pa, ev.line) orelse continue;
+                    const wrapped = a2aResultJ(pa, id_j, parsed);
+                    if (!writeA2aSseEventId(stream, io, pa, ev.seq, wrapped)) {
+                        snap_opt = null;
+                        break;
+                    }
+                    last_seq = ev.seq;
+                    last_was_task = std.mem.eql(u8, JS.string(parsed, "kind") orelse "", "task");
+                }
+                if (snap_opt == null) return .{ .outcome = "stream_error" };
+            }
+            const snap = snap_opt.?;
+            if (snap.state.terminal()) {
+                if (!last_was_task) {
+                    if (hub.a2a.getJ(a, id, owner)) |tj| {
+                        _ = writeA2aSseEventId(stream, io, a, null, a2aResultJ(a, id_j, tj));
+                    }
+                }
+                return .{ .outcome = "stream_ok" };
+            }
+            if (core.now() - wait_start >= @as(f64, @floatFromInt(wait_ms)) / 1000.0) return .{ .outcome = "stream_timeout" };
+            io.sleep(.fromMilliseconds(50), .awake) catch return .{ .outcome = "stream_error" };
+        }
+        return .{ .outcome = "stream_ok" };
     }
     if (std.mem.eql(u8, method, "tasks/cancel")) {
-        const id = JS.string(params, "id") orelse {
-            writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32602, "tasks/cancel needs id"));
-            return;
-        };
-        const task = hub.a2a.findOwned(id, owner) orelse {
-            writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32001, "task not found"));
-            return;
-        };
-        if (task.state.terminal()) {
-            writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32001, "task is already terminal"));
-            return;
-        }
+        const id = JS.string(params, "id") orelse return a2aReplyError(stream, hub, a, id_j, -32602, "tasks/cancel needs id", "rejected");
+        const task = hub.a2a.findOwned(id, owner) orelse return a2aReplyError(stream, hub, a, id_j, -32001, "task not found", "not_found");
+        if (task.state.terminal()) return a2aReplyError(stream, hub, a, id_j, -32001, "task is already terminal", "conflict");
         if (task.session_id.len != 0) _ = hub.interrupt(task.session_id);
         _ = hub.a2a.cancel(a, id, owner);
         const tj = hub.a2a.getJ(a, id, owner) orelse a2a_mod.taskJ(a, task);
+        if (hub.a2a.publish(id, owner, JS.compact(a, tj) catch "{}")) |_| {}
         writeJsonResp(stream, hub, a, a2aResultJ(a, id_j, tj));
-        return;
+        return .{};
     }
-    writeJsonResp(stream, hub, a, a2aErrorJ(a, id_j, -32601, "method not found"));
+    return a2aReplyError(stream, hub, a, id_j, -32601, "method not found", "rejected");
 }
 
 fn approvalDecisionOf(s: []const u8) ?permissions.ApprovalState {
@@ -2161,7 +2810,7 @@ fn maybeRunMessage(hub: *Hub, sid: []const u8, dir: []const u8, data: J, snaps: 
     if (text.len == 0) return;
     const transcript = fsutil.readJson(hub.io, std.heap.c_allocator, std.fs.path.join(std.heap.c_allocator, &.{ dir, "transcript.json" }) catch return) orelse JS.obj();
     const fresh = !(JS.get(transcript, "items") != null and JS.get(transcript, "items").? == .array and JS.get(transcript, "items").?.array.items.len > 0);
-    runTurnProcess(hub, sid, dir, text, fresh, snaps, commit_id);
+    runTurnProcess(hub, sid, dir, text, fresh, snaps, commit_id, null);
 }
 
 pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
@@ -2236,7 +2885,21 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
     hub.a2a_enabled = a2a_flag or features.enabledJ(boot_settings, .a2a);
     hub.webhooks_enabled = webhooks_flag or features.enabledJ(boot_settings, .webhooks);
     hub.a2a = a2a_mod.Store.init(io, a);
+    hub.a2a_tenants = a2a_mod.TenantRegistry.load(std.heap.c_allocator, boot_settings, token, env.get("TOKENCODE_A2A_TENANTS"));
     hub.webhooks = adapters.Store.init(io, a);
+    const home = env.freehandHome(a) catch "/tmp";
+    const web_dir = std.fs.path.join(a, &.{ home, "web" }) catch "/tmp";
+    fsutil.makePath(io, web_dir);
+    if (a.dupeZ(u8, web_dir)) |z| {
+        defer a.free(z);
+        _ = std.c.chmod(z.ptr, @intCast(0o700));
+    } else |_| {}
+    const journal_path = std.fs.path.join(a, &.{ web_dir, "events.jsonl" }) catch "/tmp/tokencode-events.jsonl";
+    const audit_path = std.fs.path.join(a, &.{ web_dir, "audit.jsonl" }) catch "/tmp/tokencode-audit.jsonl";
+    hub.journal = web_journal.EventJournal.init(io, std.heap.c_allocator, journal_path, journalRetention(boot_settings), journalMaxBytes(boot_settings));
+    hub.journal.load();
+    hub.audit = web_journal.AuditLog.init(io, std.heap.c_allocator, audit_path, web_journal.DEFAULT_AUDIT_ENTRIES, web_journal.DEFAULT_AUDIT_BYTES);
+    hub.limiter = web_journal.RateLimiter.init(io, std.heap.c_allocator);
     var group: Io.Group = .init;
     while (!core.requested()) {
         var fds = [_]std.posix.pollfd{.{ .fd = srv.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};

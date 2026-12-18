@@ -245,6 +245,16 @@ pub fn find(io: Io, a: Allocator, prefix: []const u8) !?[]const u8 {
     return match;
 }
 
+/// Move a session directory into `$FREEHAND_HOME/trash/<id>` for web/API deletion.
+pub fn removeToTrash(io: Io, a: Allocator, dir: []const u8, id: []const u8) ![]const u8 {
+    const home = try env.freehandHome(a);
+    const target = try std.fs.path.join(a, &.{ home, "trash", id });
+    try fsutil.ensureParent(io, target);
+    if (fsutil.exists(io, target)) fsutil.removeTree(io, target);
+    try Io.Dir.cwd().rename(dir, Io.Dir.cwd(), target, io);
+    return target;
+}
+
 pub fn setTitle(io: Io, a: Allocator, dir: []const u8, title: []const u8) !void {
     const path = try std.fs.path.join(a, &.{ dir, "session.json" });
     var data = fsutil.readJson(io, a, path) orelse return error.SessionUnreadable;
