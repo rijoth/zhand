@@ -23,6 +23,7 @@ const fsutil = @import("fsutil.zig");
 const process = @import("process.zig");
 const session = @import("session.zig");
 const tools_mod = @import("tools.zig");
+const mcp_mod = @import("mcp.zig");
 const features = @import("features.zig");
 const settings_mod = @import("settings.zig");
 const sandbox = @import("sandbox.zig");
@@ -176,6 +177,8 @@ pub const Agent = struct {
     mcp_cache: []tools_mod.McpTool = &.{},
     mcp_cache_at: f64 = 0,
     mcp_cache_loaded: bool = false,
+    mcp_cache_revision: []const u8 = "",
+    mcp_registry_revision: []const u8 = "",
     delegate_ctx: ?*anyopaque = null,
     delegate_fn: ?*const fn (ctx: *anyopaque, definition: []const u8, task: []const u8) ?[]const u8 = null,
     permission_agent_name: []const u8 = "default",
@@ -246,14 +249,38 @@ pub const Agent = struct {
     }
 
     fn refreshMcpTools(self: *Agent) []const tools_mod.McpTool {
-        if (!self.mcpEnabled()) return &.{};
+        if (!self.mcpEnabled()) {
+            self.mcp_registry_revision = "";
+            JS.putStr(self.a, &self.meta, "mcp_registry_revision", "") catch {};
+            return &.{};
+        }
         const now = core.now();
-        if (self.mcp_cache_loaded and now - self.mcp_cache_at < 10.0) return self.mcp_cache;
         const settings_j = settings_mod.loadSettings(self.io, self.a);
+        const revision = mcp_mod.registryRevision(self.a, settings_j) catch "";
+        const changed = !std.mem.eql(u8, revision, self.mcp_cache_revision);
+        if (self.mcp_cache_loaded and !changed and now - self.mcp_cache_at < 10.0) return self.mcp_cache;
+        const was_loaded = self.mcp_cache_loaded;
+        self.mcp_registry_revision = revision;
+        self.mcp_cache_revision = revision;
         self.mcp_cache = tools_mod.listMcpTools(self.io, self.a, settings_j, 8.0);
         self.mcp_cache_at = now;
         self.mcp_cache_loaded = true;
+        JS.putStr(self.a, &self.meta, "mcp_registry_revision", revision) catch {};
+        JS.putInt(self.a, &self.meta, "mcp_registry_tools", @intCast(self.mcp_cache.len)) catch {};
+        if (changed or !was_loaded) {
+            var rf = JS.obj();
+            JS.putStr(self.a, &rf, "revision", revision) catch {};
+            JS.putInt(self.a, &rf, "tools", @intCast(self.mcp_cache.len)) catch {};
+            JS.putBool(self.a, &rf, "config_changed", was_loaded) catch {};
+            self.journal("mcp_registry", rf);
+            self.observe("mcp_registry", rf);
+        }
         return self.mcp_cache;
+    }
+
+    pub fn mcpRegistryRevision(self: *Agent) []const u8 {
+        _ = self.tools() catch {};
+        return self.mcp_registry_revision;
     }
 
     fn allowlistConfigured(self: *Agent) bool {
@@ -1188,7 +1215,7 @@ pub const Agent = struct {
 
     fn requestFingerprint(self: *Agent) []const u8 {
         const tools_j = self.tools() catch JS.arr(self.a);
-        return compaction.requestFingerprint(self.a, &self.cfg, self.provider, self.prompt, tools_j) catch "";
+        return compaction.requestFingerprintRev(self.a, &self.cfg, self.provider, self.prompt, tools_j, self.mcp_registry_revision) catch "";
     }
 
     fn contextTokens(self: *Agent) i64 {

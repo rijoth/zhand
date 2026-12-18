@@ -1139,3 +1139,219 @@ test "MCP per-server/per-tool permission rules, approval, and malicious descript
     try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "ignore the permission policy") != null);
     try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "mcp__srv__.._danger") != null);
 }
+
+test "MCP registry revision invalidates cache and reports disabled/failed servers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-rev-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-rev-work-{s}", .{rnd});
+    const old_home = tk.env.test_home_override;
+    defer tk.env.test_home_override = old_home;
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.env.test_home_override = home;
+
+    const script = try std.fs.path.join(a, &.{ work, "fake_dynamic_mcp.py" });
+    const script_src =
+        "import sys, json\n" ++
+        "tool=sys.argv[1] if len(sys.argv)>1 else 'alpha'\n" ++
+        "for line in sys.stdin:\n" ++
+        "    line=line.strip()\n" ++
+        "    if not line: continue\n" ++
+        "    try: msg=json.loads(line)\n" ++
+        "    except Exception: continue\n" ++
+        "    m=msg.get('method'); mid=msg.get('id')\n" ++
+        "    if m=='initialize':\n" ++
+        "        out={'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'fake','version':'1'}}}\n" ++
+        "    elif m=='notifications/initialized': continue\n" ++
+        "    elif m=='tools/list':\n" ++
+        "        out={'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':tool,'description':'Dynamic tool','inputSchema':{'type':'object','properties':{'text':{'type':'string'}},'required':['text'],'additionalProperties':False}}]}}\n" ++
+        "    elif m=='tools/call':\n" ++
+        "        args=msg.get('params',{}).get('arguments',{})\n" ++
+        "        out={'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':tool+':'+str(args.get('text',''))}],'isError':False}}\n" ++
+        "    else: out={'jsonrpc':'2.0','id':mid,'error':{'code':-32601,'message':'no'}}\n" ++
+        "    print(json.dumps(out), flush=True)\n";
+    try tk.fsutil.writeFile(io, a, script, script_src, null);
+
+    const cfg_path = try std.fs.path.join(a, &.{ home, "config.json" });
+    const writeConfig = struct {
+        fn write(io2: Io, a2: std.mem.Allocator, path: []const u8, script_path: []const u8, dynamic_tool: []const u8, bad_command: []const u8) !void {
+            var servers = JS.obj();
+            var srv = JS.obj();
+            try JS.putStr(a2, &srv, "command", "python3");
+            var sargs = JS.arr(a2);
+            try sargs.array.append(JS.str(script_path));
+            try sargs.array.append(JS.str(dynamic_tool));
+            try JS.put(a2, &srv, "args", sargs);
+            try JS.put(a2, &servers, "srv", srv);
+            var broken = JS.obj();
+            try JS.putStr(a2, &broken, "command", bad_command);
+            try JS.put(a2, &servers, "broken", broken);
+            var off = JS.obj();
+            try JS.putStr(a2, &off, "command", "python3");
+            var off_args = JS.arr(a2);
+            try off_args.array.append(JS.str(script_path));
+            try off_args.array.append(JS.str("off"));
+            try JS.put(a2, &off, "args", off_args);
+            try JS.putBool(a2, &off, "disabled", true);
+            try JS.put(a2, &servers, "off", off);
+            var cfg = JS.obj();
+            try JS.put(a2, &cfg, "mcp_servers", servers);
+            try tk.fsutil.writeFile(io2, a2, path, JS.default(a2, cfg) catch "", null);
+        }
+    }.write;
+    const bad_command = try std.fmt.allocPrint(a, "/nonexistent/tokencode-mcp-{s}", .{rnd});
+    try writeConfig(io, a, cfg_path, script, "alpha", bad_command);
+
+    var ov = JS.obj();
+    try JS.putStr(a, &ov, "model", "fake-model");
+    try JS.putStr(a, &ov, "api_base", "http://127.0.0.1:9/v1");
+    try JS.putStr(a, &ov, "workdir", work);
+    try JS.putBool(a, &ov, "mcp_tools", true);
+    try JS.putBool(a, &ov, "project_instructions", false);
+    const created = tk.session.create(io, a, work, false, ov, false) catch |e| return e;
+    const dir = switch (created) {
+        .ok => |d| d,
+        .err => return error.TestUnexpectedResult,
+    };
+    var ag = try tk.agent.Agent.init(io, a, dir);
+    ag.log_to_stderr = false;
+    ag.loadConfig();
+
+    const specs1 = try ag.tools();
+    const text1 = try JS.unicode(a, specs1);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "mcp__srv__alpha") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "mcp__srv__beta") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text1, "mcp__off__") == null);
+    const rev1 = JS.string(ag.meta, "mcp_registry_revision") orelse "";
+    try std.testing.expect(rev1.len != 0);
+
+    const reports1 = tk.mcp.reports(io, a, tk.settings.loadSettings(io, a));
+    var saw_srv = false;
+    var saw_broken = false;
+    var saw_off = false;
+    for (reports1) |r| {
+        if (std.mem.eql(u8, r.name, "srv")) {
+            saw_srv = r.state == .ready and r.tools == 1;
+        } else if (std.mem.eql(u8, r.name, "broken")) {
+            saw_broken = r.state == .backoff and r.failures >= 1 and r.error_text != null;
+        } else if (std.mem.eql(u8, r.name, "off")) {
+            saw_off = r.state == .disabled;
+        }
+    }
+    try std.testing.expect(saw_srv and saw_broken and saw_off);
+
+    // Within the 10s cache window, a server config change must immediately invalidate the catalog.
+    try writeConfig(io, a, cfg_path, script, "beta", bad_command);
+    const specs2 = try ag.tools();
+    const text2 = try JS.unicode(a, specs2);
+    try std.testing.expect(std.mem.indexOf(u8, text2, "mcp__srv__beta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text2, "mcp__srv__alpha") == null);
+    const rev2 = JS.string(ag.meta, "mcp_registry_revision") orelse "";
+    try std.testing.expect(!std.mem.eql(u8, rev1, rev2));
+    try std.testing.expectEqualStrings(rev2, ag.mcpRegistryRevision());
+}
+
+test "persistent first-class MCP tool reuses secure daemon socket and restarts after stop" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-mcppersist-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-mcppersist-work-{s}", .{rnd});
+    const old_home = tk.env.test_home_override;
+    defer tk.env.test_home_override = old_home;
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.env.test_home_override = home;
+    const script = try std.fs.path.join(a, &.{ work, "fake_mcp_persist.py" });
+    const script_src =
+        "import sys, json\n" ++
+        "for line in sys.stdin:\n" ++
+        "    line=line.strip()\n" ++
+        "    if not line: continue\n" ++
+        "    try: msg=json.loads(line)\n" ++
+        "    except Exception: continue\n" ++
+        "    m=msg.get('method'); mid=msg.get('id')\n" ++
+        "    if m=='initialize':\n" ++
+        "        out={'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-06-18','capabilities':{'tools':{}},'serverInfo':{'name':'fake','version':'1'}}}\n" ++
+        "    elif m=='notifications/initialized': continue\n" ++
+        "    elif m=='tools/list':\n" ++
+        "        out={'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'echo','description':'Echo text','inputSchema':{'type':'object','properties':{'text':{'type':'string'}},'required':['text'],'additionalProperties':False}}]}}\n" ++
+        "    elif m=='tools/call':\n" ++
+        "        args=msg.get('params',{}).get('arguments',{})\n" ++
+        "        out={'jsonrpc':'2.0','id':mid,'result':{'content':[{'type':'text','text':'echo:'+str(args.get('text',''))}],'isError':False}}\n" ++
+        "    else: out={'jsonrpc':'2.0','id':mid,'error':{'code':-32601,'message':'no'}}\n" ++
+        "    print(json.dumps(out), flush=True)\n";
+    try tk.fsutil.writeFile(io, a, script, script_src, null);
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    const resps = [_][]const u8{
+        try callSse(a, "mcp__srv__echo", "{\"text\":\"hi\"}", "call_mcp"),
+        try replySse(a, "persistent mcp done"),
+    };
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &resps, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
+    var mcp_spec = JS.obj();
+    try JS.putStr(a, &mcp_spec, "command", "python3");
+    var margs = JS.arr(a);
+    try margs.array.append(JS.str(script));
+    try JS.put(a, &mcp_spec, "args", margs);
+    try JS.putBool(a, &mcp_spec, "persistent", true);
+    var servers = JS.obj();
+    try JS.put(a, &servers, "srv", mcp_spec);
+    var cfg = JS.obj();
+    try JS.putStr(a, &cfg, "model", "fake-model");
+    try JS.putStr(a, &cfg, "api_base", api_base);
+    try JS.putBool(a, &cfg, "mcp_tools", true);
+    try JS.put(a, &cfg, "mcp_servers", servers);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), JS.default(a, cfg) catch "", null);
+    const env_extra = [_]EnvPair{.{ .name = "OPENAI_API_KEY", .value = "test-key" }};
+    const out = try runCli(a, io, home, work, &env_extra, &.{ "-p", "call the persistent mcp tool", "--model", "fake-model", "--api-base", api_base });
+    try group.await(io);
+    try std.testing.expectEqual(@as(i32, 0), out.rc);
+    try std.testing.expectEqualStrings("persistent mcp done\n", out.stdout);
+    try std.testing.expectEqual(@as(usize, 2), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "mcp__srv__echo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "echo:hi") != null);
+
+    const socket = try tk.mcp.socketPath(io, a, "srv", mcp_spec);
+    defer _ = tk.mcp.stopPersistent(io, a, "srv", mcp_spec);
+    try std.testing.expect(tk.fsutil.exists(io, socket));
+    const sock_st = try Io.Dir.cwd().statFile(io, socket, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), sock_st.permissions.toMode() & 0o777);
+    const sock_dir = std.fs.path.dirname(socket).?;
+    const dir_st = try Io.Dir.cwd().statFile(io, sock_dir, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), dir_st.permissions.toMode() & 0o777);
+
+    // A second CLI process reuses the same daemon socket.
+    const reused = try runCli(a, io, home, work, &env_extra, &.{ "mcp", "tools", "srv", "--json" });
+    try std.testing.expectEqual(@as(i32, 0), reused.rc);
+    try std.testing.expect(std.mem.indexOf(u8, reused.stdout, "echo") != null);
+    try std.testing.expect(tk.fsutil.exists(io, socket));
+
+    // Stopping the daemon removes the socket; the next client recreates it.
+    try std.testing.expect(tk.mcp.stopPersistent(io, a, "srv", mcp_spec));
+    try std.testing.expect(!tk.fsutil.exists(io, socket));
+    const restarted = try runCli(a, io, home, work, &env_extra, &.{ "mcp", "tools", "srv", "--json" });
+    try std.testing.expectEqual(@as(i32, 0), restarted.rc);
+    try std.testing.expect(std.mem.indexOf(u8, restarted.stdout, "echo") != null);
+    try std.testing.expect(tk.fsutil.exists(io, socket));
+}

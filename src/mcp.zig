@@ -7,9 +7,20 @@ const JS = @import("json.zig");
 const J = JS.J;
 const env = @import("env.zig");
 const fsutil = @import("fsutil.zig");
+const core = @import("core.zig");
+const compaction = @import("compaction.zig");
 
 pub const PROTOCOL = "2025-06-18";
 pub const TIMEOUT_S: f64 = 120.0;
+pub const MAX_RPC_LINE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESULT_CHARS: usize = 60_000;
+pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_RESULT_PARTS: usize = 128;
+pub const MAX_RESOURCE_BYTES: usize = 60_000;
+pub const MAX_RESULT_MEDIA_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_TOOL_DESCRIPTORS: usize = 1024;
+pub const BACKOFF_BASE_S: f64 = 1.0;
+pub const BACKOFF_MAX_S: f64 = 60.0;
 
 pub fn expand(a: Allocator, value: J) ![]u8 {
     const text = switch (value) {
@@ -43,6 +54,206 @@ pub fn expand(a: Allocator, value: J) ![]u8 {
 
 pub const Server = struct { name: []const u8, spec: J };
 
+// ---- health and reporting ------------------------------------------------------------------------------------- //
+
+pub const ServerState = enum { unchecked, ready, disabled, backoff, failed, invalid };
+
+pub const ServerReport = struct {
+    name: []const u8,
+    state: ServerState,
+    revision: []const u8,
+    tools: usize = 0,
+    failures: u32 = 0,
+    error_text: ?[]const u8 = null,
+    retry_at: ?f64 = null,
+    persistent: bool = false,
+};
+
+pub const ServerHealth = struct {
+    failures: u32 = 0,
+    tools: usize = 0,
+    error_text: ?[]const u8 = null,
+    retry_at: f64 = 0,
+    last_ok: f64 = 0,
+};
+
+const HealthEntry = struct {
+    failures: u32 = 0,
+    tools: usize = 0,
+    error_text: ?[]u8 = null,
+    retry_at: f64 = 0,
+    last_ok: f64 = 0,
+};
+
+var health_mutex: Io.Mutex = .init;
+var health_map: std.StringHashMapUnmanaged(HealthEntry) = .empty;
+
+pub fn backoffDelay(failures_in: u32) f64 {
+    const failures = @max(failures_in, 1);
+    const shift: u5 = @intCast(@min(failures - 1, 6));
+    const scaled = BACKOFF_BASE_S * @as(f64, @floatFromInt(@as(u32, 1) << shift));
+    return @min(scaled, BACKOFF_MAX_S);
+}
+
+fn healthKey(a: Allocator, name: []const u8, revision: []const u8) ?[]u8 {
+    return std.fmt.allocPrint(a, "{s}\x1f{s}", .{ name, revision }) catch null;
+}
+
+fn clearHealthMaps() void {
+    var it = health_map.iterator();
+    while (it.next()) |e| {
+        std.heap.c_allocator.free(e.key_ptr.*);
+        if (e.value_ptr.error_text) |m| std.heap.c_allocator.free(m);
+    }
+    health_map.clearRetainingCapacity();
+}
+
+pub fn healthSnapshot(io: Io, a: Allocator, name: []const u8, revision: []const u8) ?ServerHealth {
+    const key = healthKey(a, name, revision) orelse return null;
+    defer a.free(key);
+    health_mutex.lockUncancelable(io);
+    defer health_mutex.unlock(io);
+    const e = health_map.get(key) orelse return null;
+    return .{
+        .failures = e.failures,
+        .tools = e.tools,
+        .error_text = if (e.error_text) |m| (a.dupe(u8, m) catch null) else null,
+        .retry_at = e.retry_at,
+        .last_ok = e.last_ok,
+    };
+}
+
+/// Remaining seconds before a failed server is eligible for automatic discovery retry.
+pub fn backoffRemaining(io: Io, name: []const u8, revision: []const u8) f64 {
+    var buf: [512]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "{s}\x1f{s}", .{ name, revision }) catch return 0.0;
+    health_mutex.lockUncancelable(io);
+    defer health_mutex.unlock(io);
+    const e = health_map.get(key) orelse return 0.0;
+    if (e.failures == 0) return 0.0;
+    return @max(e.retry_at - core.now(), 0.0);
+}
+
+pub fn noteServerReady(io: Io, name: []const u8, revision: []const u8, tool_count: usize) void {
+    const key = std.fmt.allocPrint(std.heap.c_allocator, "{s}\x1f{s}", .{ name, revision }) catch return;
+    health_mutex.lockUncancelable(io);
+    defer health_mutex.unlock(io);
+    if (health_map.count() > 512) clearHealthMaps();
+    const gop = health_map.getOrPut(std.heap.c_allocator, key) catch {
+        std.heap.c_allocator.free(key);
+        return;
+    };
+    if (!gop.found_existing) gop.value_ptr.* = .{};
+    if (gop.value_ptr.error_text) |m| {
+        std.heap.c_allocator.free(m);
+        gop.value_ptr.error_text = null;
+    }
+    gop.value_ptr.failures = 0;
+    gop.value_ptr.tools = tool_count;
+    gop.value_ptr.retry_at = 0;
+    gop.value_ptr.last_ok = core.now();
+}
+
+pub fn noteServerFailure(io: Io, a: Allocator, name: []const u8, revision: []const u8, message: []const u8) []const u8 {
+    const key = std.fmt.allocPrint(std.heap.c_allocator, "{s}\x1f{s}", .{ name, revision }) catch return a.dupe(u8, "") catch "";
+    const bounded = compaction.utf8Take(message, 2000);
+    health_mutex.lockUncancelable(io);
+    defer health_mutex.unlock(io);
+    if (health_map.count() > 512) clearHealthMaps();
+    const gop = health_map.getOrPut(std.heap.c_allocator, key) catch {
+        std.heap.c_allocator.free(key);
+        return a.dupe(u8, bounded) catch "";
+    };
+    if (!gop.found_existing) gop.value_ptr.* = .{};
+    if (gop.value_ptr.error_text) |m| std.heap.c_allocator.free(m);
+    gop.value_ptr.failures +|= 1;
+    gop.value_ptr.tools = 0;
+    gop.value_ptr.error_text = std.heap.c_allocator.dupe(u8, bounded) catch null;
+    gop.value_ptr.retry_at = core.now() + backoffDelay(gop.value_ptr.failures);
+    const delay = backoffDelay(gop.value_ptr.failures);
+    return std.fmt.allocPrint(a, "retrying after {s}s", .{formatSeconds(a, delay)}) catch "";
+}
+
+fn reportLess(_: void, x: ServerReport, y: ServerReport) bool {
+    return std.mem.lessThan(u8, x.name, y.name);
+}
+
+/// Snapshot of configured servers without doing network I/O.
+pub fn reports(io: Io, a: Allocator, settings_j: ?J) []ServerReport {
+    const st = settings_j orelse return &.{};
+    const raw = JS.get(st, "mcp_servers") orelse return &.{};
+    if (raw != .object) return &.{};
+    var out: std.ArrayList(ServerReport) = .empty;
+    var it = raw.object.iterator();
+    while (it.next()) |e| {
+        const name = e.key_ptr.*;
+        const spec = e.value_ptr.*;
+        if (spec != .object) {
+            out.append(a, .{ .name = name, .state = .invalid, .revision = "", .error_text = "entry is not an object" }) catch {};
+            continue;
+        }
+        const revision = serverRevision(a, name, spec) catch "";
+        const valid = JS.truthy(JS.get(spec, "command") orelse .null) or JS.truthy(JS.get(spec, "url") orelse .null);
+        if (!valid and !isDisabled(spec)) {
+            out.append(a, .{ .name = name, .state = .invalid, .revision = revision, .error_text = "missing command or url" }) catch {};
+            continue;
+        }
+        if (isDisabled(spec)) {
+            out.append(a, .{ .name = name, .state = .disabled, .revision = revision, .persistent = isPersistentStdio(spec) }) catch {};
+            continue;
+        }
+        var state: ServerState = .unchecked;
+        var tools: usize = 0;
+        var failures: u32 = 0;
+        var err_text: ?[]const u8 = null;
+        var retry_at: ?f64 = null;
+        if (healthSnapshot(io, a, name, revision)) |h| {
+            tools = h.tools;
+            failures = h.failures;
+            if (h.failures > 0) {
+                err_text = h.error_text;
+                if (h.retry_at > core.now()) {
+                    state = .backoff;
+                    retry_at = h.retry_at;
+                } else state = .failed;
+            } else state = .ready;
+        }
+        out.append(a, .{
+            .name = name,
+            .state = state,
+            .revision = revision,
+            .tools = tools,
+            .failures = failures,
+            .error_text = err_text,
+            .retry_at = retry_at,
+            .persistent = isPersistentStdio(spec),
+        }) catch {};
+    }
+    std.mem.sort(ServerReport, out.items, {}, reportLess);
+    return out.toOwnedSlice(a) catch &.{};
+}
+
+pub fn reportsJson(io: Io, a: Allocator, settings_j: ?J) J {
+    var arr = JS.arr(a);
+    for (reports(io, a, settings_j)) |r| {
+        var o = JS.obj();
+        JS.putStr(a, &o, "name", r.name) catch {};
+        JS.putStr(a, &o, "state", @tagName(r.state)) catch {};
+        JS.putStr(a, &o, "revision", r.revision) catch {};
+        JS.putInt(a, &o, "tools", @intCast(r.tools)) catch {};
+        JS.putInt(a, &o, "failures", @intCast(r.failures)) catch {};
+        JS.putBool(a, &o, "persistent", r.persistent) catch {};
+        if (r.error_text) |m| JS.putStr(a, &o, "error", m) catch {} else JS.putNull(a, &o, "error") catch {};
+        if (r.retry_at) |t| JS.putFloat(a, &o, "retry_at", JS.round(t, 3)) catch {} else JS.putNull(a, &o, "retry_at") catch {};
+        arr.array.append(o) catch {};
+    }
+    return arr;
+}
+
+pub fn isDisabled(spec: J) bool {
+    return JS.flag(spec, "disabled", false);
+}
+
 pub fn servers(a: Allocator, cfg_j: J) ![]Server {
     var out: std.ArrayList(Server) = .empty;
     defer out.deinit(a);
@@ -57,6 +268,33 @@ pub fn servers(a: Allocator, cfg_j: J) ![]Server {
         }
     }
     return out.toOwnedSlice(a);
+}
+
+pub fn enabledServers(a: Allocator, cfg_j: J) ![]Server {
+    const all = try servers(a, cfg_j);
+    var out: std.ArrayList(Server) = .empty;
+    defer out.deinit(a);
+    for (all) |srv| if (!isDisabled(srv.spec)) try out.append(a, srv);
+    return out.toOwnedSlice(a);
+}
+
+/// Stable revision of one server's trusted configuration (hash only; never contains secrets).
+pub fn serverRevision(a: Allocator, name: []const u8, spec: J) ![]u8 {
+    var wrapped = JS.obj();
+    try JS.putStr(a, &wrapped, "name", name);
+    try JS.put(a, &wrapped, "spec", spec);
+    const full = try compaction.fingerprint(a, wrapped);
+    return a.dupe(u8, full[0..@min(16, full.len)]);
+}
+
+/// Stable revision of the configured MCP registry. Any server config change yields a new value.
+pub fn registryRevision(a: Allocator, settings_j: ?J) ![]u8 {
+    const st = settings_j orelse return a.dupe(u8, "none");
+    const raw = JS.get(st, "mcp_servers") orelse .null;
+    var wrapped = JS.obj();
+    try JS.put(a, &wrapped, "mcp_servers", if (raw == .object) raw else JS.obj());
+    const full = try compaction.fingerprint(a, wrapped);
+    return a.dupe(u8, full[0..@min(16, full.len)]);
 }
 
 pub fn describe(a: Allocator, spec: J) ![]u8 {
@@ -97,18 +335,17 @@ pub fn contextNote(io: Io, a: Allocator, cwd: []const u8) ?[]const u8 {
     const home = env.freehandHome(a) catch return null;
     const path = std.fs.path.join(a, &.{ home, "config.json" }) catch return null;
     const cfg_j = fsutil.readJson(io, a, path) orelse return null;
-    const found = servers(a, cfg_j) catch return null;
-    if (found.len == 0) return null;
+    const enabled = enabledServers(a, cfg_j) catch return null;
+    if (enabled.len == 0) return null;
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(a);
-    for (found) |s| names.append(a, s.name) catch return null;
+    for (enabled) |s| names.append(a, s.name) catch return null;
     const cmd = std.fmt.allocPrint(a, "{s} mcp", .{ownCommand(a)}) catch return null;
     return note(a, names.items, cmd) catch null;
 }
 
 // ---- MCP client ----------------------------------------------------------------------------------------------- //
 
-const core = @import("core.zig");
 const settings = @import("settings.zig");
 const http = @import("providers/http.zig");
 const sse = @import("providers/sse.zig");
@@ -118,6 +355,7 @@ pub const USAGE =
     \\usage: tokencode mcp [list]
     \\       tokencode mcp add NAME [--url URL] [--header NAME=VALUE]... [--env NAME=VALUE]... [--persistent] [-- COMMAND [ARGS...]]
     \\       tokencode mcp remove NAME
+    \\       tokencode mcp status [--json]
     \\       tokencode mcp tools NAME [TOOL] [--json] [--timeout SECONDS]
     \\       tokencode mcp call NAME TOOL ['{"key": "value"}' | -] [--timeout SECONDS]
     \\
@@ -269,10 +507,14 @@ const Stdio = struct {
         }
     }
 
-    fn readLine(self: *Stdio, timeout_s: f64) union(enum) { line: []const u8, eof, timeout } {
+    fn readLine(self: *Stdio, timeout_s: f64) union(enum) { line: []const u8, eof, timeout, too_large } {
         const deadline = core.now() + timeout_s;
         while (true) {
             if (std.mem.indexOfScalar(u8, self.pending.items, '\n')) |nl| {
+                if (nl > MAX_RPC_LINE_BYTES) {
+                    self.pending.clearRetainingCapacity();
+                    return .too_large;
+                }
                 var line = self.pending.items[0..nl];
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
                 const copy = self.a.dupe(u8, line) catch return .eof;
@@ -290,6 +532,10 @@ const Stdio = struct {
             var tmp: [8192]u8 = undefined;
             const n = self.stdout_file.readStreaming(self.io, &.{&tmp}) catch return .eof;
             if (n == 0) return .eof;
+            if (self.pending.items.len + n > MAX_RPC_LINE_BYTES) {
+                self.pending.clearRetainingCapacity();
+                return .too_large;
+            }
             self.pending.appendSlice(self.a, tmp[0..n]) catch return .eof;
         }
     }
@@ -303,6 +549,7 @@ const Stdio = struct {
             }
             switch (self.readLine(remaining)) {
                 .timeout => continue,
+                .too_large => return .{ .err = std.fmt.allocPrint(self.a, "the server answered with a message larger than {d} bytes", .{MAX_RPC_LINE_BYTES}) catch "the server answer was too large" },
                 .eof => {
                     const status = self.waitExit(5.0);
                     return .{ .err = std.fmt.allocPrint(self.a, "the server stopped (exit status {s}){s}", .{ status, self.said() }) catch "server stopped" };
@@ -350,6 +597,17 @@ fn processWait(io: Io, child: *std.process.Child, timeout_s: f64) []const u8 {
     }
 }
 
+fn redactUrl(a: Allocator, url: []const u8) []const u8 {
+    var end = url.len;
+    if (std.mem.indexOfAny(u8, url, "?#")) |i| end = @min(end, i);
+    var start: usize = 0;
+    if (std.mem.indexOf(u8, url[0..end], "://")) |scheme| {
+        const auth_start = scheme + 3;
+        if (std.mem.indexOfScalarPos(u8, url[0..end], auth_start, '@')) |at| start = at + 1;
+    }
+    return a.dupe(u8, url[start..end]) catch url[0..end];
+}
+
 const HttpTransport = struct {
     io: Io,
     a: Allocator,
@@ -358,6 +616,8 @@ const HttpTransport = struct {
     session: ?[]const u8 = null,
     version: ?[]const u8 = null,
     inbox: std.ArrayList(J) = .empty,
+    expired: bool = false,
+    pending_error: ?[]const u8 = null,
     timeout_s: f64,
 
     fn start(io: Io, a: Allocator, spec: J, timeout_s: f64) !HttpTransport {
@@ -379,6 +639,8 @@ const HttpTransport = struct {
     }
 
     fn send(self: *HttpTransport, message: J) ?[]const u8 {
+        self.expired = false;
+        self.pending_error = null;
         var headers_buf: std.ArrayList(std.http.Header) = .empty;
         defer headers_buf.deinit(self.a);
         headers_buf.append(self.a, .{ .name = "Content-Type", .value = "application/json" }) catch {};
@@ -388,14 +650,16 @@ const HttpTransport = struct {
         if (self.session) |s| headers_buf.append(self.a, .{ .name = "Mcp-Session-Id", .value = s }) catch {};
         if (self.version) |v| headers_buf.append(self.a, .{ .name = "MCP-Protocol-Version", .value = v }) catch {};
         const body = JS.unicode(self.a, message) catch return "out of memory";
+        const safe_url = redactUrl(self.a, self.url);
         const se = http.requestSimple(self.io, self.a, .POST, self.url, headers_buf.items, body) catch |e| {
-            return std.fmt.allocPrint(self.a, "could not reach {s} ({s})", .{ self.url, @errorName(e) }) catch "request failed";
+            return std.fmt.allocPrint(self.a, "could not reach {s} ({s})", .{ safe_url, @errorName(e) }) catch "request failed";
         };
         switch (se) {
             .cancelled => return "cancelled",
-            .failed => |m| return std.fmt.allocPrint(self.a, "could not reach {s} ({s})", .{ self.url, m }) catch "request failed",
+            .failed => |m| return std.fmt.allocPrint(self.a, "could not reach {s} ({s})", .{ safe_url, m }) catch "request failed",
             .response => |sr| {
                 if (sr.status >= 400) {
+                    if (self.session != null and (sr.status == 404 or sr.status == 400)) self.expired = true;
                     const detail = providers.utf8Take(std.mem.trim(u8, sr.body, " \t\r\n"), 500);
                     if (detail.len == 0) return std.fmt.allocPrint(self.a, "the server answered HTTP {d}", .{sr.status}) catch "HTTP error";
                     return std.fmt.allocPrint(self.a, "the server answered HTTP {d}: {s}", .{ sr.status, detail }) catch "HTTP error";
@@ -424,16 +688,31 @@ const HttpTransport = struct {
     }
 
     fn take(self: *HttpTransport, text: []const u8) void {
+        if (text.len > 16 * 1024 * 1024) {
+            self.pending_error = "the server answered with a message that was too large";
+            return;
+        }
         const parsed = JS.parseMaybe(self.a, text) orelse return;
         if (parsed == .array) {
-            for (parsed.array.items) |x| if (x == .object) self.inbox.append(self.a, x) catch {};
+            for (parsed.array.items) |x| if (x == .object) {
+                if (self.inbox.items.len >= 128) {
+                    self.pending_error = "the server answered with too many queued messages";
+                    return;
+                }
+                self.inbox.append(self.a, x) catch {};
+            };
         } else if (parsed == .object) {
+            if (self.inbox.items.len >= 128) {
+                self.pending_error = "the server answered with too many queued messages";
+                return;
+            }
             self.inbox.append(self.a, parsed) catch {};
         }
     }
 
     fn receive(self: *HttpTransport, timeout_s: f64) JsonResult {
         _ = timeout_s;
+        if (self.pending_error) |m| return .{ .err = m };
         if (self.inbox.items.len == 0) return .{ .err = "the server's answer did not hold the reply that was asked for" };
         return .{ .ok = self.inbox.orderedRemove(0) };
     }
@@ -449,6 +728,7 @@ pub const Client = struct {
     transport: Transport,
     timeout_s: f64 = TIMEOUT_S,
     last_id: u64 = 0,
+    reconnecting: bool = false,
 
     pub fn open(io: Io, a: Allocator, spec: J, timeout_s: f64) union(enum) { ok: Client, err: []const u8 } {
         var transport: Transport = undefined;
@@ -516,7 +796,34 @@ pub const Client = struct {
         JS.putInt(self.a, &message, "id", @intCast(wanted)) catch {};
         JS.putStr(self.a, &message, "method", method) catch {};
         if (JS.truthy(params)) JS.put(self.a, &message, "params", params) catch {};
-        if (self.send(message)) |m| return .{ .err = m };
+        var send_tries: u32 = 0;
+        while (true) {
+            const send_err = self.send(message);
+            if (send_err == null) break;
+            var retry = false;
+            switch (self.transport) {
+                .http => |*t| retry = t.expired and !self.reconnecting,
+                else => {},
+            }
+            if (retry and send_tries == 0) {
+                send_tries += 1;
+                self.reconnecting = true;
+                switch (self.transport) {
+                    .http => |*t| {
+                        t.session = null;
+                        t.expired = false;
+                        t.inbox.clearRetainingCapacity();
+                        t.pending_error = null;
+                    },
+                    else => {},
+                }
+                const hs_err = self.handshake();
+                self.reconnecting = false;
+                if (hs_err) |he| return .{ .err = he };
+                continue;
+            }
+            return .{ .err = send_err.? };
+        }
         while (true) {
             const msg = switch (self.receive()) {
                 .ok => |v| v,
@@ -568,9 +875,11 @@ pub const Client = struct {
             };
             if (JS.get(page, "tools")) |ts| if (ts == .array) {
                 for (ts.array.items) |t| {
+                    if (found.items.len >= MAX_TOOL_DESCRIPTORS) break;
                     if (t == .object and JS.truthy(JS.get(t, "name") orelse .null)) found.append(self.a, t) catch {};
                 }
             };
+            if (found.items.len >= MAX_TOOL_DESCRIPTORS) break;
             cursor = JS.get(page, "nextCursor") orelse .null;
             if (!JS.truthy(cursor)) break;
         }
@@ -692,15 +1001,16 @@ fn sockCall(io: Io, a: Allocator, path: []const u8, payload: J, timeout_s: f64) 
     return .{ .ok = data };
 }
 
-const PersistentSession = struct {
+pub const PersistentSession = struct {
     io: Io,
     a: Allocator,
+    name: []const u8,
     socket: []const u8,
     timeout_s: f64,
 
     fn open(io: Io, a: Allocator, name: []const u8, spec: J, timeout_s: f64) union(enum) { ok: PersistentSession, err: []const u8 } {
         const socket = socketPath(io, a, name, spec) catch return .{ .err = "out of memory" };
-        const ps = PersistentSession{ .io = io, .a = a, .socket = socket, .timeout_s = timeout_s };
+        const ps = PersistentSession{ .io = io, .a = a, .name = name, .socket = socket, .timeout_s = timeout_s };
         if (ps.ensureRunning(name)) |err_msg| return .{ .err = err_msg };
         return .{ .ok = ps };
     }
@@ -735,15 +1045,32 @@ const PersistentSession = struct {
         return self.a.dupe(u8, "the persistent server did not start in time") catch "did not start";
     }
 
+    fn restart(self: PersistentSession) ?[]const u8 {
+        fsutil.removeFile(self.io, self.socket);
+        return self.ensureRunning(self.name);
+    }
+
     fn tools(self: PersistentSession) ToolsResult {
         var payload = JS.obj();
         JS.putStr(self.a, &payload, "op", "tools") catch {};
-        const reply = switch (sockCall(self.io, self.a, self.socket, payload, self.timeout_s)) {
-            .ok => |v| v,
-            .err => |m| return .{ .err = m },
-        };
-        if (JS.get(reply, "tools")) |ts| if (ts == .array) return .{ .ok = ts.array.items };
-        return .{ .ok = &.{} };
+        var tries: u32 = 0;
+        while (true) {
+            const reply = switch (sockCall(self.io, self.a, self.socket, payload, self.timeout_s)) {
+                .ok => |v| v,
+                .err => |m| {
+                    if (tries == 0 and isProxyDisconnected(m)) {
+                        tries += 1;
+                        if (self.restart()) |reconnect_err| {
+                            return .{ .err = std.fmt.allocPrint(self.a, "{s}; reconnect failed: {s}", .{ m, reconnect_err }) catch m };
+                        }
+                        continue;
+                    }
+                    return .{ .err = m };
+                },
+            };
+            if (JS.get(reply, "tools")) |ts| if (ts == .array) return .{ .ok = ts.array.items };
+            return .{ .ok = &.{} };
+        }
     }
 
     fn call(self: PersistentSession, tool: []const u8, arguments: J) JsonResult {
@@ -751,34 +1078,67 @@ const PersistentSession = struct {
         JS.putStr(self.a, &payload, "op", "call") catch {};
         JS.putStr(self.a, &payload, "tool", tool) catch {};
         JS.put(self.a, &payload, "arguments", arguments) catch {};
-        const reply = switch (sockCall(self.io, self.a, self.socket, payload, self.timeout_s)) {
-            .ok => |v| v,
-            .err => |m| return .{ .err = m },
-        };
-        const result = JS.get(reply, "result") orelse JS.obj();
-        return .{ .ok = if (result == .object) result else JS.obj() };
+        var tries: u32 = 0;
+        while (true) {
+            const reply = switch (sockCall(self.io, self.a, self.socket, payload, self.timeout_s)) {
+                .ok => |v| v,
+                .err => |m| {
+                    if (tries == 0 and isProxyDisconnected(m)) {
+                        tries += 1;
+                        if (self.restart()) |reconnect_err| {
+                            return .{ .err = std.fmt.allocPrint(self.a, "{s}; reconnect failed: {s}", .{ m, reconnect_err }) catch m };
+                        }
+                        continue;
+                    }
+                    return .{ .err = m };
+                },
+            };
+            const result = JS.get(reply, "result") orelse JS.obj();
+            return .{ .ok = if (result == .object) result else JS.obj() };
+        }
     }
 };
 
-const Session = union(enum) {
+fn isProxyDisconnected(message: []const u8) bool {
+    return std.mem.startsWith(u8, message, "could not reach the persistent MCP proxy") or
+        std.mem.indexOf(u8, message, "persistent MCP proxy closed without answering") != null or
+        std.mem.indexOf(u8, message, "persistent MCP proxy answered something unreadable") != null;
+}
+
+pub fn isTransportFailure(message: []const u8) bool {
+    const lower_hit = std.mem.indexOf(u8, message, "stopped (exit status") != null or
+        std.mem.indexOf(u8, message, "did not answer") != null or
+        std.mem.indexOf(u8, message, "no answer from the server") != null or
+        std.mem.indexOf(u8, message, "could not reach") != null or
+        std.mem.indexOf(u8, message, "closed without answering") != null or
+        std.mem.indexOf(u8, message, "answered too much") != null or
+        std.mem.indexOf(u8, message, "answer was too large") != null or
+        std.mem.indexOf(u8, message, "ConnectionRefused") != null or
+        std.mem.indexOf(u8, message, "BrokenPipe") != null or
+        std.mem.indexOf(u8, message, "ConnectionReset") != null or
+        std.mem.indexOf(u8, message, "EndOfStream") != null;
+    return lower_hit;
+}
+
+pub const Session = union(enum) {
     fresh: Client,
     persistent: PersistentSession,
 
-    fn tools(self: *Session) ToolsResult {
+    pub fn tools(self: *Session) ToolsResult {
         return switch (self.*) {
             .fresh => |*c| c.tools(),
             .persistent => |p| p.tools(),
         };
     }
 
-    fn call(self: *Session, tool: []const u8, arguments: J) JsonResult {
+    pub fn call(self: *Session, tool: []const u8, arguments: J) JsonResult {
         return switch (self.*) {
             .fresh => |*c| c.call(tool, arguments),
             .persistent => |p| p.call(tool, arguments),
         };
     }
 
-    fn close(self: *Session) void {
+    pub fn close(self: *Session) void {
         switch (self.*) {
             .fresh => |*c| c.close(),
             else => {},
@@ -786,7 +1146,8 @@ const Session = union(enum) {
     }
 };
 
-fn openSession(io: Io, a: Allocator, name: []const u8, spec: J, timeout_s: f64) union(enum) { ok: Session, err: []const u8 } {
+pub fn openSession(io: Io, a: Allocator, name: []const u8, spec: J, timeout_s: f64) union(enum) { ok: Session, err: []const u8 } {
+    if (isDisabled(spec)) return .{ .err = std.fmt.allocPrint(a, "MCP server '{s}' is disabled", .{name}) catch "MCP server is disabled" };
     if (isPersistentStdio(spec)) {
         return switch (PersistentSession.open(io, a, name, spec, timeout_s)) {
             .ok => |p| .{ .ok = .{ .persistent = p } },
@@ -799,12 +1160,55 @@ fn openSession(io: Io, a: Allocator, name: []const u8, spec: J, timeout_s: f64) 
     };
 }
 
+fn reopenBackend(io: Io, a: Allocator, client: *Client, spec: J) ?[]const u8 {
+    io.sleep(.fromMilliseconds(25), .awake) catch {};
+    const opened = switch (Client.open(io, a, spec, TIMEOUT_S)) {
+        .ok => |c| c,
+        .err => |m| return m,
+    };
+    client.close();
+    client.* = opened;
+    return null;
+}
+
+fn daemonTools(io: Io, a: Allocator, client: *Client, spec: J) ToolsResult {
+    const first = client.tools();
+    switch (first) {
+        .ok => return first,
+        .err => |m| {
+            if (!isTransportFailure(m)) return first;
+            if (reopenBackend(io, a, client, spec)) |re| {
+                return .{ .err = std.fmt.allocPrint(a, "{s}; reconnect failed: {s}", .{ m, re }) catch m };
+            }
+            return client.tools();
+        },
+    }
+}
+
+fn daemonCall(io: Io, a: Allocator, client: *Client, spec: J, tool: []const u8, arguments: J) JsonResult {
+    const first = client.call(tool, arguments);
+    switch (first) {
+        .ok => return first,
+        .err => |m| {
+            if (!isTransportFailure(m)) return first;
+            if (reopenBackend(io, a, client, spec)) |re| {
+                return .{ .err = std.fmt.allocPrint(a, "{s}; reconnect failed: {s}", .{ m, re }) catch m };
+            }
+            return client.call(tool, arguments);
+        },
+    }
+}
+
 fn serveDaemon(io: Io, a: Allocator, name: []const u8, spec: J, idle_s: f64) i32 {
     const socket = socketPath(io, a, name, spec) catch return 1;
     fsutil.removeFile(io, socket);
     const ua = Io.net.UnixAddress.init(socket) catch return 1;
-    var listener = ua.listen(io, .{}) catch return 1;
+    const old_umask = std.c.umask(0o077);
+    const listen_result = ua.listen(io, .{});
+    _ = std.c.umask(old_umask);
+    var listener = listen_result catch return 1;
     defer listener.deinit(io);
+    defer fsutil.removeFile(io, socket);
     if (a.dupeZ(u8, socket)) |z| {
         _ = std.c.chmod(z.ptr, 0o600);
     } else |_| {}
@@ -852,7 +1256,7 @@ fn serveDaemon(io: Io, a: Allocator, name: []const u8, spec: J, idle_s: f64) i32
         if (std.mem.eql(u8, op, "ping")) {
             JS.putBool(a, &reply, "ok", true) catch {};
         } else if (std.mem.eql(u8, op, "tools")) {
-            switch (client_mut.tools()) {
+            switch (daemonTools(io, a, &client_mut, spec_open)) {
                 .ok => |tools| {
                     var arr = JS.arr(a);
                     for (tools) |t| arr.array.append(t) catch {};
@@ -866,7 +1270,7 @@ fn serveDaemon(io: Io, a: Allocator, name: []const u8, spec: J, idle_s: f64) i32
                 if (av == .object) break :blk av;
                 break :blk JS.obj();
             };
-            switch (client_mut.call(JS.string(request, "tool") orelse "", arguments)) {
+            switch (daemonCall(io, a, &client_mut, spec_open, JS.string(request, "tool") orelse "", arguments)) {
                 .ok => |result| JS.put(a, &reply, "result", result) catch {},
                 .err => |m| JS.putStr(a, &reply, "error", m) catch {},
             }
@@ -887,9 +1291,26 @@ fn serveDaemon(io: Io, a: Allocator, name: []const u8, spec: J, idle_s: f64) i32
     return 0;
 }
 
+/// Ask a persistent daemon to stop and clean up its socket. Does not start one.
+pub fn stopPersistent(io: Io, a: Allocator, name: []const u8, spec: J) bool {
+    const socket = socketPath(io, a, name, spec) catch return false;
+    if (!fsutil.exists(io, socket)) return false;
+    var payload = JS.obj();
+    JS.putStr(a, &payload, "op", "stop") catch return false;
+    const r = sockCall(io, a, socket, payload, 3.0);
+    const ok = r == .ok;
+    const deadline = core.now() + 2.0;
+    while (fsutil.exists(io, socket) and core.now() < deadline) {
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    fsutil.removeFile(io, socket);
+    return ok;
+}
+
 // ---- results and the note ---------------------------------------------------------------------------------- //
 
-fn base64Decode(a: Allocator, text: []const u8) []u8 {
+fn base64DecodeBounded(a: Allocator, text: []const u8, max_bytes: usize) ?[]u8 {
+    if (text.len > ((max_bytes + 2) / 3 + 1) * 4 + 16) return null;
     var out: std.ArrayList(u8) = .empty;
     var bits: u32 = 0;
     var count: u32 = 0;
@@ -906,11 +1327,12 @@ fn base64Decode(a: Allocator, text: []const u8) []u8 {
         count += 6;
         if (count >= 8) {
             count -= 8;
-            out.append(a, @truncate(bits >> @intCast(count))) catch break;
+            out.append(a, @truncate(bits >> @intCast(count))) catch return null;
             bits &= (@as(u32, 1) << @intCast(count)) - 1;
+            if (out.items.len > max_bytes) return null;
         }
     }
-    return out.toOwnedSlice(a) catch &.{};
+    return out.toOwnedSlice(a) catch null;
 }
 
 fn freshTempDir(io: Io, a: Allocator) []const u8 {
@@ -936,56 +1358,119 @@ fn safeExtension(a: Allocator, mime: []const u8) []const u8 {
 }
 
 /// A tool's result as text: its text parts, and for anything else where it was saved or what it is.
+/// Output, resource text, media parts, and decoded images are all bounded.
 pub fn resultText(io: Io, a: Allocator, result: J, save_dir: ?[]const u8) []const u8 {
+    const MAX_MEDIA_PARTS: usize = 16;
     var out_parts: std.ArrayList([]const u8) = .empty;
     defer out_parts.deinit(a);
+    var folder: ?[]const u8 = save_dir;
+    var media_count: usize = 0;
+    var media_bytes: usize = 0;
+    var part_count: usize = 0;
     if (JS.get(result, "content")) |content| if (content == .array) {
         for (content.array.items) |part| {
+            if (out_parts.items.len >= MAX_RESULT_PARTS) break;
             if (part != .object) continue;
+            part_count += 1;
             const kind = JS.string(part, "type") orelse "";
             if (std.mem.eql(u8, kind, "text")) {
                 const has_text = JS.get(part, "text") != null;
                 const t = if (has_text) (JS.pyStr(a, JS.get(part, "text").?) catch "") else "";
-                out_parts.append(a, t) catch {};
+                out_parts.append(a, compaction.utf8Take(t, MAX_RESULT_CHARS)) catch {};
             } else if ((std.mem.eql(u8, kind, "image") or std.mem.eql(u8, kind, "audio")) and JS.truthy(JS.get(part, "data") orelse .null)) {
+                if (media_count >= MAX_MEDIA_PARTS) {
+                    out_parts.append(a, std.fmt.allocPrint(a, "[{s} omitted: media part limit reached]", .{kind}) catch "") catch {};
+                    continue;
+                }
+                media_count += 1;
                 const mime = if (JS.truthy(JS.get(part, "mimeType") orelse .null))
                     (JS.pyStr(a, JS.get(part, "mimeType").?) catch "application/octet-stream")
                 else
                     "application/octet-stream";
-                const folder = save_dir orelse freshTempDir(io, a);
+                const data_text = JS.pyStr(a, JS.get(part, "data").?) catch "";
+                if (data_text.len > ((MAX_IMAGE_BYTES + 2) / 3 + 1) * 4 + 16) {
+                    out_parts.append(a, std.fmt.allocPrint(a, "[{s} ({s}) too large (over {d} bytes), not saved]", .{ kind, compaction.utf8Take(mime, 80), MAX_IMAGE_BYTES }) catch "") catch {};
+                    continue;
+                }
+                const estimated_bytes = (data_text.len / 4) * 3;
+                if (estimated_bytes + media_bytes > MAX_RESULT_MEDIA_BYTES) {
+                    out_parts.append(a, std.fmt.allocPrint(a, "[{s} ({s}) omitted: total media budget exhausted]", .{ kind, compaction.utf8Take(mime, 80) }) catch "") catch {};
+                    continue;
+                }
+                const bytes = base64DecodeBounded(a, data_text, MAX_IMAGE_BYTES) orelse {
+                    out_parts.append(a, std.fmt.allocPrint(a, "[{s} ({s}) too large or invalid base64, not saved]", .{ kind, compaction.utf8Take(mime, 80) }) catch "") catch {};
+                    continue;
+                };
+                media_bytes += bytes.len;
+                const folder_path = folder orelse blk: {
+                    const d = freshTempDir(io, a);
+                    folder = d;
+                    break :blk d;
+                };
                 const ext = safeExtension(a, mime);
-                const path = std.fmt.allocPrint(a, "{s}/{s}-{d}.{s}", .{ folder, kind, out_parts.items.len + 1, ext }) catch continue;
-                const bytes = base64Decode(a, JS.pyStr(a, JS.get(part, "data").?) catch "");
+                const path = std.fmt.allocPrint(a, "{s}/{s}-{d}.{s}", .{ folder_path, kind, out_parts.items.len + 1, ext }) catch continue;
                 if (fsutil.writeFile(io, a, path, bytes, null)) |_| {
-                    out_parts.append(a, std.fmt.allocPrint(a, "[{s} ({s}) saved to {s}]", .{ kind, mime, path }) catch "") catch {};
+                    out_parts.append(a, std.fmt.allocPrint(a, "[{s} ({s}, {d} bytes) saved to {s}]", .{ kind, compaction.utf8Take(mime, 80), bytes.len, path }) catch "") catch {};
                 } else |e| {
-                    out_parts.append(a, std.fmt.allocPrint(a, "[{s} ({s}) could not be saved: {s}]", .{ kind, mime, @errorName(e) }) catch "") catch {};
+                    out_parts.append(a, std.fmt.allocPrint(a, "[{s} ({s}) could not be saved: {s}]", .{ kind, compaction.utf8Take(mime, 80), @errorName(e) }) catch "") catch {};
                 }
             } else if (std.mem.eql(u8, kind, "resource") and JS.get(part, "resource") != null and JS.get(part, "resource").? == .object) {
                 const res = JS.get(part, "resource").?;
+                const uri = compaction.utf8Take(JS.pyStr(a, JS.get(res, "uri") orelse JS.str("")) catch "", 1024);
                 if (JS.get(res, "text") == null or JS.get(res, "text").? == .null) {
-                    out_parts.append(a, std.fmt.allocPrint(a, "[resource {s}]", .{JS.pyStr(a, JS.get(res, "uri") orelse JS.str("")) catch ""}) catch "") catch {};
+                    out_parts.append(a, std.fmt.allocPrint(a, "[resource {s}]", .{uri}) catch "") catch {};
                 } else {
-                    out_parts.append(a, JS.pyStr(a, JS.get(res, "text").?) catch "") catch {};
+                    out_parts.append(a, compaction.utf8Take(JS.pyStr(a, JS.get(res, "text").?) catch "", MAX_RESOURCE_BYTES)) catch {};
                 }
             } else if (std.mem.eql(u8, kind, "resource_link")) {
-                out_parts.append(a, std.fmt.allocPrint(a, "[resource {s}]", .{JS.pyStr(a, JS.get(part, "uri") orelse JS.str("")) catch ""}) catch "") catch {};
+                const uri = compaction.utf8Take(JS.pyStr(a, JS.get(part, "uri") orelse JS.str("")) catch "", 1024);
+                out_parts.append(a, std.fmt.allocPrint(a, "[resource {s}]", .{uri}) catch "") catch {};
             } else {
-                out_parts.append(a, JS.unicode(a, part) catch "") catch {};
+                out_parts.append(a, compaction.utf8Take(JS.unicode(a, part) catch "", MAX_RESOURCE_BYTES)) catch {};
+            }
+            if (part_count >= MAX_RESULT_PARTS) {
+                out_parts.append(a, "[more content omitted]") catch {};
+                break;
             }
         }
     };
     if (out_parts.items.len == 0) {
         if (JS.get(result, "structuredContent")) |sc| if (sc != .null) {
-            out_parts.append(a, JS.indented(a, sc) catch "") catch {};
+            out_parts.append(a, compaction.utf8Take(JS.indented(a, sc) catch "", MAX_RESULT_CHARS)) catch {};
         };
     }
+    const marker = "\n…[truncated]";
+    var total: usize = 0;
+    for (out_parts.items, 0..) |p, i| {
+        if (i > 0) total += 1;
+        total +|= p.len;
+    }
+    const will_truncate = total > MAX_RESULT_CHARS;
+    const content_limit = if (will_truncate) MAX_RESULT_CHARS - marker.len else MAX_RESULT_CHARS;
     var joined: std.ArrayList(u8) = .empty;
     defer joined.deinit(a);
+    var truncated = will_truncate;
     for (out_parts.items, 0..) |p, i| {
-        if (i > 0) joined.append(a, '\n') catch {};
-        joined.appendSlice(a, p) catch {};
+        if (joined.items.len >= content_limit) {
+            truncated = true;
+            break;
+        }
+        if (i > 0) {
+            if (joined.items.len >= content_limit) {
+                truncated = true;
+                break;
+            }
+            joined.append(a, '\n') catch break;
+        }
+        const remaining = content_limit - joined.items.len;
+        if (p.len > remaining) {
+            joined.appendSlice(a, compaction.utf8Take(p, remaining)) catch {};
+            truncated = true;
+            break;
+        }
+        joined.appendSlice(a, p) catch break;
     }
+    if (truncated and joined.items.len + marker.len <= MAX_RESULT_CHARS) joined.appendSlice(a, marker) catch {};
     return joined.toOwnedSlice(a) catch "";
 }
 
@@ -1107,7 +1592,7 @@ pub fn runCli(io: Io, a: Allocator, args: []const []const u8) i32 {
         action = args[0];
         rest = args[1..];
     }
-    const actions = [_][]const u8{ "list", "add", "remove", "tools", "call", "_daemon" };
+    const actions = [_][]const u8{ "list", "add", "remove", "status", "tools", "call", "_daemon" };
     var action_ok = false;
     for (actions) |x| if (std.mem.eql(u8, x, action)) {
         action_ok = true;
@@ -1127,13 +1612,40 @@ pub fn runCli(io: Io, a: Allocator, args: []const []const u8) i32 {
         }
     }.get;
 
-    if (std.mem.eql(u8, action, "list")) {
-        for (known) |srv| {
-            const desc = describe(a, srv.spec) catch "";
-            const tag: []const u8 = if (isPersistentStdio(srv.spec)) " (persistent)" else "";
-            writeStdoutLn(io, std.fmt.allocPrint(a, "{s}  {s}{s}", .{ srv.name, desc, tag }) catch "");
+    if (std.mem.eql(u8, action, "list") or std.mem.eql(u8, action, "status")) {
+        const reports_list = reports(io, a, settings_j);
+        if (parsed.json) {
+            writeStdoutLn(io, JS.indented(a, reportsJson(io, a, settings_j)) catch "[]");
+            return 0;
         }
-        if (known.len == 0) writeStdoutLn(io, "No MCP servers. Add one with `tokencode mcp add NAME -- COMMAND [ARGS...]` or `tokencode mcp add NAME --url URL`.");
+        if (std.mem.eql(u8, action, "list")) {
+            for (known) |srv| {
+                const desc = describe(a, srv.spec) catch "";
+                var tags: std.ArrayList(u8) = .empty;
+                defer tags.deinit(a);
+                if (isPersistentStdio(srv.spec)) tags.appendSlice(a, " (persistent)") catch {};
+                if (isDisabled(srv.spec)) tags.appendSlice(a, " (disabled)") catch {};
+                for (reports_list) |r| if (std.mem.eql(u8, r.name, srv.name)) {
+                    if (r.state == .backoff) tags.appendSlice(a, " (backoff)") catch {};
+                    if (r.state == .failed) tags.appendSlice(a, " (failed)") catch {};
+                };
+                writeStdoutLn(io, std.fmt.allocPrint(a, "{s}  {s}{s}", .{ srv.name, desc, tags.items }) catch "");
+            }
+            if (known.len == 0) writeStdoutLn(io, "No MCP servers. Add one with `tokencode mcp add NAME -- COMMAND [ARGS...]` or `tokencode mcp add NAME --url URL`.");
+            return 0;
+        }
+        if (reports_list.len == 0) writeStdoutLn(io, "No MCP servers configured.");
+        for (reports_list) |r| {
+            var line: std.ArrayList(u8) = .empty;
+            defer line.deinit(a);
+            line.appendSlice(a, std.fmt.allocPrint(a, "{s}  {s}", .{ r.name, @tagName(r.state) }) catch "") catch {};
+            if (r.persistent) line.appendSlice(a, " (persistent)") catch {};
+            if (r.tools != 0) line.appendSlice(a, std.fmt.allocPrint(a, " tools={d}", .{r.tools}) catch "") catch {};
+            if (r.failures != 0) line.appendSlice(a, std.fmt.allocPrint(a, " failures={d}", .{r.failures}) catch "") catch {};
+            if (r.retry_at) |t| line.appendSlice(a, std.fmt.allocPrint(a, " retry_in={s}s", .{formatSeconds(a, @max(t - core.now(), 0.0))}) catch "") catch {};
+            if (r.error_text) |m| line.appendSlice(a, std.fmt.allocPrint(a, " error={s}", .{compaction.utf8Take(m, 300)}) catch "") catch {};
+            writeStdoutLn(io, line.items);
+        }
         return 0;
     }
     if (std.mem.eql(u8, action, "add")) {
@@ -1232,30 +1744,44 @@ pub fn runCli(io: Io, a: Allocator, args: []const []const u8) i32 {
             writeStderrLn(io, "The arguments must be a JSON object, e.g. '{\"path\": \"README.md\"}'.");
             return 2;
         }
+        const rev = serverRevision(a, name, spec) catch "";
         var session = switch (openSession(io, a, name, spec, timeout_s)) {
             .ok => |s| s,
             .err => |m| {
-                writeStderrLn(io, std.fmt.allocPrint(a, "{s}: {s}", .{ name, m }) catch "");
+                if (isDisabled(spec)) {
+                    writeStderrLn(io, std.fmt.allocPrint(a, "{s}: {s}", .{ name, m }) catch "");
+                    return 1;
+                }
+                _ = noteServerFailure(io, a, name, rev, m);
+                writeStderrLn(io, std.fmt.allocPrint(a, "{s}: MCP server failed: {s}", .{ name, m }) catch "");
                 return 1;
             },
         };
         defer session.close();
         switch (session.call(tool, arguments)) {
             .ok => |result| {
+                noteServerReady(io, name, rev, 0);
                 writeStdoutLn(io, resultText(io, a, result, null));
                 return if (JS.truthy(JS.get(result, "isError") orelse .null)) 1 else 0;
             },
             .err => |m| {
-                writeStderrLn(io, std.fmt.allocPrint(a, "{s}: {s}", .{ name, m }) catch "");
+                if (isTransportFailure(m)) _ = noteServerFailure(io, a, name, rev, m);
+                writeStderrLn(io, std.fmt.allocPrint(a, "{s}: MCP tool failed: {s}", .{ name, m }) catch "");
                 return 1;
             },
         }
     }
     // tools
+    const tools_rev = serverRevision(a, name, spec) catch "";
     var session = switch (openSession(io, a, name, spec, timeout_s)) {
         .ok => |s| s,
         .err => |m| {
-            writeStderrLn(io, std.fmt.allocPrint(a, "{s}: {s}", .{ name, m }) catch "");
+            if (isDisabled(spec)) {
+                writeStderrLn(io, std.fmt.allocPrint(a, "{s}: {s}", .{ name, m }) catch "");
+                return 1;
+            }
+            _ = noteServerFailure(io, a, name, tools_rev, m);
+            writeStderrLn(io, std.fmt.allocPrint(a, "{s}: MCP server failed: {s}", .{ name, m }) catch "");
             return 1;
         },
     };
@@ -1263,13 +1789,15 @@ pub fn runCli(io: Io, a: Allocator, args: []const []const u8) i32 {
     const tool_list = switch (session.tools()) {
         .ok => |ts| ts,
         .err => |m| {
-            writeStderrLn(io, std.fmt.allocPrint(a, "{s}: {s}", .{ name, m }) catch "");
+            _ = noteServerFailure(io, a, name, tools_rev, m);
+            writeStderrLn(io, std.fmt.allocPrint(a, "{s}: MCP server failed: {s}", .{ name, m }) catch "");
             return 1;
         },
     };
+    noteServerReady(io, name, tools_rev, tool_list.len);
     if (parsed.json) {
         var arr = JS.arr(a);
-        for (tool_list) |t| arr.array.append(t) catch {};
+        for (tool_list) |t| arr.array.append(cliBoundedTool(a, t)) catch {};
         writeStdoutLn(io, JS.indented(a, arr) catch "[]");
     } else if (positional(&parsed, 1)) |wanted| {
         var found: ?J = null;
@@ -1286,27 +1814,391 @@ pub fn runCli(io: Io, a: Allocator, args: []const []const u8) i32 {
             writeStderrLn(io, std.fmt.allocPrint(a, "{s} has no tool '{s}'; it has: {s}.", .{ name, wanted, names.items }) catch "");
             return 1;
         };
-        const description = if (JS.truthy(JS.get(f, "description") orelse .null)) (JS.pyStr(a, JS.get(f, "description").?) catch "") else "";
-        const schema: J = blk: {
-            if (JS.truthy(JS.get(f, "inputSchema") orelse .null)) break :blk JS.get(f, "inputSchema").?;
-            break :blk JS.obj();
-        };
-        const desc_trim = std.mem.trim(u8, description, " \t\r\n");
-        writeStdoutLn(io, std.fmt.allocPrint(a, "{s}\n{s}\n\nInput schema:\n{s}", .{ JS.pyStr(a, JS.get(f, "name") orelse JS.str("")) catch "", desc_trim, JS.indented(a, schema) catch "{}" }) catch "");
+        const shown = cliBoundedTool(a, f);
+        const shown_name = JS.string(shown, "name") orelse "";
+        const shown_desc = JS.string(shown, "description") orelse "";
+        const shown_schema = JS.get(shown, "inputSchema") orelse JS.obj();
+        const desc_trim = std.mem.trim(u8, shown_desc, " \t\r\n");
+        writeStdoutLn(io, std.fmt.allocPrint(a, "{s}\n{s}\n\nInput schema:\n{s}", .{ shown_name, desc_trim, JS.indented(a, shown_schema) catch "{}" }) catch "");
     } else {
         for (tool_list) |t| {
-            const description = if (JS.truthy(JS.get(t, "description") orelse .null)) (JS.pyStr(a, JS.get(t, "description").?) catch "") else "";
+            const shown = cliBoundedTool(a, t);
+            const shown_name = JS.string(shown, "name") orelse "";
+            const description = JS.string(shown, "description") orelse "";
             var first: []const u8 = "";
             var lit = std.mem.splitScalar(u8, std.mem.trim(u8, description, " \t\r\n"), '\n');
-            if (lit.next()) |line_v| first = @import("compaction.zig").utf8Take(line_v, 160);
-            writeStdoutLn(io, std.fmt.allocPrint(a, "{s}  {s}", .{ JS.pyStr(a, JS.get(t, "name") orelse JS.str("")) catch "", first }) catch "");
+            if (lit.next()) |line_v| first = compaction.utf8Take(line_v, 160);
+            writeStdoutLn(io, std.fmt.allocPrint(a, "{s}  {s}", .{ shown_name, first }) catch "");
         }
         if (tool_list.len == 0) writeStdoutLn(io, std.fmt.allocPrint(a, "{s} offers no tools.", .{name}) catch "");
     }
     return 0;
 }
 
+fn cliBoundedText(a: Allocator, text: []const u8, max: usize) []const u8 {
+    const bounded = compaction.utf8Take(text, max);
+    const out = a.alloc(u8, bounded.len) catch return bounded;
+    for (bounded, 0..) |c, i| {
+        out[i] = if ((c < 0x20 and c != '\n' and c != '\t' and c != '\r') or c == 0x7f) ' ' else c;
+    }
+    return out;
+}
+
+fn cliBoundedTool(a: Allocator, t: J) J {
+    const CLI_DESC_CHARS: usize = 4000;
+    const CLI_SCHEMA_BYTES: usize = 32_000;
+    var o = JS.obj();
+    const raw_name = JS.string(t, "name") orelse "";
+    JS.putStr(a, &o, "name", cliBoundedText(a, raw_name, 200)) catch {};
+    const raw_desc = JS.string(t, "description") orelse "";
+    JS.putStr(a, &o, "description", cliBoundedText(a, raw_desc, CLI_DESC_CHARS)) catch {};
+    var schema: J = JS.get(t, "inputSchema") orelse JS.obj();
+    if (schema != .object) schema = JS.obj();
+    const compact_len = if (JS.compact(a, schema)) |c| c.len else |_| 0;
+    if (compact_len > CLI_SCHEMA_BYTES) {
+        var placeholder = JS.obj();
+        JS.putStr(a, &placeholder, "type", "object") catch {};
+        JS.putStr(a, &placeholder, "description", "[schema omitted: too large]") catch {};
+        schema = placeholder;
+    }
+    JS.put(a, &o, "inputSchema", schema) catch {};
+    return o;
+}
+
 fn js_obj_clone(a: Allocator, v: J) ?J {
     if (v != .object) return null;
     return JS.clone(a, v) catch null;
+}
+
+test "MCP registry revision, health backoff, and server reporting" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = try core.randomHex(io, a, 4);
+
+    var cfg = JS.obj();
+    var server_map = JS.obj();
+    var spec = JS.obj();
+    try JS.putStr(a, &spec, "command", "python3");
+    var args = JS.arr(a);
+    try args.array.append(JS.str("one.py"));
+    try JS.put(a, &spec, "args", args);
+    try JS.put(a, &server_map, "alpha", spec);
+    try JS.put(a, &cfg, "mcp_servers", server_map);
+    const r1 = try registryRevision(a, cfg);
+    const r1b = try registryRevision(a, cfg);
+    try std.testing.expectEqualStrings(r1, r1b);
+    var args2 = JS.arr(a);
+    try args2.array.append(JS.str("two.py"));
+    try JS.put(a, &spec, "args", args2);
+    try JS.put(a, &server_map, "alpha", spec);
+    const r2 = try registryRevision(a, cfg);
+    try std.testing.expect(!std.mem.eql(u8, r1, r2));
+    const srev = try serverRevision(a, "alpha", spec);
+    try std.testing.expectEqualStrings(srev, try serverRevision(a, "alpha", spec));
+    try std.testing.expect(!std.mem.eql(u8, srev, try serverRevision(a, "beta", spec)));
+
+    try std.testing.expectEqual(@as(f64, 1.0), backoffDelay(1));
+    try std.testing.expectEqual(@as(f64, 2.0), backoffDelay(2));
+    try std.testing.expectEqual(@as(f64, 4.0), backoffDelay(3));
+    try std.testing.expectEqual(BACKOFF_MAX_S, backoffDelay(50));
+
+    const name = try std.fmt.allocPrint(a, "health-{s}", .{rnd});
+    var healthy_spec = JS.obj();
+    try JS.putStr(a, &healthy_spec, "command", "python3");
+    var healthy_map = JS.obj();
+    try JS.put(a, &healthy_map, name, healthy_spec);
+    var healthy_cfg = JS.obj();
+    try JS.put(a, &healthy_cfg, "mcp_servers", healthy_map);
+    const key_rev = try serverRevision(a, name, healthy_spec);
+    try std.testing.expect(backoffRemaining(io, name, key_rev) == 0.0);
+    const retry_note = noteServerFailure(io, a, name, key_rev, "could not start server");
+    try std.testing.expect(std.mem.indexOf(u8, retry_note, "retrying after") != null);
+    try std.testing.expect(backoffRemaining(io, name, key_rev) > 0.0);
+    const snap = healthSnapshot(io, a, name, key_rev).?;
+    try std.testing.expectEqual(@as(u32, 1), snap.failures);
+    try std.testing.expectEqualStrings("could not start server", snap.error_text.?);
+    const backoff_reports = reports(io, a, healthy_cfg);
+    try std.testing.expectEqual(@as(usize, 1), backoff_reports.len);
+    try std.testing.expectEqual(ServerState.backoff, backoff_reports[0].state);
+    try std.testing.expectEqual(@as(u32, 1), backoff_reports[0].failures);
+    try std.testing.expect(backoff_reports[0].retry_at != null);
+    noteServerReady(io, name, key_rev, 3);
+    try std.testing.expect(backoffRemaining(io, name, key_rev) == 0.0);
+    const ready_reports = reports(io, a, healthy_cfg);
+    try std.testing.expectEqual(ServerState.ready, ready_reports[0].state);
+    try std.testing.expectEqual(@as(usize, 3), ready_reports[0].tools);
+    try std.testing.expect(ready_reports[0].error_text == null);
+
+    var states = JS.obj();
+    var off = JS.obj();
+    try JS.putStr(a, &off, "command", "python3");
+    try JS.putBool(a, &off, "disabled", true);
+    try JS.put(a, &states, "off", off);
+    try JS.put(a, &states, "bad", JS.obj());
+    var states_cfg = JS.obj();
+    try JS.put(a, &states_cfg, "mcp_servers", states);
+    const state_reports = reports(io, a, states_cfg);
+    try std.testing.expectEqual(@as(usize, 2), state_reports.len);
+    var saw_disabled = false;
+    var saw_invalid = false;
+    for (state_reports) |sr| {
+        if (std.mem.eql(u8, sr.name, "off") and sr.state == .disabled) saw_disabled = true;
+        if (std.mem.eql(u8, sr.name, "bad") and sr.state == .invalid) saw_invalid = true;
+    }
+    try std.testing.expect(saw_disabled and saw_invalid);
+}
+
+test "MCP resultText bounds text, resources, images, and part counts" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = try core.randomHex(io, a, 4);
+    const dir = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-result-{s}", .{rnd});
+    fsutil.makePath(io, dir);
+    defer fsutil.removeTree(io, dir);
+
+    const big = try a.alloc(u8, 100_000);
+    @memset(big, 'x');
+    var content = JS.arr(a);
+    var text_part = JS.obj();
+    try JS.putStr(a, &text_part, "type", "text");
+    try JS.putStr(a, &text_part, "text", big);
+    try content.array.append(text_part);
+    var res_part = JS.obj();
+    try JS.putStr(a, &res_part, "type", "resource");
+    var res = JS.obj();
+    try JS.putStr(a, &res, "uri", "file:///tmp/example");
+    try JS.putStr(a, &res, "text", big);
+    try JS.put(a, &res_part, "resource", res);
+    try content.array.append(res_part);
+    var result = JS.obj();
+    try JS.put(a, &result, "content", content);
+    const out = resultText(io, a, result, dir);
+    try std.testing.expect(out.len <= MAX_RESULT_CHARS);
+    try std.testing.expect(std.mem.indexOf(u8, out, "truncated") != null);
+
+    const huge_b64 = try a.alloc(u8, 6 * 1024 * 1024);
+    @memset(huge_b64, 'A');
+    var img_content = JS.arr(a);
+    var huge_img = JS.obj();
+    try JS.putStr(a, &huge_img, "type", "image");
+    try JS.putStr(a, &huge_img, "mimeType", "image/png");
+    try JS.putStr(a, &huge_img, "data", huge_b64);
+    try img_content.array.append(huge_img);
+    var huge_result = JS.obj();
+    try JS.put(a, &huge_result, "content", img_content);
+    const huge_out = resultText(io, a, huge_result, dir);
+    try std.testing.expect(std.mem.indexOf(u8, huge_out, "too large") != null);
+    try std.testing.expect(!fsutil.exists(io, try std.fs.path.join(a, &.{ dir, "image-1.png" })));
+
+    var good_content = JS.arr(a);
+    var good_img = JS.obj();
+    try JS.putStr(a, &good_img, "type", "image");
+    try JS.putStr(a, &good_img, "mimeType", "image/png");
+    try JS.putStr(a, &good_img, "data", "aGVsbG8=");
+    try good_content.array.append(good_img);
+    var good_result = JS.obj();
+    try JS.put(a, &good_result, "content", good_content);
+    const good_out = resultText(io, a, good_result, dir);
+    try std.testing.expect(std.mem.indexOf(u8, good_out, "saved to") != null);
+    const saved = try std.fs.path.join(a, &.{ dir, "image-1.png" });
+    try std.testing.expectEqualStrings("hello", fsutil.readFileNoLimit(io, a, saved).?);
+
+    var many_content = JS.arr(a);
+    for (0..200) |_| {
+        var p = JS.obj();
+        try JS.putStr(a, &p, "type", "text");
+        try JS.putStr(a, &p, "text", "part");
+        try many_content.array.append(p);
+    }
+    var many_result = JS.obj();
+    try JS.put(a, &many_result, "content", many_content);
+    const many_out = resultText(io, a, many_result, dir);
+    try std.testing.expect(many_out.len <= MAX_RESULT_CHARS);
+    try std.testing.expect(std.mem.indexOf(u8, many_out, "omitted") != null);
+}
+
+test "MCP socket path is inside a 0700 directory and disabled sessions are rejected" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = try core.randomHex(io, a, 4);
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-sock-{s}", .{rnd});
+    const old_home = env.test_home_override;
+    defer env.test_home_override = old_home;
+    defer fsutil.removeTree(io, home);
+    fsutil.makePath(io, home);
+    env.test_home_override = home;
+
+    var spec = JS.obj();
+    try JS.putStr(a, &spec, "command", "python3");
+    try JS.putBool(a, &spec, "persistent", true);
+    const path = try socketPath(io, a, "srv", spec);
+    try std.testing.expect(std.mem.startsWith(u8, path, try std.fs.path.join(a, &.{ home, "mcp" })));
+    const root = std.fs.path.dirname(path).?;
+    const st = try Io.Dir.cwd().statFile(io, root, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), st.permissions.toMode() & 0o777);
+
+    var disabled = JS.obj();
+    try JS.putStr(a, &disabled, "command", "python3");
+    try JS.putBool(a, &disabled, "disabled", true);
+    switch (openSession(io, a, "srv", disabled, 0.2)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "disabled") != null),
+    }
+}
+
+const ReconnectHttpCtx = struct {
+    io: Io,
+    srv: Io.net.Server,
+    requests: usize = 0,
+    inits: usize = 0,
+    error_text: ?[]const u8 = null,
+
+    fn run(ctx: *ReconnectHttpCtx) void {
+        const steps = 6;
+        for (0..steps) |_| {
+            const stream = ctx.srv.accept(ctx.io) catch {
+                ctx.error_text = "accept failed";
+                return;
+            };
+            defer stream.close(ctx.io);
+            var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            defer arena.deinit();
+            const ar = arena.allocator();
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(ctx.io, &rbuf);
+            var head: std.ArrayList(u8) = .empty;
+            while (head.items.len < 16384) {
+                const b = r.interface.takeByte() catch {
+                    ctx.error_text = "read head failed";
+                    return;
+                };
+                head.append(ar, b) catch return;
+                if (head.items.len >= 4 and std.mem.eql(u8, head.items[head.items.len - 4 ..], "\r\n\r\n")) break;
+            }
+            var content_length: usize = 0;
+            var sess_header: ?[]const u8 = null;
+            var lines = std.mem.splitSequence(u8, head.items, "\r\n");
+            _ = lines.next();
+            while (lines.next()) |line| {
+                if (line.len == 0) break;
+                if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                    content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10) catch 0;
+                } else if (std.ascii.startsWithIgnoreCase(line, "mcp-session-id:")) {
+                    sess_header = std.mem.trim(u8, line["mcp-session-id:".len..], " \t");
+                }
+            }
+            const body = ar.alloc(u8, content_length) catch return;
+            var got: usize = 0;
+            while (got < body.len) {
+                const n = r.interface.readSliceShort(body[got..]) catch break;
+                if (n == 0) break;
+                got += n;
+            }
+            const msg = JS.parseMaybe(ar, body[0..got]) orelse JS.obj();
+            const method = JS.string(msg, "method") orelse "";
+            var status_text: []const u8 = "200 OK";
+            var reply_body: []const u8 = "";
+            var reply_session: ?[]const u8 = null;
+            if (std.mem.eql(u8, method, "initialize")) {
+                ctx.inits += 1;
+                reply_session = if (ctx.inits == 1) "sess1" else "sess2";
+                var result = JS.obj();
+                JS.putStr(ar, &result, "protocolVersion", PROTOCOL) catch {};
+                JS.put(ar, &result, "capabilities", JS.obj()) catch {};
+                var resp = JS.obj();
+                JS.putStr(ar, &resp, "jsonrpc", "2.0") catch {};
+                JS.put(ar, &resp, "id", JS.get(msg, "id") orelse .null) catch {};
+                JS.put(ar, &resp, "result", result) catch {};
+                reply_body = JS.unicode(ar, resp) catch "{}";
+            } else if (std.mem.eql(u8, method, "notifications/initialized")) {
+                status_text = "202 Accepted";
+                reply_body = "";
+            } else if (std.mem.eql(u8, method, "tools/list")) {
+                if (sess_header != null and std.mem.eql(u8, sess_header.?, "sess1")) {
+                    status_text = "404 Not Found";
+                    reply_body = "{\"error\":\"session expired\"}";
+                } else {
+                    var tool = JS.obj();
+                    JS.putStr(ar, &tool, "name", "echo") catch {};
+                    JS.putStr(ar, &tool, "description", "Echo") catch {};
+                    var schema = JS.obj();
+                    JS.putStr(ar, &schema, "type", "object") catch {};
+                    JS.put(ar, &tool, "inputSchema", schema) catch {};
+                    var tools = JS.arr(ar);
+                    tools.array.append(tool) catch {};
+                    var result = JS.obj();
+                    JS.put(ar, &result, "tools", tools) catch {};
+                    var resp = JS.obj();
+                    JS.putStr(ar, &resp, "jsonrpc", "2.0") catch {};
+                    JS.put(ar, &resp, "id", JS.get(msg, "id") orelse .null) catch {};
+                    JS.put(ar, &resp, "result", result) catch {};
+                    reply_body = JS.unicode(ar, resp) catch "{}";
+                }
+            } else {
+                status_text = "404 Not Found";
+                reply_body = "{}";
+            }
+            var out: std.ArrayList(u8) = .empty;
+            out.appendSlice(ar, "HTTP/1.1 ") catch return;
+            out.appendSlice(ar, status_text) catch return;
+            out.appendSlice(ar, "\r\nContent-Type: application/json\r\n") catch return;
+            if (reply_session) |sid| {
+                out.appendSlice(ar, "Mcp-Session-Id: ") catch return;
+                out.appendSlice(ar, sid) catch return;
+                out.appendSlice(ar, "\r\n") catch return;
+            }
+            out.appendSlice(ar, std.fmt.allocPrint(ar, "Content-Length: {d}\r\nConnection: close\r\n\r\n", .{reply_body.len}) catch return) catch return;
+            out.appendSlice(ar, reply_body) catch return;
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(ctx.io, &wbuf);
+            w.interface.writeAll(out.items) catch {
+                ctx.error_text = "write failed";
+                return;
+            };
+            w.interface.flush() catch {};
+            ctx.requests += 1;
+        }
+    }
+};
+
+test "MCP HTTP session expiry reconnects, re-handshakes, and retries the request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    var ctx = ReconnectHttpCtx{ .io = io, .srv = srv };
+    var group: Io.Group = .init;
+    try group.concurrent(io, ReconnectHttpCtx.run, .{&ctx});
+    var spec = JS.obj();
+    try JS.putStr(a, &spec, "url", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/mcp", .{port}));
+    var client = switch (Client.open(io, a, spec, 5.0)) {
+        .ok => |c| c,
+        .err => |m| {
+            _ = m;
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer client.close();
+    const tools_res = client.tools();
+    try group.await(io);
+    try std.testing.expect(ctx.error_text == null);
+    try std.testing.expectEqual(@as(usize, 2), ctx.inits);
+    try std.testing.expectEqual(@as(usize, 6), ctx.requests);
+    switch (tools_res) {
+        .ok => |tools| {
+            try std.testing.expectEqual(@as(usize, 1), tools.len);
+            try std.testing.expectEqualStrings("echo", JS.string(tools[0], "name").?);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
 }

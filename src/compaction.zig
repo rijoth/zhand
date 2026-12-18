@@ -250,13 +250,18 @@ pub fn fingerprint(a: Allocator, value: J) ![]u8 {
     return core.sha256Hex(a, textv);
 }
 
-pub fn requestFingerprint(a: Allocator, cfg: *const config.Config, provider: providers.Kind, prompt_text: []const u8, tools: J) ![]u8 {
+pub fn requestFingerprintRev(a: Allocator, cfg: *const config.Config, provider: providers.Kind, prompt_text: []const u8, tools: J, revision: []const u8) ![]u8 {
     var values = JS.arr(a);
     try values.array.append(cfg.get("model"));
     try values.array.append(JS.str(provider.name()));
     try values.array.append(JS.str(prompt_text));
     try values.array.append(tools);
+    try values.array.append(JS.str(revision));
     return fingerprint(a, values);
+}
+
+pub fn requestFingerprint(a: Allocator, cfg: *const config.Config, provider: providers.Kind, prompt_text: []const u8, tools: J) ![]u8 {
+    return requestFingerprintRev(a, cfg, provider, prompt_text, tools, "");
 }
 
 pub fn usageCheckpoint(a: Allocator, items: []const J, request: []const u8) !J {

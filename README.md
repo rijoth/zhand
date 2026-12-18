@@ -48,7 +48,7 @@ Subcommands:
 | `sessions [list\|export\|rm] [--all] [--limit N] [-o FILE] [--html] [-y] [ID]` | Session listing, Markdown/HTML export, trash-by-delete |
 | `trace [ID] [--request N] [--verify] [-o FILE]` | Rebuild and verify call-trace requests byte-exactly from hashes |
 | `stats [--days N] [--by-model]` | Token/cost rollups over FreeHand, Codex, and Claude Code logs |
-| `mcp [list\|add\|remove\|tools\|call] ...` | MCP stdio/HTTP servers, tools, calls, persistent Unix-socket daemon |
+| `mcp [list\|add\|remove\|status\|tools\|call] ...` | MCP stdio/HTTP servers, tools, calls, bounded descriptors/results, health/backoff status, persistent Unix-socket daemon |
 | `skills` | Skills visible to a new session in this folder |
 | `web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]` | Local-only browser workbench server (token/cookie auth, SSE, PTY terminals); optional gated API v1/resumable SSE, A2A, signed webhooks |
 | `race start|status|list|apply|cancel|cleanup|recover` | Experimental Phase 9 Git-worktree race engine (enable `race_enabled`/`TOKENCODE_RACE`) |
@@ -90,8 +90,9 @@ Interfaces and tools:
   selection, Esc dismiss, basic UTF-8 line editing, slash commands for help/status/model/effort/permissions/session/
   compact/race/quit, queueing and Ctrl-C handling).
 - MCP: stdio JSON-RPC and streamable HTTP transports, handshake, server-request refusal (`-32601`), paginated tools,
-  calls, text/image/audio/resource result handling with image saving, CLI add/list/remove/tools/call, plus a 0600
-  Unix-socket daemon for `--persistent` stdio servers with idle expiry and on-demand startup.
+  calls, bounded/sanitized descriptors and text/image/audio/resource results, CLI add/list/remove/status/tools/call,
+  per-server health/backoff and disabled/failed reporting, HTTP session-expiry reconnect, plus a 0600 Unix-socket daemon
+  (0700 dir, idle expiry, on-demand startup/reconnect) for `--persistent` stdio servers.
 - Local web server: loopback bind, per-process bearer token + HttpOnly SameSite=Strict cookie, Host/Origin/Content-Type
   checks, constant-time secret compare, CSP, embedded original browser UI assets (`src/web/` with licenses), API routes
   for state/projects/sessions/history/titles/flags/delete/config/export/context/events (SSE hello + live turn events),
@@ -113,7 +114,7 @@ Enable with trusted config keys in `$FREEHAND_HOME/config.json` or environment v
 | Permission policy + approvals | trusted `permissions` config (global settings and/or session config; `approval_timeout_s`, default 60s) | Layered policy (`default`, `tools`, `mcp.<server>/tools`, per-agent `agents.<name>` overrides) with monotone intersection and deny > ask > allow precedence; child/racer definitions intersect allowlists and read-only restrictions. `ask` creates a short-lived, SHA-256 call-bound approval record under `$FREEHAND_HOME/approvals`; resolved via TUI prompt, `tokencode approvals`, legacy `/api/approvals`, API v1 `/api/v1/approvals`, web approval dialog, or SDK notifications. No rules = legacy allow compatibility. See schema/tests in `src/permissions.zig`, `tests/extensions.zig`. |
 | Typed tools (`read`, `write`, `edit`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_commit`) | `extended_tools` / `TOKENCODE_EXTENDED_TOOLS` | Normal model tool pipeline with workspace-root confinement, bounded reads/searches, SHA-256 preconditions, hardened Git. |
 | Opt-in parallel read tools | `parallel_read` / `TOKENCODE_PARALLEL_READ` (`parallel_read_limit`, `max_tools_per_turn`) | Consecutive allowed pure reads (`read`, `ls`, `glob`, `grep`, `git_status`, `git_diff`) execute with bounded concurrency and call-order result commit; writes, bash/processes, MCP calls and approvals remain serialized barriers. Default off. |
-| First-class MCP tools | `mcp_tools` / `TOKENCODE_MCP_TOOLS` | Configured MCP servers appear as `mcp__<server>__<tool>` schemas and run through the normal tool pipeline; CLI/daemon unchanged. |
+| First-class MCP tools | `mcp_tools` / `TOKENCODE_MCP_TOOLS` | Configured MCP servers appear as `mcp__<server>__<tool>` schemas and run through the normal tool pipeline; revision-keyed cache with immediate config invalidation and request-fingerprint recording, bounded parallel discovery, schema/projection/result limits, disabled/failed/backoff reporting, and persistent-daemon sessions where configured. |
 | Bounded multi-agent runtime | `agents_enabled` / `TOKENCODE_AGENTS` | Trusted definitions (`agent_definitions` settings), isolated workspaces/write leases, hierarchical budgets, bounded mailboxes, cancellation cascade, sidecar recovery; bounded concurrent worker slots (`max_active`, provider/tool limits, reserved interactive capacity, root fairness); optional `allow_spawn_agent` model tool. |
 | Git-worktree race engine | `race_enabled` / `TOKENCODE_RACE` | `tokencode race start ...`, TUI `/race`, API v1; isolated worktrees, bounded concurrent racers/validation checks (`racer_concurrency`, `validation_concurrency`), objective checks, blind judging, explicit `race apply ID --yes` with rollback safeguards; no auto-apply. |
 | OS sandbox adapter | `sandbox_profile` (`legacy_compat`, `workspace_write`, `read_only`, `strict`) | Linux Landlock filesystem rules + TCP/socket denial + rlimits through `_sandbox_exec`, fail-closed; default remains explicitly unsandboxed `legacy_compat`. |
@@ -161,7 +162,7 @@ src/agent.zig, transcript.zig    agent loop, bash tool, recovery, compaction int
 src/compaction.zig, pricing.zig  rolling summaries, model rates/costs
 src/session.zig, settings.zig    session layout/context/fork, settings/trust/gateway/new_config
 src/auth.zig, models.zig         credential store/OAuth/refresh, model catalog cache/sync
-src/mcp.zig                      MCP client, CLI, persistent daemon
+src/mcp.zig                      MCP client/CLI, health/backoff, bounds, persistent daemon
 src/trace.zig, tracecmd.zig      call trace writer/reader/verify/CLI
 src/export.zig, markdown.zig     timeline export Markdown/HTML, renderer
 src/stats.zig, skills.zig        stats aggregation, skills discovery
@@ -189,7 +190,10 @@ docs/ARCHITECTURE.md, docs/PARITY.md
   layers; model messages, tool results, MCP descriptors, and approval replies cannot edit policy. Malformed configured
   policies fail closed. Approval records bind the normalized call, session, and agent and expire after
   `approval_timeout_s`; they are never reusable across tools or sessions. Diagnostic endpoints expose policy/profile
-  metadata and masked key state only, never credential values.
+  metadata and masked key state only, never credential values. MCP descriptors are untrusted bounded input: names are
+  sanitized, schemas/descriptions/results/media are capped, external refs and unsupported schemas are rejected, and
+  transport errors redact URL credentials/query data. Failed/disabled MCP servers are reported and backed off without
+  blocking healthy tools unless a tool call requires that server, in which case typed server/tool errors surface.
 - `$FREEHAND_HOME` files follow the FreeHand v1 layout and Python-compatible JSON formatting so sessions remain readable
   by FreeHand/TokenCode.
 - The web server binds 127.0.0.1 only and requires the per-process token (cookie or bearer) plus matching Host/Origin and

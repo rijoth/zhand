@@ -46,8 +46,10 @@ and are guarded by `std.Io.Mutex`; each connection task owns a private arena tha
   spool file and reads a bounded 4 MB head/tail window.
 - `core.sleep` sleeps in 50 ms slices so SIGINT wakes waits (retries, empty-reply backoff, setup polls).
 - HTTP requests are synchronous over `std.http.Client` with connection-close semantics; cancellation is checked before
-  requests and between stream chunks. MCP stdio/daemon/HTTP reads poll with deadlines. Retry loops use the configured
-  retry budgets/limits and backoff.
+  requests and between stream chunks. MCP stdio/daemon/HTTP reads poll with deadlines, cap RPC lines/payloads and
+  descriptors/results, reconnect HTTP sessions or persistent proxies once on disconnect, and use bounded parallel
+  discovery with per-server exponential backoff (1s..60s) for failed servers. Retry loops use the configured retry
+  budgets/limits and backoff.
 - Web turn workers run as separate `tokencode _turn` child processes, giving each turn its own cancellation flag and
   session lock; interrupt signals the child's process group. SDK stdio requests run in bounded worker threads with a
   thread-local request token (`core.request_cancel`) layered under the global cancellation flag.
@@ -97,7 +99,9 @@ and are guarded by `std.Io.Mutex`; each connection task owns a private arena tha
   constant-time match of the per-process token from an HttpOnly SameSite=Strict cookie or Bearer header. CSP is set on
   the page/static assets.
 - No Authorization header or OAuth/API key value is written into call traces or session files; MCP header/env expansion
-  happens in memory.
+  happens in memory and transport error URLs redact userinfo/query/fragment. MCP descriptors are validated/sanitized and
+  bounded before exposure; results/resources/images and media budgets are capped; disabled/failed servers report
+  bounded health state without blocking healthy tools. Persistent MCP sockets live in 0700 dirs with 0600 socket mode.
 - `bash` remains unsandboxed under the default `legacy_compat` profile; no sandbox claim is made. Opt-in
   `sandbox_profile` (`workspace_write`, `read_only`, `strict`) uses Linux Landlock filesystems + TCP/socket seccomp
   denial + rlimits via hidden `_sandbox_exec`, failing closed if unavailable; other platforms fail closed.

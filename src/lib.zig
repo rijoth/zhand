@@ -80,6 +80,7 @@ test {
     _ = tui_input;
     _ = features;
     _ = tools;
+    _ = mcp;
     _ = sandbox;
     _ = permissions;
     _ = gitutil;

@@ -17,7 +17,7 @@ Reference `docs/PARITY.md` for the current capability/limitation matrix.
 - `[x]` **DONE** — Phase 10A typed built-in tools + first-class MCP tool exposure (`src/tools.zig`)
 - `[x]` **DONE** — Phase 10B Linux Landlock/seccomp/rlimit sandbox adapter (`src/sandbox.zig`)
 - `[x]` **DONE** — Phase 10C HTTP API v1, resumable SSE, A2A, SDK/stdio JSON-RPC, C ABI, workflows, signed webhooks
-- `[x]` **DONE** — Full Debug + ReleaseSafe suites: 77/77 tests pass; `zig fmt --check` passes
+- `[x]` **DONE** — Full Debug + ReleaseSafe suites: 85/85 tests pass; `zig fmt --check` passes
 - `[x]` **DONE** — Permission engine, approval broker, API/SDK/web/TUI approval surfaces, and diagnostics (T-101..T-105, 2026-12-18; 61/61 tests)
 
 ## 1. Permissions, approvals, and policy
@@ -53,10 +53,10 @@ Reference `docs/PARITY.md` for the current capability/limitation matrix.
 
 | ID | Task | Status | Notes / acceptance |
 |---|---|---|---|
-| T-401 | Registry revision/prompt fingerprint recording and cache invalidation on server config changes | `[ ]` **TODO** | Record revision in request/prompt fingerprint; refresh within bounded window (currently 10s in-memory cache). |
-| T-402 | MCP reconnect/disconnect/backoff handling and disabled/failed server reporting | `[ ]` **TODO** | Failed servers do not block sessions unless required; surface typed server/tool errors. |
-| T-403 | MCP schema validation/projection limits and malicious descriptor tests | `[ ]` **TODO** | Reject unsupported/oversized schemas; sanitize names; bounded descriptions/results/resources/images. |
-| T-404 | Persistent daemon integration for first-class MCP tools where configured | `[ ]` **TODO** | Reuse daemon socket path/permissions; preserve CLI/daemon behavior. |
+| T-401 | Registry revision/prompt fingerprint recording and cache invalidation on server config changes | `[x]` **DONE** (2026-12-18) | `src/mcp.zig` stable `registryRevision`/`serverRevision` hashes; `src/agent.zig` keys its 10s catalog cache by revision so config changes invalidate immediately, records `mcp_registry_revision`/tool count in session meta + journal/observer events, and `compaction.requestFingerprintRev` mixes the revision into the request/prompt fingerprint. Tests in `src/mcp.zig` and `tests/extensions.zig` cover stable/changed revisions and immediate cache refresh within the window. |
+| T-402 | MCP reconnect/disconnect/backoff handling and disabled/failed server reporting | `[x]` **DONE** (2026-12-18) | Per-server health map with exponential backoff (1s doubling, capped 60s) skipped during bounded parallel discovery; disabled (`disabled: true`), invalid, failed/backoff, and ready states via `mcp.reports`/`reportsJson`, `mcp status [--json]`, and `mcp list` tags. Healthy servers still expose tools when another fails; explicit calls bypass backoff and surface typed server/tool errors. HTTP 404/session-expiry re-handshakes and retries, persistent proxy/socket disconnects reconnect/restart, daemon backend reopens once. Health tests and HTTP reconnect test in `src/mcp.zig`; disabled/failed reporting and persistent restart in `tests/extensions.zig`. |
+| T-403 | MCP schema validation/projection limits and malicious descriptor tests | `[x]` **DONE** (2026-12-18) | `tools.projectMcpTool` validates untrusted descriptors: object/root `type: object` schema, local refs only, depth/node/property/required/alternative limits, 32KB schema cap, 256 tools/server, sanitized names/exposed names, control-stripped 4000-char descriptions; bounded results (60k chars), 128 parts, 60k resources, 4MB/image with 16MB media budget, 4MB RPC lines, HTTP/daemon payload caps, safe base64 decoding, bounded CLI tool output. Unit tests cover malicious names/descriptions and invalid/oversized/deep/remote-ref schemas in `src/tools.zig` and result/resource/image bounds in `src/mcp.zig`; permission/integration malicious-descriptor test in `tests/extensions.zig`. |
+| T-404 | Persistent daemon integration for first-class MCP tools where configured | `[x]` **DONE** (2026-12-18) | `mcp.openSession`/public `Session` routes both first-class discovery and calls through the persistent stdio proxy when `persistent` is set; daemon reuses `socketPath` (0700 dir, socket 0600 with umask 077), idle expiry, backend reconnect, and clean socket removal on stop/exit. CLI/daemon behavior remains compatible. Test in `tests/extensions.zig` verifies first-class persistent turn, socket permissions, daemon reuse, stop, and restart; socket mode/disabled tests in `src/mcp.zig`. |
 
 ## 5. Agents and race engine edge cases
 

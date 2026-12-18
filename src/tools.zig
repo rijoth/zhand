@@ -13,6 +13,7 @@ const env = @import("env.zig");
 const shellenv = @import("shellenv.zig");
 const mcp = @import("mcp.zig");
 const compaction = @import("compaction.zig");
+const scheduler = @import("scheduler.zig");
 
 pub const MAX_SCHEMA_CHARS: usize = 80_000;
 pub const MAX_READ_BYTES: usize = 4 * 1024 * 1024;
@@ -20,6 +21,13 @@ pub const MAX_READ_CHARS: usize = 40_000;
 pub const MAX_LS_ENTRIES: usize = 1000;
 pub const MAX_WALK_FILES: usize = 5000;
 pub const MAX_GREP_MATCHES: usize = 200;
+pub const MAX_MCP_TOOLS_PER_SERVER: usize = 256;
+pub const MAX_MCP_TOOL_NAME_BYTES: usize = 200;
+pub const MAX_MCP_DESCRIPTION_CHARS: usize = 4000;
+pub const MAX_MCP_SCHEMA_BYTES: usize = 32_000;
+pub const MAX_MCP_SCHEMA_DEPTH: usize = 16;
+pub const MAX_MCP_SCHEMA_NODES: usize = 1024;
+pub const MAX_MCP_SCHEMA_PROPERTIES: usize = 256;
 
 pub const Context = struct {
     io: Io,
@@ -41,6 +49,7 @@ pub const McpTool = struct {
     exposed: []const u8,
     description: []const u8,
     schema: J,
+    revision: []const u8 = "",
 };
 
 const BUILTINS = [_][]const u8{ "read", "write", "edit", "ls", "glob", "grep", "git_status", "git_diff", "git_commit" };
@@ -87,6 +96,134 @@ pub fn sanitizeName(a: Allocator, s: []const u8) ![]u8 {
 
 pub fn mcpExposedName(a: Allocator, server: []const u8, tool: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "mcp__{s}__{s}", .{ try sanitizeName(a, server), try sanitizeName(a, tool) });
+}
+
+fn boundedMcpText(a: Allocator, text: []const u8, max: usize) []const u8 {
+    const bounded = compaction.utf8Take(text, max);
+    const out = a.alloc(u8, bounded.len) catch return bounded;
+    for (bounded, 0..) |c, i| {
+        out[i] = if ((c < 0x20 and c != '\n' and c != '\t' and c != '\r') or c == 0x7f) ' ' else c;
+    }
+    return out;
+}
+
+fn schemaTypeAllowed(name: []const u8) bool {
+    return std.mem.eql(u8, name, "object") or std.mem.eql(u8, name, "array") or
+        std.mem.eql(u8, name, "string") or std.mem.eql(u8, name, "number") or
+        std.mem.eql(u8, name, "integer") or std.mem.eql(u8, name, "boolean") or
+        std.mem.eql(u8, name, "null");
+}
+
+fn validateSchemaNode(a: Allocator, v: J, depth: usize, nodes: *usize, root: bool) bool {
+    if (v != .object) return false;
+    if (depth > MAX_MCP_SCHEMA_DEPTH) return false;
+    nodes.* += 1;
+    if (nodes.* > MAX_MCP_SCHEMA_NODES) return false;
+    if (JS.get(v, "$ref")) |r| {
+        if (r != .string or !std.mem.startsWith(u8, r.string, "#")) return false;
+    }
+    if (JS.get(v, "type")) |t| {
+        switch (t) {
+            .string => |name| {
+                if (!schemaTypeAllowed(name)) return false;
+                if (root and !std.mem.eql(u8, name, "object")) return false;
+            },
+            .array => |arr| {
+                if (root or arr.items.len == 0 or arr.items.len > 16) return false;
+                for (arr.items) |x| {
+                    if (x != .string or !schemaTypeAllowed(x.string)) return false;
+                }
+            },
+            else => return false,
+        }
+    }
+    if (JS.get(v, "properties")) |props| {
+        if (props != .object or props.object.count() > MAX_MCP_SCHEMA_PROPERTIES) return false;
+        var it = props.object.iterator();
+        while (it.next()) |e| {
+            if (e.key_ptr.*.len == 0 or e.key_ptr.*.len > 200) return false;
+            if (!validateSchemaNode(a, e.value_ptr.*, depth + 1, nodes, false)) return false;
+        }
+    }
+    if (JS.get(v, "required")) |req| {
+        if (req != .array or req.array.items.len > MAX_MCP_SCHEMA_PROPERTIES) return false;
+        for (req.array.items) |x| if (x != .string or x.string.len == 0 or x.string.len > 200) return false;
+    }
+    if (JS.get(v, "items")) |items| {
+        if (items == .array) {
+            if (items.array.items.len > 64) return false;
+            for (items.array.items) |x| if (!validateSchemaNode(a, x, depth + 1, nodes, false)) return false;
+        } else if (!validateSchemaNode(a, items, depth + 1, nodes, false)) return false;
+    }
+    if (JS.get(v, "additionalProperties")) |ap| {
+        if (ap != .bool and !validateSchemaNode(a, ap, depth + 1, nodes, false)) return false;
+    }
+    for ([_][]const u8{ "anyOf", "oneOf", "allOf" }) |key| {
+        if (JS.get(v, key)) |alts| {
+            if (alts != .array or alts.array.items.len == 0 or alts.array.items.len > 64) return false;
+            for (alts.array.items) |x| if (!validateSchemaNode(a, x, depth + 1, nodes, false)) return false;
+        }
+    }
+    for ([_][]const u8{ "definitions", "$defs", "patternProperties" }) |key| {
+        if (JS.get(v, key)) |defs| {
+            if (defs != .object or defs.object.count() > 128) return false;
+            var it = defs.object.iterator();
+            while (it.next()) |e| if (!validateSchemaNode(a, e.value_ptr.*, depth + 1, nodes, false)) return false;
+        }
+    }
+    for ([_][]const u8{ "not", "if", "then", "else", "contains", "propertyNames" }) |key| {
+        if (JS.get(v, key)) |sub| if (!validateSchemaNode(a, sub, depth + 1, nodes, false)) return false;
+    }
+    if (JS.get(v, "enum")) |en| if (en != .array or en.array.items.len == 0 or en.array.items.len > 256) return false;
+    for ([_][]const u8{ "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems", "minProperties", "maxProperties" }) |key| {
+        if (JS.get(v, key)) |num| if (JS.number(num) == null) return false;
+    }
+    for ([_][]const u8{ "pattern", "format", "title", "description" }) |key| {
+        if (JS.get(v, key)) |strv| {
+            if (strv != .string or strv.string.len > 4000) return false;
+        }
+    }
+    return true;
+}
+
+/// Validate and bound one untrusted MCP tool descriptor before exposing it to the model.
+pub fn projectMcpTool(a: Allocator, server: []const u8, raw: J) ?McpTool {
+    if (raw != .object) return null;
+    const tn = JS.string(raw, "name") orelse return null;
+    if (tn.len == 0 or tn.len > MAX_MCP_TOOL_NAME_BYTES) return null;
+    const desc_raw = if (JS.get(raw, "description")) |d| switch (d) {
+        .string => |s| s,
+        .null => "",
+        else => return null,
+    } else "";
+    const raw_schema: J = blk: {
+        if (JS.get(raw, "inputSchema")) |schema| {
+            if (schema != .null) break :blk schema;
+        }
+        if (JS.get(raw, "parameters")) |schema| {
+            if (schema != .null) break :blk schema;
+        }
+        break :blk JS.obj();
+    };
+    if (raw_schema != .object) return null;
+    var schema = JS.clone(a, raw_schema) catch return null;
+    if (JS.get(schema, "type") == null) JS.putStr(a, &schema, "type", "object") catch return null;
+    var nodes: usize = 0;
+    if (!validateSchemaNode(a, schema, 0, &nodes, true)) return null;
+    const compact_schema = JS.compact(a, schema) catch return null;
+    if (compact_schema.len > MAX_MCP_SCHEMA_BYTES) return null;
+    const exposed = mcpExposedName(a, server, tn) catch return null;
+    if (exposed.len > MAX_MCP_TOOL_NAME_BYTES) return null;
+    const server_display = sanitizeName(a, server) catch server;
+    const clean_desc = boundedMcpText(a, desc_raw, MAX_MCP_DESCRIPTION_CHARS);
+    const desc = std.fmt.allocPrint(a, "[MCP server {s}] {s}", .{ server_display, clean_desc }) catch clean_desc;
+    return .{
+        .server = server,
+        .tool = tn,
+        .exposed = exposed,
+        .description = desc,
+        .schema = schema,
+    };
 }
 
 fn containsDotDot(rel: []const u8) bool {
@@ -262,72 +399,197 @@ pub fn schemas(a: Allocator, user: []const u8, extended: bool, mcp_tools: []cons
     return specs;
 }
 
+fn providersTake(s: []const u8, n: usize) []const u8 {
+    return compaction.utf8Take(s, n);
+}
+
+fn probeMcpServer(io: Io, a: Allocator, srv: mcp.Server, timeout_s: f64) []McpTool {
+    const revision = mcp.serverRevision(a, srv.name, srv.spec) catch "";
+    const remaining = mcp.backoffRemaining(io, srv.name, revision);
+    if (remaining > 0) return &.{};
+    var session = switch (mcp.openSession(io, a, srv.name, srv.spec, timeout_s)) {
+        .ok => |s| s,
+        .err => |m| {
+            _ = mcp.noteServerFailure(io, a, srv.name, revision, m);
+            return &.{};
+        },
+    };
+    defer session.close();
+    const list = switch (session.tools()) {
+        .ok => |ts| ts,
+        .err => |m| {
+            _ = mcp.noteServerFailure(io, a, srv.name, revision, m);
+            return &.{};
+        },
+    };
+    var out: std.ArrayList(McpTool) = .empty;
+    var inspected: usize = 0;
+    for (list) |raw| {
+        if (inspected >= MAX_MCP_TOOLS_PER_SERVER * 4 or out.items.len >= MAX_MCP_TOOLS_PER_SERVER) break;
+        inspected += 1;
+        var mt = projectMcpTool(a, srv.name, raw) orelse continue;
+        var duplicate = false;
+        for (out.items) |x| if (std.mem.eql(u8, x.exposed, mt.exposed)) {
+            duplicate = true;
+            break;
+        };
+        if (duplicate) continue;
+        mt.revision = revision;
+        out.append(a, mt) catch continue;
+    }
+    mcp.noteServerReady(io, srv.name, revision, out.items.len);
+    return out.toOwnedSlice(a) catch &.{};
+}
+
+const McpProbeCtx = struct {
+    io: Io,
+    timeout_s: f64,
+
+    fn run(ctx: *const @This(), srv: mcp.Server) McpProbeOutcome {
+        const arena = std.heap.c_allocator.create(std.heap.ArenaAllocator) catch return .{};
+        arena.* = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        const found = probeMcpServer(ctx.io, arena.allocator(), srv, ctx.timeout_s);
+        return .{ .tools = found, .arena = arena };
+    }
+};
+
+const McpProbeOutcome = struct {
+    tools: []const McpTool = &.{},
+    arena: ?*std.heap.ArenaAllocator = null,
+};
+
+fn cloneMcpTool(a: Allocator, mt: McpTool) ?McpTool {
+    return .{
+        .server = a.dupe(u8, mt.server) catch return null,
+        .tool = a.dupe(u8, mt.tool) catch return null,
+        .exposed = a.dupe(u8, mt.exposed) catch return null,
+        .description = a.dupe(u8, mt.description) catch return null,
+        .schema = JS.clone(a, mt.schema) catch return null,
+        .revision = a.dupe(u8, mt.revision) catch return null,
+    };
+}
+
 pub fn listMcpTools(io: Io, a: Allocator, settings_j: ?J, timeout_s: f64) []McpTool {
     const st = settings_j orelse return &.{};
-    const servers = mcp.servers(a, st) catch return &.{};
+    const enabled = mcp.enabledServers(a, st) catch return &.{};
+    if (enabled.len == 0) return &.{};
+    if (enabled.len == 1) return probeMcpServer(io, a, enabled[0], timeout_s);
+    // Probe configured servers with bounded concurrency so one slow/failed server does not
+    // serial-delay healthy servers. Each probe uses its own arena; results are copied in order.
+    const outcomes = a.alloc(McpProbeOutcome, enabled.len) catch return &.{};
+    defer a.free(outcomes);
+    for (outcomes) |*o| o.* = .{};
+    const pctx = McpProbeCtx{ .io = io, .timeout_s = timeout_s };
+    if (!scheduler.concurrentMap(io, a, mcp.Server, McpProbeOutcome, enabled, outcomes, @min(enabled.len, 4), &pctx, McpProbeCtx.run)) {
+        for (enabled, 0..) |srv, i| outcomes[i] = pctx.run(srv);
+    }
     var out: std.ArrayList(McpTool) = .empty;
-    for (servers) |srv| {
-        var client = switch (mcp.Client.open(io, a, srv.spec, timeout_s)) {
-            .ok => |c| c,
-            .err => continue,
-        };
-        defer client.close();
-        const list = switch (client.tools()) {
-            .ok => |ts| ts,
-            .err => continue,
-        };
-        for (list) |t| {
-            if (t != .object) continue;
-            const tn = JS.string(t, "name") orelse continue;
-            if (tn.len == 0 or tn.len > 200) continue;
-            const exposed = mcpExposedName(a, srv.name, tn) catch continue;
-            var duplicate = false;
-            for (out.items) |x| if (std.mem.eql(u8, x.exposed, exposed)) {
-                duplicate = true;
-            };
-            if (duplicate) continue;
-            const desc_raw = JS.string(t, "description") orelse "";
-            const desc = std.fmt.allocPrint(a, "[MCP server {s}] {s}", .{ srv.name, providersTake(desc_raw, 4000) }) catch desc_raw;
-            const schema = JS.get(t, "inputSchema") orelse (JS.get(t, "parameters") orelse JS.obj());
-            out.append(a, .{ .server = srv.name, .tool = tn, .exposed = exposed, .description = desc, .schema = schema }) catch continue;
+    for (outcomes) |*o| {
+        if (o.arena) |arena| {
+            for (o.tools) |mt| if (cloneMcpTool(a, mt)) |copy| out.append(a, copy) catch {};
+            arena.deinit();
+            std.heap.c_allocator.destroy(arena);
+            o.arena = null;
         }
     }
     return out.toOwnedSlice(a) catch &.{};
 }
 
-fn providersTake(s: []const u8, n: usize) []const u8 {
-    return compaction.utf8Take(s, n);
+const McpCallOne = union(enum) { ok: Result, not_found, err: []const u8 };
+
+fn callOneMcpServer(ctx: Context, srv: mcp.Server, exposed: []const u8, args: J, revision: []const u8) McpCallOne {
+    const open_first = mcp.openSession(ctx.io, ctx.a, srv.name, srv.spec, 30.0);
+    var session = switch (open_first) {
+        .ok => |s| s,
+        .err => |m| {
+            _ = mcp.noteServerFailure(ctx.io, ctx.a, srv.name, revision, m);
+            return .{ .err = std.fmt.allocPrint(ctx.a, "{s}: MCP server '{s}' failed: {s}", .{ exposed, srv.name, providersTake(m, 2000) }) catch "MCP server failed" };
+        },
+    };
+    var open_session = true;
+    defer if (open_session) session.close();
+    const list = switch (session.tools()) {
+        .ok => |ts| ts,
+        .err => |m| {
+            _ = mcp.noteServerFailure(ctx.io, ctx.a, srv.name, revision, m);
+            return .{ .err = std.fmt.allocPrint(ctx.a, "{s}: MCP server '{s}' failed: {s}", .{ exposed, srv.name, providersTake(m, 2000) }) catch "MCP server failed" };
+        },
+    };
+    var found_tool: ?[]const u8 = null;
+    var accepted: usize = 0;
+    var inspected: usize = 0;
+    for (list) |raw| {
+        if (inspected >= MAX_MCP_TOOLS_PER_SERVER * 4 or accepted >= MAX_MCP_TOOLS_PER_SERVER) break;
+        inspected += 1;
+        const mt = projectMcpTool(ctx.a, srv.name, raw) orelse continue;
+        accepted += 1;
+        if (std.mem.eql(u8, mt.exposed, exposed)) {
+            found_tool = mt.tool;
+            break;
+        }
+    }
+    mcp.noteServerReady(ctx.io, srv.name, revision, accepted);
+    const tool_name = found_tool orelse return .not_found;
+    var call_res = session.call(tool_name, args);
+    if (call_res == .err and mcp.isTransportFailure(call_res.err)) {
+        session.close();
+        open_session = false;
+        switch (mcp.openSession(ctx.io, ctx.a, srv.name, srv.spec, 30.0)) {
+            .ok => |s2| {
+                session = s2;
+                open_session = true;
+                call_res = session.call(tool_name, args);
+            },
+            .err => |re| {
+                _ = mcp.noteServerFailure(ctx.io, ctx.a, srv.name, revision, re);
+                return .{ .err = std.fmt.allocPrint(ctx.a, "{s}: MCP server '{s}' reconnect failed: {s}", .{ exposed, srv.name, providersTake(re, 2000) }) catch "MCP reconnect failed" };
+            },
+        }
+    }
+    switch (call_res) {
+        .ok => |result| {
+            const text = mcp.resultText(ctx.io, ctx.a, result, ctx.out_dir);
+            const is_err = JS.flag(result, "isError", false);
+            return .{ .ok = .{ .text = if (text.len == 0) "(empty MCP result)" else text, .is_error = is_err } };
+        },
+        .err => |m| {
+            if (mcp.isTransportFailure(m)) {
+                _ = mcp.noteServerFailure(ctx.io, ctx.a, srv.name, revision, m);
+                return .{ .err = std.fmt.allocPrint(ctx.a, "{s}: MCP server '{s}' failed during tool call: {s}", .{ exposed, srv.name, providersTake(m, 2000) }) catch "MCP server failed" };
+            }
+            return .{ .err = std.fmt.allocPrint(ctx.a, "{s}: MCP tool '{s}' failed: {s}", .{ exposed, tool_name, providersTake(m, 2000) }) catch "MCP tool failed" };
+        },
+    }
 }
 
 fn callMcpTool(ctx: Context, name: []const u8, args: J) Result {
     const st = ctx.settings_j orelse return errFmt(ctx.a, "{s}: MCP tools are not configured", .{name});
-    const servers = mcp.servers(ctx.a, st) catch return errFmt(ctx.a, "{s}: cannot read MCP servers", .{name});
-    for (servers) |srv| {
-        var client = switch (mcp.Client.open(ctx.io, ctx.a, srv.spec, 30.0)) {
-            .ok => |c| c,
-            .err => continue,
-        };
-        defer client.close();
-        const list = switch (client.tools()) {
-            .ok => |ts| ts,
-            .err => continue,
-        };
-        for (list) |t| {
-            if (t != .object) continue;
-            const tn = JS.string(t, "name") orelse continue;
-            const exposed = mcpExposedName(ctx.a, srv.name, tn) catch continue;
-            if (!std.mem.eql(u8, exposed, name)) continue;
-            switch (client.call(tn, args)) {
-                .ok => |result| {
-                    const text = mcp.resultText(ctx.io, ctx.a, result, ctx.out_dir);
-                    const is_err = JS.flag(result, "isError", false);
-                    return .{ .text = if (text.len == 0) "(empty MCP result)" else providersTake(text, 60000), .is_error = is_err };
-                },
-                .err => |m| return errFmt(ctx.a, "{s}: MCP call failed: {s}", .{ name, providersTake(m, 2000) }),
-            }
+    const all_servers = mcp.servers(ctx.a, st) catch return errFmt(ctx.a, "{s}: cannot read MCP servers", .{name});
+    var matched_server = false;
+    var disabled_name: ?[]const u8 = null;
+    var first_error: ?[]const u8 = null;
+    for (all_servers) |srv| {
+        const clean_server = sanitizeName(ctx.a, srv.name) catch continue;
+        const prefix = std.fmt.allocPrint(ctx.a, "mcp__{s}__", .{clean_server}) catch continue;
+        if (!std.mem.startsWith(u8, name, prefix)) continue;
+        matched_server = true;
+        if (mcp.isDisabled(srv.spec)) {
+            if (disabled_name == null) disabled_name = srv.name;
+            continue;
+        }
+        const revision = mcp.serverRevision(ctx.a, srv.name, srv.spec) catch "";
+        switch (callOneMcpServer(ctx, srv, name, args, revision)) {
+            .ok => |r| return r,
+            .not_found => {},
+            .err => |m| {
+                if (first_error == null) first_error = m;
+            },
         }
     }
-    return errFmt(ctx.a, "{s}: MCP tool not found on any configured server", .{name});
+    if (first_error) |m| return .{ .text = m, .is_error = true };
+    if (disabled_name) |srv_name| return errFmt(ctx.a, "{s}: MCP server '{s}' is disabled", .{ name, srv_name });
+    if (!matched_server) return errFmt(ctx.a, "{s}: MCP tool not found on any configured server", .{name});
+    return errFmt(ctx.a, "{s}: MCP tool not found on its configured server", .{name});
 }
 
 fn fileExists(ctx: Context, path: []const u8) bool {
@@ -963,4 +1225,133 @@ test "parallel_read set contains only pure read builtins" {
     for ([_][]const u8{ "write", "edit", "git_commit", "bash", "spawn_agent", "mcp__s__read", "" }) |name| {
         try std.testing.expect(!isParallelRead(name));
     }
+}
+
+test "MCP descriptor validation bounds names, schemas, and malicious descriptors" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const long_desc = try a.alloc(u8, 5000);
+    @memset(long_desc, 'd');
+    long_desc[0] = 0x01;
+    std.mem.copyForwards(u8, long_desc[1..7], "danger");
+    var raw = JS.obj();
+    try JS.putStr(a, &raw, "name", "../danger");
+    try JS.putStr(a, &raw, "description", long_desc);
+    var schema = JS.obj();
+    var raw_props = JS.obj();
+    var text_schema = JS.obj();
+    try JS.putStr(a, &text_schema, "type", "string");
+    try JS.put(a, &raw_props, "text", text_schema);
+    try JS.put(a, &schema, "properties", raw_props);
+    try JS.put(a, &raw, "inputSchema", schema);
+    const good = projectMcpTool(a, "srv", raw) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("mcp__srv__.._danger", good.exposed);
+    try std.testing.expectEqualStrings("object", JS.string(good.schema, "type").?);
+    try std.testing.expect(good.description.len <= "[MCP server srv] ".len + MAX_MCP_DESCRIPTION_CHARS);
+    try std.testing.expect(std.mem.indexOfScalar(u8, good.description, 0x01) == null);
+    try std.testing.expect(std.mem.indexOf(u8, good.description, "danger") != null);
+
+    var bad_type = JS.clone(a, raw) catch return error.TestUnexpectedResult;
+    try JS.putStr(a, &bad_type, "name", "bad_type");
+    try JS.putStr(a, &schema, "type", "string");
+    try JS.put(a, &bad_type, "inputSchema", schema);
+    try std.testing.expect(projectMcpTool(a, "srv", bad_type) == null);
+    try JS.putStr(a, &schema, "type", "object");
+
+    var non_object = JS.clone(a, raw) catch return error.TestUnexpectedResult;
+    try JS.putStr(a, &non_object, "name", "non_object");
+    try JS.put(a, &non_object, "inputSchema", JS.str("not a schema"));
+    try std.testing.expect(projectMcpTool(a, "srv", non_object) == null);
+
+    var ref_schema = JS.obj();
+    try JS.putStr(a, &ref_schema, "type", "object");
+    var ref_props = JS.obj();
+    var ref_child = JS.obj();
+    try JS.putStr(a, &ref_child, "$ref", "file:///etc/passwd");
+    try JS.put(a, &ref_props, "x", ref_child);
+    try JS.put(a, &ref_schema, "properties", ref_props);
+    var remote_ref = JS.clone(a, raw) catch return error.TestUnexpectedResult;
+    try JS.putStr(a, &remote_ref, "name", "remote_ref");
+    try JS.put(a, &remote_ref, "inputSchema", ref_schema);
+    try std.testing.expect(projectMcpTool(a, "srv", remote_ref) == null);
+
+    var deep: J = JS.obj();
+    try JS.putStr(a, &deep, "type", "string");
+    for (0..20) |_| {
+        var child = JS.obj();
+        try JS.putStr(a, &child, "type", "object");
+        var props = JS.obj();
+        try JS.put(a, &props, "x", deep);
+        try JS.put(a, &child, "properties", props);
+        deep = child;
+    }
+    var deep_tool = JS.clone(a, raw) catch return error.TestUnexpectedResult;
+    try JS.putStr(a, &deep_tool, "name", "deep");
+    try JS.put(a, &deep_tool, "inputSchema", deep);
+    try std.testing.expect(projectMcpTool(a, "srv", deep_tool) == null);
+
+    var many_props = JS.obj();
+    for (0..300) |i| {
+        var p = JS.obj();
+        try JS.putStr(a, &p, "type", "string");
+        try JS.put(a, &many_props, try std.fmt.allocPrint(a, "p{d}", .{i}), p);
+    }
+    var many_schema = JS.obj();
+    try JS.putStr(a, &many_schema, "type", "object");
+    try JS.put(a, &many_schema, "properties", many_props);
+    var many_tool = JS.clone(a, raw) catch return error.TestUnexpectedResult;
+    try JS.putStr(a, &many_tool, "name", "many_props");
+    try JS.put(a, &many_tool, "inputSchema", many_schema);
+    try std.testing.expect(projectMcpTool(a, "srv", many_tool) == null);
+
+    const filler = try a.alloc(u8, 2000);
+    @memset(filler, 'f');
+    var big_props = JS.obj();
+    for (0..20) |i| {
+        var p = JS.obj();
+        try JS.putStr(a, &p, "type", "string");
+        try JS.putStr(a, &p, "description", filler);
+        try JS.put(a, &big_props, try std.fmt.allocPrint(a, "p{d}", .{i}), p);
+    }
+    var big_schema = JS.obj();
+    try JS.putStr(a, &big_schema, "type", "object");
+    try JS.put(a, &big_schema, "properties", big_props);
+    var big_tool = JS.clone(a, raw) catch return error.TestUnexpectedResult;
+    try JS.putStr(a, &big_tool, "name", "big_schema");
+    try JS.put(a, &big_tool, "inputSchema", big_schema);
+    try std.testing.expect(projectMcpTool(a, "srv", big_tool) == null);
+
+    const long_name = try a.alloc(u8, MAX_MCP_TOOL_NAME_BYTES + 1);
+    @memset(long_name, 'a');
+    var name_tool = JS.clone(a, raw) catch return error.TestUnexpectedResult;
+    try JS.putStr(a, &name_tool, "name", long_name);
+    try std.testing.expect(projectMcpTool(a, "srv", name_tool) == null);
+
+    var bad_desc = JS.clone(a, raw) catch return error.TestUnexpectedResult;
+    try JS.putStr(a, &bad_desc, "name", "bad_desc");
+    try JS.putInt(a, &bad_desc, "description", 7);
+    try std.testing.expect(projectMcpTool(a, "srv", bad_desc) == null);
+}
+
+test "disabled MCP server call returns a typed server error" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const root = "/tmp/tokencode-mcp-disabled";
+    fsutil.makePath(io, root);
+    defer fsutil.removeTree(io, root);
+    var spec = JS.obj();
+    try JS.putStr(a, &spec, "command", "python3");
+    try JS.putBool(a, &spec, "disabled", true);
+    var servers = JS.obj();
+    try JS.put(a, &servers, "off", spec);
+    var settings = JS.obj();
+    try JS.put(a, &settings, "mcp_servers", servers);
+    const ctx = Context{ .io = io, .a = a, .root = root, .settings_j = settings };
+    const res = execute(ctx, "mcp__off__echo", JS.obj());
+    try std.testing.expect(res.is_error);
+    try std.testing.expect(std.mem.indexOf(u8, res.text, "is disabled") != null);
 }
