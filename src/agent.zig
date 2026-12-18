@@ -85,6 +85,9 @@ fn user_name(a: Allocator) []const u8 {
             if (v.len != 0) return a.dupe(u8, v) catch "user";
         }
     }
+    if (std.c.getpwuid(std.c.getuid())) |pw| {
+        if (pw.name) |name| return a.dupe(u8, std.mem.span(name)) catch "the current user";
+    }
     return "the current user";
 }
 
@@ -237,6 +240,7 @@ pub const Agent = struct {
             .items = JS.arr(a),
             .meta = meta,
             .trace = tr,
+            .user = user_name(a),
         };
     }
 
@@ -701,8 +705,16 @@ pub const Agent = struct {
     }
 
     pub fn loadState(self: *Agent) bool {
-        const meta_raw = fsutil.readJson(self.io, self.a, std.fs.path.join(self.a, &.{ self.state_dir, "meta.json" }) catch return false) orelse return false;
-        if (meta_raw != .object or meta_raw.object.count() == 0) return false;
+        const meta_path = std.fs.path.join(self.a, &.{ self.state_dir, "meta.json" }) catch return false;
+        const meta_opt = fsutil.readJson(self.io, self.a, meta_path);
+        const meta_invalid = meta_opt == null or meta_opt.? != .object;
+        if (meta_invalid or meta_opt.?.object.count() == 0) {
+            if (meta_invalid and fsutil.exists(self.io, meta_path)) {
+                _ = fsutil.preserveEvidenceCopy(self.io, self.a, meta_path, ".corrupt");
+            }
+            return false;
+        }
+        const meta_raw = meta_opt.?;
         var it = meta_raw.object.iterator();
         while (it.next()) |e| self.meta.object.put(self.a, e.key_ptr.*, e.value_ptr.*) catch {};
         self.edited_pending = JS.truthy(JS.get(self.meta, "transcript_edit_pending") orelse .null);
@@ -720,6 +732,8 @@ pub const Agent = struct {
                 }
             }
             if (!loaded) {
+                // Keep the damaged transcript as evidence before a later save can replace it.
+                _ = fsutil.preserveEvidenceCopy(self.io, self.a, p, ".corrupt");
                 const good = fsutil.readJson(self.io, self.a, std.fs.path.join(self.a, &.{ self.state_dir, "transcript.last_good.json" }) catch "");
                 var new_items = JS.arr(self.a);
                 if (good) |g| {
@@ -1504,7 +1518,9 @@ pub const Agent = struct {
         JS.putFloat(self.a, &jf, "duration_s", JS.round(dur, 1)) catch {};
         JS.putInt(self.a, &jf, "chars", @intCast(compaction.utf8Len(raw_out))) catch {};
         JS.putStr(self.a, &jf, "output", outfile) catch {};
-        JS.putStr(self.a, &jf, "sandbox", if (sb_profile.mode == .unsandboxed) "unsandboxed" else if (sb_profile.network_off) "landlock+no-network" else "landlock") catch {};
+        if (sb_profile.mode != .unsandboxed) {
+            JS.putStr(self.a, &jf, "sandbox", if (sb_profile.network_off) "landlock+no-network" else "landlock") catch {};
+        }
         if (term.cleanup.descendants_seen != 0 or term.cleanup.uncertain) {
             JS.putInt(self.a, &jf, "descendants_seen", @intCast(term.cleanup.descendants_seen)) catch {};
             JS.putInt(self.a, &jf, "descendants_killed", @intCast(term.cleanup.descendants_killed)) catch {};

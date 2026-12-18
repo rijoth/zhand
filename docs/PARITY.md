@@ -2,9 +2,11 @@
 
 Baseline reference: `Orig/` TokenCode v0.1.0 (Rust). Status values: **Done** (implemented and covered by tests/manual
 verification), **Partial** (core exists, some surface/edge behavior reduced), **Deferred/Not implemented** (proposed or
-outside current scope). Every implemented claim below has a test or smoke check in `src/tests.zig`,
-`tests/integration.zig`, `tests/conformance.zig`, `tests/web.zig`, `tests/extensions.zig`, or the manual checks recorded
-in this session.
+outside current scope). Every implemented claim below has a test or smoke check in `src/` tests,
+`tests/integration.zig`, `tests/conformance.zig`, `tests/web.zig`, `tests/extensions.zig`, `tests/golden.zig`,
+`tests/fuzz_smoke.zig`, `tests/crash_recovery.zig`, `tests/differential.zig`, or the manual checks recorded in this
+session. Dedicated build steps: `test-pty`, `test-security`, `test-stress`, `test-fuzz-smoke`, `test-golden`,
+`test-crash-recovery`, and `test-differential`.
 
 ## Core runtime, tools, providers, recovery
 
@@ -36,8 +38,8 @@ in this session.
 | Skills discovery/front matter/CLI | Done | Front-matter/clip tests, `skills` smoke |
 | Compaction | Done | See above |
 | Trace writer/reader/verify/CLI | Done | Unit byte-exact rebuild test; CLI `trace --verify` and `--request` smoke |
-| Export Markdown/HTML | Partial | Timeline/export tests and working output; Markdown renderer is a safe CommonMark subset rather than full markdown-it parity; export CSS embedded |
-| Stats (FreeHand, Codex, Claude Code) | Partial | Main aggregation formats implemented; unit/smoke tested; uncommon legacy shapes may differ |
+| Export Markdown/HTML | Partial (Markdown export done, HTML safe subset) | `tests/golden.zig` compares every legacy fixture's Markdown export byte-for-byte with `Orig/tests/golden` (including truncated legacy tool args, partial `_partial` JSON recovery, `apply_patch` blocks, lossy UTF-8, Unicode line separators, zero-default meta counters and image attachments); synthetic legacy Codex/Claude stats and HTML zero-default/safe-renderer checks are included. HTML rendering remains the safe CommonMark-subset renderer rather than full markdown-it parity (raw HTML escaped, table rendering reduced) and embeds reference CSS |
+| Stats (FreeHand, Codex, Claude Code) | Done | Golden `stats`/`--by-model` fixtures match byte-for-byte; reference column widths, stable input sort, `%g` period formatting, compact non-string model names, Codex token-count/model rollups, Claude Code dedup/input/cache aggregation and legacy shapes are tested in `tests/golden.zig` |
 | Auth store, API keys, ChatGPT OAuth PKCE, refresh/lock, logout | Done | Store/API key/refresh/lock code; loopback login implemented; not live-tested against OpenAI |
 | Models listing/catalog sync/models.json cache | Done | Implemented with fake-server-compatible HTTP; CLI `models` path wired |
 | MCP stdio/HTTP CLI, result extraction, daemon | Done | CLI fake-server verification; bounded descriptors/results/resources/images, HTTP session-expiry reconnect, health/backoff reporting, daemon socket 0600 in 0700 dir, persistence/stop/restart; context note unit test |
@@ -98,9 +100,12 @@ are off.
   processes surviving SIGKILL are reported as `uncertain`, never treated as clean.
 - `websearch`/`webfetch` network tools are deferred (the runtime permission policy exists, but no typed network tool is approved); network access under unsandboxed
   profiles remains user-equivalent.
-- `zig build test-pty`, `test-security`, `test-stress`, `test-fuzz-smoke` dedicated steps are not created; PTY behavior
-  is covered inside `test-web`, sandbox security inside `test-extensions`, and concurrency/isolation via deterministic
-  unit tests (including bounded 64-agent/8-slot fan-out and multi-race stress) rather than long stress/fuzz campaigns.
+- `test-pty`, `test-security`, `test-stress`, `test-fuzz-smoke`, `test-golden`, `test-crash-recovery` and
+  `test-differential` are dedicated build steps. Fuzz smoke is a bounded deterministic-seed regression suite rather
+  than an unbounded fuzzing campaign; stress checks are deterministic concurrency/isolation subsets rather than nightly
+  load tests. `test-differential` builds the Rust reference offline with `cargo` into `.zig-cache/orig-target` and skips
+  no assertions when it runs; it is kept separate from `zig build test` because it requires the local Rust toolchain
+  and locked Cargo cache.
 - Multi-agent/race/validation/SDK-stdio scheduling is bounded concurrent in-process (fixed worker slots, never a thread
   per logical agent); the workflow runner remains sequential and no cross-process/unbounded model scheduling exists.
   `parallel_read` is opt-in and limited to pure read-only typed tools; writes, bash/processes, MCP calls and approvals

@@ -62,7 +62,7 @@ fn modelName(a: Allocator, v: J) []const u8 {
     return switch (v) {
         .null => "None",
         .string => |s| s,
-        else => JS.default(a, v) catch "",
+        else => JS.compact(a, v) catch "",
     };
 }
 
@@ -215,7 +215,7 @@ fn claudeCode(io: Io, a: Allocator, since: f64, by: *ByKey, root: []const u8) vo
                 const usage = JS.getPath(ev, &.{ "message", "usage" }) orelse .null;
                 if (!std.mem.eql(u8, JS.string(ev, "type") orelse "", "assistant") or !JS.truthy(usage)) continue;
                 const msg = JS.get(ev, "message") orelse JS.obj();
-                const seen_key = std.fmt.allocPrint(a, "{s}|{s}", .{ JS.default(a, JS.get(msg, "id") orelse .null) catch "", JS.default(a, JS.get(ev, "requestId") orelse .null) catch "" }) catch "";
+                const seen_key = std.fmt.allocPrint(a, "{s}|{s}", .{ JS.compact(a, JS.get(msg, "id") orelse .null) catch "", JS.compact(a, JS.get(ev, "requestId") orelse .null) catch "" }) catch "";
                 if (seen.contains(seen_key)) continue;
                 seen.put(a, seen_key, {}) catch {};
                 const read = JS.intField(usage, "cache_read_input_tokens");
@@ -302,19 +302,22 @@ pub fn report(a: Allocator, by: *ByKey, by_model: bool) ![]const []const u8 {
     defer rows.deinit(a);
     var header: std.ArrayList(u8) = .empty;
     defer header.deinit(a);
-    try header.appendSlice(a, "        ");
+    try header.appendNTimes(a, ' ', width);
     try header.appendSlice(a, "  sessions   calls     input  cached    output  est. cost at API prices");
     try rows.append(a, try header.toOwnedSlice(a));
-    // Sort by input descending.
-    var sorted: std.ArrayList(Group) = .empty;
+    // Stable sort by input descending (equal totals retain first-seen order, like Rust's sort_by_key).
+    const Indexed = struct { group: Group, index: usize };
+    var sorted: std.ArrayList(Indexed) = .empty;
     defer sorted.deinit(a);
-    try sorted.appendSlice(a, groups.items);
-    std.mem.sort(Group, sorted.items, {}, struct {
-        fn less(_: void, x: Group, y: Group) bool {
-            return x.totals.input > y.totals.input;
+    for (groups.items, 0..) |g, i| try sorted.append(a, .{ .group = g, .index = i });
+    std.mem.sort(Indexed, sorted.items, {}, struct {
+        fn less(_: void, x: Indexed, y: Indexed) bool {
+            if (x.group.totals.input != y.group.totals.input) return x.group.totals.input > y.group.totals.input;
+            return x.index < y.index;
         }
     }.less);
-    for (sorted.items) |g| {
+    for (sorted.items) |it| {
+        const g = it.group;
         const cached = if (g.totals.input != 0) try std.fmt.allocPrint(a, "{d:.0}%", .{100.0 * @as(f64, @floatFromInt(g.totals.cached)) / @as(f64, @floatFromInt(g.totals.input))}) else "-";
         const cost_s = try std.fmt.allocPrint(a, "${s}{s}", .{ try dollars(a, g.totals.cost), if (g.totals.unpriced != 0) " + unpriced" else "" });
         const pad = width - (std.unicode.utf8CountCodepoints(g.name) catch g.name.len);
@@ -322,7 +325,7 @@ pub fn report(a: Allocator, by: *ByKey, by_model: bool) ![]const []const u8 {
         defer row.deinit(a);
         try row.appendSlice(a, g.name);
         try row.appendNTimes(a, ' ', pad);
-        try row.appendSlice(a, try std.fmt.allocPrint(a, "  {d:>8}  {d:>6}  {d:.2}M  {s:>6}  {d:.3}M  {s}", .{
+        try row.appendSlice(a, try std.fmt.allocPrint(a, "  {d:>8}  {d:>6}  {d:>7.2}M  {s:>6}  {d:>7.3}M  {s}", .{
             g.totals.sessions.count(), @as(u64, @intCast(@max(g.totals.calls, 0))),    @as(f64, @floatFromInt(g.totals.input)) / 1e6,
             cached,                    @as(f64, @floatFromInt(g.totals.output)) / 1e6, cost_s,
         }));
@@ -331,10 +334,40 @@ pub fn report(a: Allocator, by: *ByKey, by_model: bool) ![]const []const u8 {
     return rows.toOwnedSlice(a);
 }
 
+/// Python/Rust `f"{x:g}"` for the reporting period (six significant digits).
 fn general(a: Allocator, x: f64) ![]const u8 {
-    if (x == 0.0) return "0";
-    if (x == @trunc(x) and @abs(x) < 1e15) return std.fmt.allocPrint(a, "{d}", .{@as(i64, @intFromFloat(x))});
-    return std.fmt.allocPrint(a, "{d}", .{x});
+    if (x == 0.0) return a.dupe(u8, "0");
+    if (!std.math.isFinite(x)) return std.fmt.allocPrint(a, "{d}", .{x});
+    const sci = try std.fmt.allocPrint(a, "{e:.5}", .{x});
+    defer a.free(sci);
+    const e_at = std.mem.indexOfScalar(u8, sci, 'e') orelse sci.len;
+    const mant = sci[0..e_at];
+    const exp = std.fmt.parseInt(i32, sci[e_at + 1 ..], 10) catch 0;
+    const trim = struct {
+        fn f(s: []const u8) []const u8 {
+            if (std.mem.indexOfScalar(u8, s, '.') == null) return s;
+            return std.mem.trimEnd(u8, s, "0.");
+        }
+    }.f;
+    if (exp >= -4 and exp < 6) {
+        const precision: usize = @intCast(@max(5 - exp, 0));
+        const fixed = switch (precision) {
+            0 => try std.fmt.allocPrint(a, "{d:.0}", .{x}),
+            1 => try std.fmt.allocPrint(a, "{d:.1}", .{x}),
+            2 => try std.fmt.allocPrint(a, "{d:.2}", .{x}),
+            3 => try std.fmt.allocPrint(a, "{d:.3}", .{x}),
+            4 => try std.fmt.allocPrint(a, "{d:.4}", .{x}),
+            5 => try std.fmt.allocPrint(a, "{d:.5}", .{x}),
+            6 => try std.fmt.allocPrint(a, "{d:.6}", .{x}),
+            7 => try std.fmt.allocPrint(a, "{d:.7}", .{x}),
+            8 => try std.fmt.allocPrint(a, "{d:.8}", .{x}),
+            else => try std.fmt.allocPrint(a, "{d:.9}", .{x}),
+        };
+        defer a.free(fixed);
+        return a.dupe(u8, trim(fixed));
+    }
+    const m = trim(mant);
+    return std.fmt.allocPrint(a, "{s}e{c}{d:0>2}", .{ m, if (exp < 0) @as(u8, '-') else @as(u8, '+'), @as(u32, @intCast(if (exp < 0) -exp else exp)) });
 }
 
 fn stdout(io: Io, bytes: []const u8) void {

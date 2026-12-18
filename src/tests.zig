@@ -455,6 +455,10 @@ test "agent bash tool runs, times out groups, and truncates output" {
     try std.testing.expect(std.mem.indexOf(u8, res.ok, "[exit 0") != null);
     const files = try std.fs.path.join(a, &.{ root, "log", "outputs" });
     try std.testing.expect(fsutil.isDir(io, files));
+    const journal_raw = fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ root, "log", "journal.jsonl" })) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, journal_raw, "\"tool_result\"") != null);
+    // Legacy unsandboxed journals omit the sandbox field (reference-compatible).
+    try std.testing.expect(std.mem.indexOf(u8, journal_raw, "\"sandbox\"") == null);
     // Timeout kills the process group.
     const targs = try JS.parse(a, "{\"command\":\"sleep 30\",\"description\":\"Sleep\",\"timeout_s\":1}");
     const start = core.now();
@@ -465,6 +469,24 @@ test "agent bash tool runs, times out groups, and truncates output" {
     const largs = try JS.parse(a, "{\"command\":\"python3 -c 'print(\\\"x\\\"*100)'\",\"description\":\"Print\"}");
     const lres = agent.toolBashForTest(largs, 3);
     try std.testing.expect(lres == .ok and std.mem.indexOf(u8, lres.ok, "chars truncated") != null);
+}
+
+test "agent initializes bash tool schema with the current user" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmpPath(a, "userhome");
+    defer fsutil.removeTree(io, home);
+    const sessions = try std.fs.path.join(a, &.{ home, "sessions" });
+    const root = try std.fs.path.join(a, &.{ sessions, "20261218-000000-user" });
+    fsutil.makePath(io, root);
+    const agent = try agent_mod.Agent.init(io, a, root);
+    try std.testing.expect(agent.user.len > 0);
+    const specs = try transcript.toolSpecs(a, agent.user);
+    const desc = JS.string(specs.array.items[0], "description") orelse "";
+    const expected = try std.fmt.allocPrint(a, "as {s} in the workdir from config.json", .{agent.user});
+    try std.testing.expect(std.mem.indexOf(u8, desc, expected) != null);
+    try std.testing.expect(std.mem.indexOf(u8, desc, "as  in") == null);
 }
 
 test "http simple request and fake streaming turn" {

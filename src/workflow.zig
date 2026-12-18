@@ -944,3 +944,68 @@ test "workflow runs sequential, parallel, retry, branch, budget cap, cancel and 
     };
     try std.testing.expectEqual(Status.completed, resumed.status);
 }
+
+test "workflow crash injection preserves evidence and never auto-runs interrupted work" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_home = env.test_home_override;
+    const home = "/tmp/tokencode-wf-crash-home";
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+    fsutil.removeTree(io, home);
+    defer fsutil.removeTree(io, home);
+    var fc = FakeRunnerCtx{ .io = io };
+    const runner = Runner{ .ctx = @ptrCast(&fc), .run_agent = fakeRunAgent };
+    const def = try JS.parse(a, "{\"version\":1,\"name\":\"crash\",\"steps\":[{\"id\":\"a\",\"type\":\"agent\",\"task\":\"one\"}]}");
+    const rr = switch (runDefinition(io, a, def, null, runner)) {
+        .ok => |x| x,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(Status.completed, rr.status);
+    try std.testing.expectEqual(@as(usize, 1), fc.calls.items.len);
+    const dir = std.fs.path.join(a, &.{ runsRoot(a), rr.id }) catch "";
+    // Simulate a crash after the step started: durable run state still says running.
+    const loaded = load(io, a, dir) orelse return error.TestUnexpectedResult;
+    loaded.status = .running;
+    loaded.cursor = 0;
+    loaded.error_text = null;
+    loaded.steps.items[0].status = .running;
+    save(io, a, loaded);
+    // Also leave a truncated run.json from another run; recovery must preserve it and skip it.
+    const corrupt_dir = std.fs.path.join(a, &.{ runsRoot(a), "wf-corrupt" }) catch "";
+    fsutil.makePath(io, corrupt_dir);
+    const corrupt_path = std.fs.path.join(a, &.{ corrupt_dir, "run.json" }) catch "";
+    const corrupt_bytes = "{\"status\":\"running\",\"steps\":[";
+    try fsutil.writeFile(io, a, corrupt_path, corrupt_bytes, 0o600);
+
+    const calls_before = fc.calls.items.len;
+    const rec = switch (recover(io, a)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var found = false;
+    for (rec.array.items) |x| {
+        if (std.mem.eql(u8, JS.string(x, "id") orelse "", rr.id)) found = true;
+    }
+    try std.testing.expect(found);
+    const after = load(io, a, dir) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Status.interrupted, after.status);
+    try std.testing.expectEqual(StepStatus.interrupted, after.steps.items[0].status);
+    try std.testing.expect(std.mem.indexOf(u8, after.error_text orelse "", "restart") != null);
+    try std.testing.expectEqual(calls_before, fc.calls.items.len);
+    try std.testing.expectEqualStrings(corrupt_bytes, fsutil.readFileNoLimit(io, a, corrupt_path) orelse "");
+    switch (resumeRun(io, a, "wf-corrupt", runner)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "not found") != null),
+    }
+    try std.testing.expectEqual(calls_before, fc.calls.items.len);
+    // Only an explicit resume continues the interrupted run, and it runs the step once.
+    const resumed = switch (resumeRun(io, a, rr.id, runner)) {
+        .ok => |x| x,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(Status.completed, resumed.status);
+    try std.testing.expectEqual(calls_before + 1, fc.calls.items.len);
+}

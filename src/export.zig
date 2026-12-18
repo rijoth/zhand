@@ -23,15 +23,61 @@ pub fn splitlines(a: Allocator, text: []const u8) ![]const []const u8 {
     var i: usize = 0;
     while (i < text.len) {
         const c = text[i];
-        if (c == '\n' or c == '\r' or c == 0x0b or c == 0x0c or c == 0x1c or c == 0x1d or c == 0x1e) {
+        var step: usize = 1;
+        var is_break = c == '\n' or c == '\r' or c == 0x0b or c == 0x0c or c == 0x1c or c == 0x1d or c == 0x1e;
+        if (!is_break and i + 1 < text.len and c == 0xc2 and text[i + 1] == 0x85) {
+            is_break = true;
+            step = 2;
+        } else if (!is_break and i + 2 < text.len and c == 0xe2 and text[i + 1] == 0x80 and (text[i + 2] == 0xa8 or text[i + 2] == 0xa9)) {
+            is_break = true;
+            step = 3;
+        }
+        if (is_break) {
             try out.append(a, text[start..i]);
-            if (c == '\r' and i + 1 < text.len and text[i + 1] == '\n') i += 1;
-            start = i + 1;
+            if (c == '\r' and i + 1 < text.len and text[i + 1] == '\n') step = 2;
+            i += step;
+            start = i;
+            continue;
         }
         i += 1;
     }
     if (start < text.len) try out.append(a, text[start..]);
     return out.toOwnedSlice(a);
+}
+
+/// Rust's `String::from_utf8_lossy`: invalid byte sequences become U+FFFD so old or damaged
+/// journals can still be exported without ever aborting the export.
+pub fn lossyDup(a: Allocator, bytes: []const u8) ![]u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return a.dupe(u8, bytes);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
+            try out.appendSlice(a, "\xef\xbf\xbd");
+            i += 1;
+            continue;
+        };
+        if (i + n > bytes.len) {
+            try out.appendSlice(a, "\xef\xbf\xbd");
+            i += 1;
+            continue;
+        }
+        if (std.unicode.utf8Decode(bytes[i .. i + n])) |_| {
+            try out.appendSlice(a, bytes[i .. i + n]);
+            i += n;
+        } else |_| {
+            try out.appendSlice(a, "\xef\xbf\xbd");
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn readLossy(io: Io, a: Allocator, path: []const u8) ?[]u8 {
+    const raw = fsutil.readFileNoLimit(io, a, path) orelse return null;
+    defer a.free(raw);
+    return lossyDup(a, raw) catch null;
 }
 
 pub fn pystr(a: Allocator, v: J) ![]const u8 {
@@ -53,7 +99,7 @@ fn pystrOrNone(a: Allocator, v: J) ![]const u8 {
 }
 
 pub fn journal(io: Io, a: Allocator, dir: []const u8) []J {
-    const raw = fsutil.readFileNoLimit(io, a, std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" }) catch return &.{}) orelse return &.{};
+    const raw = readLossy(io, a, std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" }) catch return &.{}) orelse return &.{};
     var out: std.ArrayList(J) = .empty;
     var it = std.mem.splitScalar(u8, raw, '\n');
     while (it.next()) |line| {
@@ -89,18 +135,16 @@ pub fn callArgs(a: Allocator, raw: []const u8, known: *const std.StringHashMapUn
         while (name_len < rest.len and (std.ascii.isAlphanumeric(rest[name_len]) or rest[name_len] == '_')) name_len += 1;
         if (name_len > 0 and std.mem.startsWith(u8, rest[name_len..], "\": \"")) {
             const body = rest[name_len + 4 ..];
-            const total = std.mem.indexOfScalar(u8, body, '"') orelse body.len;
-            const body_text = body[0..total];
-            const total_chars = std.unicode.utf8CountCodepoints(body_text) catch body_text.len;
+            const total_chars = std.unicode.utf8CountCodepoints(body) catch body.len;
             var cut: usize = 0;
             while (cut < 8) : (cut += 1) {
                 if (total_chars < cut) break;
                 const keep = total_chars - cut;
-                const prefix = charPrefix(body_text, keep);
+                const prefix = charPrefix(body, keep);
                 const quoted = try std.fmt.allocPrint(a, "\"{s}\"", .{prefix});
-                if (JS.parseMaybe(a, quoted) != null) {
+                if (JS.parseMaybe(a, quoted)) |parsed| {
                     var args = JS.obj();
-                    try JS.putStr(a, &args, rest[0..name_len], prefix);
+                    try JS.putStr(a, &args, rest[0..name_len], JS.strOf(parsed) orelse prefix);
                     try JS.putBool(a, &args, "_partial", true);
                     return args;
                 }
@@ -220,15 +264,15 @@ pub fn timeline(io: Io, a: Allocator, dir: []const u8) []Entry {
             raw.append(a, .{ .entry = .{ .assistant = text } }) catch {};
         } else if (std.mem.eql(u8, kind, "tool_call")) {
             const args = callArgs(a, JS.string(ev, "args") orelse "", &known) catch JS.obj();
+            if (pending) |p| {
+                raw.append(a, .{ .entry = .{ .tool = p } }) catch {};
+                pending = null;
+            }
             if (JS.string(ev, "tool")) |tool| {
                 if (std.mem.eql(u8, tool, "finish")) {
                     const summary = if (JS.get(args, "summary")) |s| (pystr(a, s) catch "") else "";
                     raw.append(a, .{ .entry = .{ .finish = .{ .summary = summary, .partial = JS.truthy(JS.get(args, "_partial") orelse .null) } } }) catch {};
                 } else {
-                    if (pending) |p| {
-                        raw.append(a, .{ .entry = .{ .tool = p } }) catch {};
-                        pending = null;
-                    }
                     pending = .{ .kind = tool, .args = args, .result = null };
                 }
             }
@@ -285,7 +329,7 @@ pub fn timeline(io: Io, a: Allocator, dir: []const u8) []Entry {
 pub fn bashOutput(io: Io, a: Allocator, entry: *const ToolEntry) []const u8 {
     const result = entry.result orelse return "";
     const path = pystr(a, JS.get(result, "output") orelse .null) catch return "";
-    const text = fsutil.readFileNoLimit(io, a, path) orelse return "";
+    const text = readLossy(io, a, path) orelse return "";
     if (JS.string(entry.args, "command")) |cmd| {
         const prefix = std.fmt.allocPrint(a, "$ {s}\n", .{cmd}) catch "";
         if (std.mem.startsWith(u8, text, prefix)) return text[prefix.len..];
@@ -415,12 +459,21 @@ pub fn compactionNote(a: Allocator, d: J) ![]const u8 {
 }
 
 fn relative(a: Allocator, path: []const u8, cwd: []const u8) ![]const u8 {
-    if (std.mem.startsWith(u8, path, cwd)) {
-        var rest = path[cwd.len..];
-        if (rest.len > 0 and rest[0] == '/') rest = rest[1..];
+    if (!std.fs.path.isAbsolute(path)) return path;
+    const base = std.mem.trimEnd(u8, cwd, "/");
+    if (base.len == 0) {
+        const rest = std.mem.trimStart(u8, path, "/");
         return if (rest.len == 0) "." else try a.dupe(u8, rest);
     }
+    if (std.mem.eql(u8, path, base) or std.mem.eql(u8, path, cwd)) return ".";
+    if (std.mem.startsWith(u8, path, base) and path.len > base.len and path[base.len] == '/') return try a.dupe(u8, path[base.len + 1 ..]);
     return path;
+}
+
+fn metaCount(a: Allocator, meta: J, key: []const u8) ![]const u8 {
+    const v = JS.get(meta, key) orelse return "0";
+    if (v == .null) return "0";
+    return pystr(a, v);
 }
 
 pub fn exportHtml(io: Io, a: Allocator, dir: []const u8) ![]u8 {
@@ -436,6 +489,7 @@ pub fn exportHtml(io: Io, a: Allocator, dir: []const u8) ![]u8 {
         cwd_text = s.cwd() orelse "";
         if (JS.get(s.data, "created")) |c| created = pystr(a, c) catch "";
     }
+    const rel_cwd: []const u8 = if (cwd_text.len == 0) "/" else cwd_text;
     const cfg = fsutil.readJson(io, a, std.fs.path.join(a, &.{ dir, "config.json" }) catch "") orelse JS.obj();
     const imgs = storedImages(io, a, dir);
     var img_i: usize = 0;
@@ -459,7 +513,12 @@ pub fn exportHtml(io: Io, a: Allocator, dir: []const u8) ![]u8 {
             .tool => |e| {
                 const r: J = e.result orelse .null;
                 if (std.mem.eql(u8, e.kind, "bash")) {
-                    const command = if (JS.string(e.args, "command")) |c| (if (c.len != 0) c else "") else JS.string(e.args, "_truncated") orelse "";
+                    const command = if (JS.truthy(JS.get(e.args, "command") orelse .null))
+                        (pystr(a, JS.get(e.args, "command").?) catch "")
+                    else if (JS.truthy(JS.get(e.args, "_truncated") orelse .null))
+                        (pystr(a, JS.get(e.args, "_truncated").?) catch "")
+                    else
+                        "";
                     const ok = (JS.get(r, "exit_code") != null and JS.intField(r, "exit_code") == 0) and !JS.truthy(JS.get(r, "killed") orelse .null);
                     const side: []const u8 = if (e.result == null) "interrupted" else blk: {
                         const head: []const u8 = if (JS.truthy(JS.get(r, "killed") orelse .null)) "killed (timeout)" else try std.fmt.allocPrint(a, "exit {s}", .{try pystr(a, JS.get(r, "exit_code") orelse .null)});
@@ -487,6 +546,56 @@ pub fn exportHtml(io: Io, a: Allocator, dir: []const u8) ![]u8 {
                     const first_lines = try splitlines(a, command);
                     const first = if (first_lines.len > 0) first_lines[0] else "";
                     try out.append(a, try std.fmt.allocPrint(a, "<div class=\"entry\">{s}</div>", .{try toolBlock(a, if (ok) "" else "bad", "Bash", first, side, body)}));
+                } else if (std.mem.eql(u8, e.kind, "apply_patch")) {
+                    const patch = if (JS.truthy(JS.get(e.args, "patch") orelse .null))
+                        (pystr(a, JS.get(e.args, "patch").?) catch "")
+                    else if (JS.truthy(JS.get(e.args, "_truncated") orelse .null))
+                        (pystr(a, JS.get(e.args, "_truncated").?) catch "")
+                    else
+                        "";
+                    var files: std.ArrayList([]const u8) = .empty;
+                    defer files.deinit(a);
+                    if (JS.get(r, "files")) |fv| if (fv == .array and fv.array.items.len != 0) {
+                        for (fv.array.items) |f| try files.append(a, pystr(a, f) catch "");
+                    };
+                    if (files.items.len == 0) {
+                        for (try splitlines(a, patch)) |line| {
+                            for ([_][]const u8{ "*** Update File:", "*** Add File:", "*** Delete File:" }) |prefix| {
+                                if (std.mem.startsWith(u8, line, prefix)) {
+                                    const sep = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                                    try files.append(a, std.mem.trim(u8, line[sep + 1 ..], " \t"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    var adds: usize = 0;
+                    var dels: usize = 0;
+                    for (try splitlines(a, patch)) |line| {
+                        if (std.mem.startsWith(u8, line, "+")) adds += 1;
+                        if (std.mem.startsWith(u8, line, "-")) dels += 1;
+                    }
+                    const ok = !(JS.get(r, "ok") != null and JS.get(r, "ok").? == .bool and !JS.get(r, "ok").?.bool);
+                    const failure = if (ok) "" else try std.fmt.allocPrint(a, "<pre class=\"out\">{s}</pre>", .{try esc(a, pystrOrEmpty(a, JS.get(r, "error") orelse .null) catch "")});
+                    var names: std.ArrayList(u8) = .empty;
+                    defer names.deinit(a);
+                    for (files.items, 0..) |f, i| {
+                        if (i > 0) try names.appendSlice(a, ", ");
+                        try names.appendSlice(a, try relative(a, f, rel_cwd));
+                    }
+                    const body = try std.fmt.allocPrint(a, "{s}{s}", .{ try diffBlock(a, patch), failure });
+                    try out.append(a, try std.fmt.allocPrint(a, "<div class=\"entry\">{s}</div>", .{try toolBlock(a, if (ok) "" else "bad", "Edit", names.items, try std.fmt.allocPrint(a, "+{d} −{d}", .{ adds, dels }), body)}));
+                } else if (std.mem.eql(u8, e.kind, "view_image")) {
+                    var given: []const u8 = "";
+                    if (JS.truthy(JS.get(r, "path") orelse .null)) {
+                        given = pystr(a, JS.get(r, "path").?) catch "";
+                    } else if (JS.truthy(JS.get(e.args, "path") orelse .null)) {
+                        given = pystr(a, JS.get(e.args, "path").?) catch "";
+                    }
+                    const path = if (given.len == 0) "." else given;
+                    const ok = !(JS.get(r, "ok") != null and JS.get(r, "ok").? == .bool and !JS.get(r, "ok").?.bool);
+                    const body = if (ok) imgTag(io, a, path) else "";
+                    try out.append(a, try std.fmt.allocPrint(a, "<div class=\"entry\">{s}</div>", .{try toolBlock(a, if (ok) "" else "bad", "View", try relative(a, path, rel_cwd), "", body)}));
                 }
             },
             .finish => |f| {
@@ -516,13 +625,13 @@ pub fn exportHtml(io: Io, a: Allocator, dir: []const u8) ![]u8 {
         const cost_known = if (JS.get(meta, "cost_known") != null) JS.truthy(JS.get(meta, "cost_known").?) else true;
         const cost = if (cost_known) try std.fmt.allocPrint(a, "{s}${d:.2}", .{ if (chatgpt) "≈" else "", JS.numberField(meta, "cost_usd") orelse 0.0 }) else "unknown";
         const stat_pairs = [_]struct { []const u8, []const u8 }{
-            .{ try pystr(a, JS.get(meta, "model_calls") orelse .null), "Model calls" },
-            .{ try pystr(a, JS.get(meta, "tool_calls") orelse .null), "Tool calls" },
+            .{ try metaCount(a, meta, "model_calls"), "Model calls" },
+            .{ try metaCount(a, meta, "tool_calls"), "Tool calls" },
             .{ try tracecmd.thousands(a, input), "Input tokens" },
             .{ cached, "Cached" },
             .{ try tracecmd.thousands(a, JS.intField(meta, "output_tokens")), "Output tokens" },
             .{ cost, if (chatgpt) "Cost at API prices" else "Cost" },
-            .{ try pystr(a, JS.get(meta, "transcript_edits") orelse .null), "Context edits" },
+            .{ try metaCount(a, meta, "transcript_edits"), "Context edits" },
         };
         for (stat_pairs) |p| try stats_html.appendSlice(a, try std.fmt.allocPrint(a, "<div class=\"stat\"><b>{s}</b>{s}</div>", .{ try esc(a, p[0]), try esc(a, p[1]) }));
     }
@@ -611,16 +720,23 @@ pub fn exportMarkdown(io: Io, a: Allocator, dir: []const u8) ![]u8 {
             if (std.mem.eql(u8, tool, "bash")) {
                 try out.append(a, try std.fmt.allocPrint(a, "{s}console", .{fence}));
                 try out.append(a, try std.fmt.allocPrint(a, "$ {s}", .{if (JS.get(args, "command")) |c| (pystr(a, c) catch "") else ""}));
+            } else if (std.mem.eql(u8, tool, "apply_patch")) {
+                try out.append(a, try std.fmt.allocPrint(a, "{s}diff", .{fence}));
+                const patch = if (JS.get(args, "patch")) |p| (pystr(a, p) catch "") else "";
+                try out.append(a, std.mem.trim(u8, patch, " \t\r\n"));
+                try out.append(a, fence);
+                try out.append(a, "");
             } else if (std.mem.eql(u8, tool, "finish")) {
                 try out.append(a, try std.fmt.allocPrint(a, "**Finished:** {s}", .{if (JS.get(args, "summary")) |s| (pystr(a, s) catch "") else ""}));
                 try out.append(a, "");
             } else {
-                try out.append(a, try std.fmt.allocPrint(a, "`{s}` {s}", .{ tool, JS.default(a, args) catch "{}" }));
+                const tool_name = try pystr(a, JS.get(ev, "tool") orelse .null);
+                try out.append(a, try std.fmt.allocPrint(a, "`{s}` {s}", .{ tool_name, JS.default(a, args) catch "{}" }));
                 try out.append(a, "");
             }
         } else if (std.mem.eql(u8, kind, "tool_result") and std.mem.eql(u8, JS.string(ev, "tool") orelse "", "bash")) {
             const output_path = pystr(a, JS.get(ev, "output") orelse .null) catch "";
-            const raw = fsutil.readFileNoLimit(io, a, output_path) orelse "";
+            const raw = readLossy(io, a, output_path) orelse "";
             const text = if (std.mem.indexOfScalar(u8, raw, '\n')) |i| raw[i + 1 ..] else raw;
             const all = try splitlines(a, std.mem.trimEnd(u8, text, "\n"));
             if (all.len > max_output_lines) {
@@ -663,7 +779,7 @@ pub fn exportMarkdown(io: Io, a: Allocator, dir: []const u8) ![]u8 {
         try out.append(a, "---");
         try out.append(a, "");
         try out.append(a, try std.fmt.allocPrint(a, "{s} model calls · {s} tool calls · input {s} tokens ({d:.0}% cached) · output {s} · {s}", .{
-            try pystr(a, JS.get(meta, "model_calls") orelse .null),        try pystr(a, JS.get(meta, "tool_calls") orelse .null),
+            try metaCount(a, meta, "model_calls"),                         try metaCount(a, meta, "tool_calls"),
             try tracecmd.thousands(a, input),                              cached,
             try tracecmd.thousands(a, JS.intField(meta, "output_tokens")), cost,
         }));

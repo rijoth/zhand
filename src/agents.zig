@@ -1466,8 +1466,12 @@ pub const Manager = struct {
     pub fn open(io: Io, a: Allocator, state_dir: []const u8, workspace_base: []const u8, registry: DefinitionRegistry, limits: Limits, root_budget: Budget, recover_on_load: bool) !Manager {
         var mgr = try Manager.init(io, a, state_dir, workspace_base, registry, limits, root_budget);
         const path = std.fs.path.join(a, &.{ state_dir, "agents.json" }) catch return mgr;
-        const doc = fsutil.readJson(io, a, path) orelse return mgr;
-        if (doc != .object) return mgr;
+        const doc_opt = fsutil.readJson(io, a, path);
+        if (doc_opt == null or doc_opt.? != .object) {
+            if (fsutil.exists(io, path)) _ = fsutil.preserveEvidenceCopy(io, a, path, ".corrupt");
+            return mgr;
+        }
+        const doc = doc_opt.?;
         mgr.seq = @intCast(@max(0, JS.intField(doc, "seq")));
         mgr.admit_seq = @intCast(@max(0, JS.intField(doc, "admit_seq")));
         if (JS.get(doc, "root_budget")) |b| mgr.root_budget = parseBudget(b, mgr.root_budget);

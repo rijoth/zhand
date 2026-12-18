@@ -29,8 +29,17 @@ fn privateAppend(io: Io, path: []const u8, line: []const u8) void {
     defer file.close(io);
     _ = std.c.fchmod(file.handle, @intCast(0o600));
     const st = file.stat(io) catch return;
-    file.writePositionalAll(io, line, st.size) catch return;
-    file.writePositionalAll(io, "\n", st.size + line.len) catch return;
+    var offset = st.size;
+    if (offset > 0) {
+        var last: [1]u8 = undefined;
+        _ = file.readPositionalAll(io, &last, offset - 1) catch 0;
+        if (last[0] != '\n') {
+            file.writePositionalAll(io, "\n", offset) catch return;
+            offset += 1;
+        }
+    }
+    file.writePositionalAll(io, line, offset) catch return;
+    file.writePositionalAll(io, "\n", offset + line.len) catch return;
     file.sync(io) catch {};
 }
 

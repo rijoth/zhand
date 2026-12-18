@@ -104,6 +104,14 @@ the bounded SSE journal/audit log and rate limiter own c-allocator state (journa
   item prefixes (`requests.jsonl`), verifying the SHA-256 of Python-default JSON bytes.
 - Compaction cuts only at valid turn boundaries, never between a tool call and result; summaries are validated for
   completeness, refusal, tool calls, and estimated reduction; originals are archived in `log/outputs/`.
+- Append-only journals (`journal.jsonl`, `events.jsonl`, web SSE journal/audit) insert a separating newline when a
+  crashed writer left a partial tail, so later valid records stay parseable while damaged bytes remain inspectable.
+  Corrupt `transcript.json`, `meta.json` or manager `agents.json` state is preserved as a `.corrupt` neighbour before a
+  healthy save can replace it; last-good transcripts restore the session, and interrupted agent/workflow/race work is
+  marked terminal-with-evidence rather than auto-run or auto-applied.
+- Export/stat codecs follow the reference formats exactly for legacy sessions: Python-compatible line splitting and
+  lossy UTF-8 decoding for archived journals, partial old tool-argument recovery/`apply_patch` blocks in Markdown, and
+  stable column formatting/aggregation for FreeHand, Codex and Claude Code stats.
 
 ## Security posture
 
@@ -157,3 +165,19 @@ the bounded SSE journal/audit log and rate limiter own c-allocator state (journa
   formatting, Unicode/ASCII escaping, indentation).
 - `std.json` dynamic values preserve object insertion order (`StringArrayHashMap`), which is required for byte-compatible
   session/config/trace files.
+
+## Testing and compatibility gates
+
+- `zig build test` runs the hermetic unit, integration, web, conformance, extension, reference-golden, crash-recovery
+  and deterministic fuzz-smoke suites. Focused entry points select subsets of the same roots: `test-pty` (raw PTY/TUI
+  interaction), `test-security` (web auth/traversal, real-kernel sandbox, permissions/approval, MCP/A2A bounds),
+  `test-stress` (bounded scheduler/race/SDK concurrency stress), plus `test-golden`, `test-crash-recovery` and
+  `test-fuzz-smoke`.
+- `tests/fuzz_smoke.zig` drives deterministic PRNG seeds over bounded JSON, SSE/provider-stream, MCP descriptor/result,
+  A2A message/tenant/file, webhook signature/replay, compaction/archive codec and export lossy-line inputs. Every case
+  resets an arena, asserts parser bounds and never lets a malformed input abort the harness.
+- `tests/differential.zig` runs `test-differential`: it builds `Orig/` offline into `.zig-cache/orig-target` and executes
+  both binaries on the same fixed container session against a scripted fake Responses server. Simple and bash-tool
+  turns compare request bytes (excluding the per-session cache key), transcript, meta counters, journal events, stderr
+  and exit codes after normalizing only ids, timestamps and wall-clock tool durations. This guards the flags-off
+  legacy single-agent prompt/schema contract.

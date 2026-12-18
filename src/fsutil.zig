@@ -89,6 +89,24 @@ pub fn atomicWriteJson(io: Io, a: Allocator, path: []const u8, value: J, mode: ?
 }
 
 /// FreeHand's `home::write_json`: indented (ensure_ascii=False) plus a newline, through a temp file.
+/// Copies a damaged state file beside itself (never overwriting earlier evidence) so a crash
+/// inspection can still recover what was on disk before a later healthy save replaces it.
+pub fn preserveEvidenceCopy(io: Io, a: Allocator, path: []const u8, suffix: []const u8) ?[]const u8 {
+    const data = readFileNoLimit(io, a, path) orelse return null;
+    defer a.free(data);
+    var n: usize = 0;
+    while (n < 100) : (n += 1) {
+        const target = if (n == 0)
+            std.fmt.allocPrint(a, "{s}{s}", .{ path, suffix }) catch return null
+        else
+            std.fmt.allocPrint(a, "{s}{s}.{d}", .{ path, suffix, n }) catch return null;
+        if (exists(io, target)) continue;
+        writeFile(io, a, target, data, 0o600) catch return null;
+        return target;
+    }
+    return null;
+}
+
 pub fn writeJson(io: Io, a: Allocator, path: []const u8, value: J) ![]u8 {
     const text = try JS.indented(a, value);
     const raw = try std.fmt.allocPrint(a, "{s}\n", .{text});
@@ -105,8 +123,17 @@ pub fn appendLine(io: Io, a: Allocator, path: []const u8, line: []const u8) void
     const file = Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false }) catch return;
     defer file.close(io);
     const st = file.stat(io) catch return;
-    file.writePositionalAll(io, line, st.size) catch {};
-    file.writePositionalAll(io, "\n", st.size + line.len) catch {};
+    var offset = st.size;
+    if (offset > 0) {
+        var last: [1]u8 = undefined;
+        _ = file.readPositionalAll(io, &last, offset - 1) catch 0;
+        if (last[0] != '\n') {
+            file.writePositionalAll(io, "\n", offset) catch return;
+            offset += 1;
+        }
+    }
+    file.writePositionalAll(io, line, offset) catch {};
+    file.writePositionalAll(io, "\n", offset + line.len) catch {};
 }
 
 pub const FileLock = struct {

@@ -12,14 +12,24 @@ Requires Zig 0.16.0 (pinned in `.zig-version`). No third-party Zig packages are 
 
 ```sh
 zig build                       # build zig-out/bin/tokencode
-zig build test                  # unit + integration + conformance + web + extensions suites (hermetic, no credentials)
+zig build test                  # unit + integration + conformance + web + extensions + golden + crash + fuzz suites (hermetic)
 zig build test-unit
 zig build test-integration
 zig build test-conformance
 zig build test-web
 zig build test-extensions
+zig build test-pty              # focused PTY/TUI interaction subset
+zig build test-security         # focused auth/traversal/sandbox/permission/MCP/A2A bounds subset
+zig build test-stress           # deterministic scheduler/race/SDK concurrency stress subset
+zig build test-fuzz-smoke       # deterministic-seed parser/codec fuzz smoke
+zig build test-golden           # byte-exact reference Markdown export and stats fixtures
+zig build test-crash-recovery   # damaged journals, stale locks, no auto-run checks
+zig build test-differential     # live flags-off comparison against Orig/ (needs cargo offline cache)
 zig fmt --check build.zig src tests
 ```
+
+`test-differential` builds the Rust reference offline into `.zig-cache/orig-target` (leaving `Orig/` untouched)
+and compares normalized requests, transcripts, meta, journals, stderr and exit codes against the Zig binary.
 
 ## Usage
 
@@ -77,7 +87,10 @@ Core runtime and persistence:
   pre/post hooks.
 - FreeHand-compatible session create/list/find/fork/delete/title, context block (environment, AGENTS/CLAUDE files, trust,
   skills, MCP note), compaction (prepare/split/summarize/validate/archive), call trace writer/reader/verify,
-  Markdown/HTML export, stats, skills front matter/discovery, MCP context note.
+  Markdown/HTML export (Markdown byte-matches all reference legacy fixtures, including truncated legacy tool arguments,
+  lossy UTF-8 and Python Unicode line breaks; HTML uses the safe CommonMark-subset renderer plus patch/view blocks),
+  stats (reference-formatted FreeHand, Codex and Claude Code rollups including legacy fixture shapes),
+  skills front matter/discovery, MCP context note.
 - Auth store (`auth.json` 0600, host ID, API keys), OAuth PKCE loopback login with state/nonce/ID-token checks,
   token refresh rotation under a lock, logout revocation, model listing.
 
@@ -146,7 +159,8 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
   profile editing and model discovery, model icon lookup/SVG serving, bounded PDF/CSV previews, project/session search,
   rewind previews and orchestrated suggestion worker slots. Shell sharing/host-terminal integration and a few lesser
   original visual panels/keybindings remain reduced.
-- Codex/Claude-Code log stats cover the main usage shapes; unusual/legacy formats may differ.
+- Codex/Claude-Code log stats and FreeHand legacy fixtures are covered by golden tests; formats introduced after the
+  reference are not claimed.
 - Snapshot overlap ambiguity checks across sessions and the legacy per-session `snapshots.git` migration details are
   simplified; the shared store, checkpoints, diffs, undo/restore, and rewind paths are implemented and tested.
 - macOS WKWebView and Android wrapper build scripts are preserved in `Orig/` and were not rebuilt/packaged here.
@@ -176,6 +190,7 @@ src/features.zig, scheduler.zig, permissions.zig, tools.zig, sandbox.zig, gituti
 src/web.zig, web_journal.zig, workbench.zig, terminals.zig, snapshots.zig, web_assets.zig, src/web/*
 include/tokencode.h                optional C ABI header
 tests/integration.zig, tests/conformance.zig, tests/web.zig, tests/extensions.zig
+tests/golden.zig, tests/fuzz_smoke.zig, tests/crash_recovery.zig, tests/differential.zig
 src/tests.zig                    unit tests (compiled only in test builds)
 docs/ARCHITECTURE.md, docs/PARITY.md
 ```
@@ -204,7 +219,9 @@ docs/ARCHITECTURE.md, docs/PARITY.md
   transport errors redact URL credentials/query data. Failed/disabled MCP servers are reported and backed off without
   blocking healthy tools unless a tool call requires that server, in which case typed server/tool errors surface.
 - `$FREEHAND_HOME` files follow the FreeHand v1 layout and Python-compatible JSON formatting so sessions remain readable
-  by FreeHand/TokenCode.
+  by FreeHand/TokenCode. Append-only journals start a new line after a truncated crash tail, damaged
+  `transcript.json`/`meta.json`/`agents.json` files are copied beside themselves as `.corrupt` evidence before any
+  healthy replacement, and interrupted multi-agent/workflow/race work is never auto-executed or auto-applied.
 - The web server binds 127.0.0.1 only and requires the per-process token (cookie or bearer) plus matching Host/Origin and
   JSON Content-Type for changing requests. API v1, A2A, and webhooks are additional opt-in flags; when off their routes
   return 404 and are not advertised. A2A may additionally accept configured tenant bearer tokens, but those never grant

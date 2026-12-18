@@ -3489,3 +3489,69 @@ test "race request parser validates multi-judge, tie, agreement and objective op
         }
     }
 }
+
+test "race recovery honors the target lock and preserves corrupt apply journals" {
+    global_io = std.testing.io;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_home = env.test_home_override;
+    const home = "/tmp/tokencode-race-lock-home";
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+    fsutil.removeTree(io, home);
+    defer fsutil.removeTree(io, home);
+    const repo = "/tmp/tokencode-race-lock-repo";
+    fsutil.removeTree(io, repo);
+    defer fsutil.removeTree(io, repo);
+    try std.testing.expect(initGitRepo(io, a, repo));
+    var fc = FakeRaceCtx{};
+    const backend = Backend{ .ctx = @ptrCast(&fc), .run_racer = fakeRunRacer, .judge = fakeJudge };
+    const rid = switch (start(io, a, .{ .task = "lock recovery", .repo = repo, .racer_count = 2 }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const race_dir = std.fs.path.join(a, &.{ home, "races", rid }) catch "";
+    const journal = applyJournalPath(a, race_dir);
+    const answer_path = std.fs.path.join(a, &.{ repo, "answer.txt" }) catch "";
+    switch (applyWithHooks(io, a, rid, true, .{ .crash_at = .after_mutate })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "injected crash") != null),
+    }
+    try std.testing.expect(fsutil.exists(io, journal));
+    try std.testing.expect(fsutil.exists(io, answer_path));
+
+    // While another owner holds the target lock, recovery reports it and changes nothing.
+    var held = lockTarget(io, a, repo, false) orelse return error.TestUnexpectedResult;
+    const locked = switch (recover(io, a)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var saw_locked = false;
+    for (locked.array.items) |x| {
+        if (std.mem.eql(u8, JS.string(x, "kind") orelse "", "apply_journal") and std.mem.eql(u8, JS.string(x, "result") orelse "", "locked")) saw_locked = true;
+    }
+    try std.testing.expect(saw_locked);
+    try std.testing.expect(fsutil.exists(io, journal));
+    try std.testing.expect(fsutil.exists(io, answer_path));
+    held.release();
+
+    // A corrupt journal is reported as manual repair and retained byte-for-byte; recovery never
+    // guesses at a target rollback.
+    const corrupt = "{\"race_id\":\"cut";
+    try fsutil.writeFile(io, a, journal, corrupt, 0o600);
+    const bad = switch (recover(io, a)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var saw_corrupt = false;
+    for (bad.array.items) |x| {
+        if (std.mem.eql(u8, JS.string(x, "kind") orelse "", "apply_journal") and std.mem.eql(u8, JS.string(x, "result") orelse "", "rollback_failed")) {
+            if (std.mem.indexOf(u8, JS.string(x, "error") orelse "", "corrupt") != null) saw_corrupt = true;
+        }
+    }
+    try std.testing.expect(saw_corrupt);
+    try std.testing.expectEqualStrings(corrupt, fsutil.readFileNoLimit(io, a, journal) orelse "");
+    try std.testing.expect(fsutil.exists(io, answer_path));
+}
