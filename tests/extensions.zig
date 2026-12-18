@@ -77,8 +77,15 @@ const FakeServer = struct {
     }
 };
 
+fn jsonEscapedContent(a: std.mem.Allocator, text: []const u8) ![]const u8 {
+    const quoted = try JS.compact(a, JS.str(text));
+    if (quoted.len < 2) return "";
+    return quoted[1 .. quoted.len - 1];
+}
+
 fn replySse(a: std.mem.Allocator, text: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{s}\"}}\n\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\"}}]}}}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"fake-model\",\"usage\":{{\"input_tokens\":7,\"input_tokens_details\":{{\"cached_tokens\":2}},\"output_tokens\":3,\"output_tokens_details\":{{\"reasoning_tokens\":0}}}},\"output\":[]}}}}\n\n", .{ text, text });
+    const esc = try jsonEscapedContent(a, text);
+    return std.fmt.allocPrint(a, "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{s}\"}}\n\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\"}}]}}}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"fake-model\",\"usage\":{{\"input_tokens\":7,\"input_tokens_details\":{{\"cached_tokens\":2}},\"output_tokens\":3,\"output_tokens_details\":{{\"reasoning_tokens\":0}}}},\"output\":[]}}}}\n\n", .{ esc, esc });
 }
 
 fn callSse(a: std.mem.Allocator, name: []const u8, args_json: []const u8, call_id: []const u8) ![]u8 {
@@ -1354,4 +1361,386 @@ test "persistent first-class MCP tool reuses secure daemon socket and restarts a
     try std.testing.expectEqual(@as(i32, 0), restarted.rc);
     try std.testing.expect(std.mem.indexOf(u8, restarted.stdout, "echo") != null);
     try std.testing.expect(tk.fsutil.exists(io, socket));
+}
+
+test "realBackend end-to-end race: tool-using racers, objective checks, blind judge repair and abstain" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-race-real-home-{s}", .{rnd});
+    const repo = try std.fmt.allocPrint(a, "/tmp/tokencode-race-real-repo-{s}", .{rnd});
+    tk.fsutil.removeTree(io, home);
+    tk.fsutil.removeTree(io, repo);
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, repo);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, repo);
+    const old_home = tk.env.test_home_override;
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = old_home;
+    _ = tk.gitutil.ok(io, a, repo, &.{ "init", "-q" }, 4096);
+    _ = tk.gitutil.ok(io, a, repo, &.{ "config", "user.name", "Test" }, 4096);
+    _ = tk.gitutil.ok(io, a, repo, &.{ "config", "user.email", "test@localhost" }, 4096);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ repo, "README.md" }), "base\n", null);
+    _ = tk.gitutil.ok(io, a, repo, &.{ "add", "README.md" }, 4096);
+    _ = tk.gitutil.ok(io, a, repo, &.{ "commit", "-q", "-m", "base" }, 65536);
+
+    var args0 = JS.obj();
+    try JS.putStr(a, &args0, "path", "answer.txt");
+    try JS.putStr(a, &args0, "content", "racer-0\n");
+    var args1 = JS.obj();
+    try JS.putStr(a, &args1, "path", "answer.txt");
+    try JS.putStr(a, &args1, "content", "racer-1\n");
+    const judge_valid = "{\"scores\":{\"A\":{\"score\":90,\"confidence\":0.9,\"rationale\":\"better\"},\"B\":{\"score\":40,\"confidence\":0.8,\"rationale\":\"weaker\"}}}";
+    const resps = [_][]const u8{
+        try callSse(a, "write", try JS.compact(a, args0), "call_r0"),
+        try replySse(a, "racer 0 finished"),
+        try callSse(a, "write", try JS.compact(a, args1), "call_r1"),
+        try replySse(a, "racer 1 finished"),
+        try replySse(a, "not valid judge output"),
+        try replySse(a, judge_valid),
+        try replySse(a, "second race racer 0"),
+        try replySse(a, "second race racer 1"),
+        try replySse(a, "I cannot decide"),
+        try replySse(a, "still not JSON"),
+    };
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &resps, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\",\"extended_tools\":true,\"race_enabled\":true}}\n", .{api_base}), null);
+    const st = tk.settings.loadSettings(io, a);
+    const backend = tk.race.realBackend(io, a, st);
+    const checks = [_]tk.race.Check{.{ .name = "answer", .command = "test -f answer.txt && grep -q racer answer.txt", .required = true, .timeout_s = 5 }};
+    const rid = switch (tk.race.start(io, a, .{ .task = "create answer.txt with the racer marker", .repo = repo, .racer_count = 2, .racer_concurrency = 1, .validation = &checks }, backend)) {
+        .ok => |id| id,
+        .err => |m| {
+            std.debug.print("real race start error: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    const st1 = switch (tk.race.status(io, a, rid)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("awaiting_apply", JS.string(st1, "status").?);
+    // Both tool-using racers produced patches and passed the objective check.
+    var winner_label: []const u8 = "";
+    var winner_index: usize = 999;
+    for (JS.get(st1, "racers").?.array.items) |rj| {
+        try std.testing.expect(JS.truthy(JS.get(rj, "eligible").?));
+        const vals = JS.get(rj, "validations").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), vals.len);
+        try std.testing.expect(JS.truthy(JS.get(vals[0], "passed").?));
+        if (std.mem.eql(u8, JS.string(rj, "label") orelse "", JS.string(st1, "winner_label") orelse "")) {
+            winner_label = JS.string(rj, "label") orelse "";
+            winner_index = @intCast(JS.intField(rj, "index"));
+        }
+    }
+    try std.testing.expectEqualStrings("A", winner_label);
+    try std.testing.expect(winner_index < 2);
+    try std.testing.expectEqualStrings("v2", JS.string(JS.get(st1, "decision").?, "policy_version").?);
+    try std.testing.expect(tk.fsutil.exists(io, try std.fs.path.join(a, &.{ home, "races", rid, "judge_responses.json" })));
+    // Second race: judge abstains after one repair -> needs_human, never applies.
+    const rid2 = switch (tk.race.start(io, a, .{ .task = "make no changes", .repo = repo, .racer_count = 2, .racer_concurrency = 1 }, backend)) {
+        .ok => |id| id,
+        .err => |m| {
+            std.debug.print("real race 2 start error: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    const st2 = switch (tk.race.status(io, a, rid2)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("needs_human", JS.string(st2, "status").?);
+    try std.testing.expect(std.mem.indexOf(u8, JS.string(st2, "error") orelse "", "not valid JSON") != null);
+    try std.testing.expect(!tk.fsutil.exists(io, try std.fs.path.join(a, &.{ repo, "answer.txt" })));
+    // Apply the first race's authorized winner.
+    _ = switch (tk.race.apply(io, a, rid, true)) {
+        .ok => |v| v,
+        .err => |m| {
+            std.debug.print("real race apply error: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    const expected = try std.fmt.allocPrint(a, "racer-{d}\n", .{winner_index});
+    try std.testing.expectEqualStrings(expected, tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ repo, "answer.txt" })) orelse "");
+    try group.await(io);
+    try std.testing.expectEqual(@as(usize, 10), ctx.requests.items.len);
+    // Judge prompts were blind and contained the candidate packet.
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[4], "blind judge") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[4], "candidates") != null);
+}
+
+test "nested spawn_agent real turn uses manager worktrees, rolls budgets and enforces caps" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-nested-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-nested-work-{s}", .{rnd});
+    tk.fsutil.removeTree(io, home);
+    tk.fsutil.removeTree(io, work);
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    _ = tk.gitutil.ok(io, a, work, &.{ "init", "-q" }, 4096);
+    _ = tk.gitutil.ok(io, a, work, &.{ "config", "user.name", "Test" }, 4096);
+    _ = tk.gitutil.ok(io, a, work, &.{ "config", "user.email", "test@localhost" }, 4096);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "README.md" }), "base readme content\n", null);
+    _ = tk.gitutil.ok(io, a, work, &.{ "add", "README.md" }, 4096);
+    _ = tk.gitutil.ok(io, a, work, &.{ "commit", "-q", "-m", "base" }, 65536);
+
+    var args_writer = JS.obj();
+    try JS.putStr(a, &args_writer, "definition", "writer");
+    try JS.putStr(a, &args_writer, "task", "write something");
+    var args_worker = JS.obj();
+    try JS.putStr(a, &args_worker, "definition", "worker");
+    try JS.putStr(a, &args_worker, "task", "inspect the readme");
+    var args_read = JS.obj();
+    try JS.putStr(a, &args_read, "path", "README.md");
+    const resps = [_][]const u8{
+        try callSse(a, "spawn_agent", try JS.compact(a, args_writer), "call_parent_1"),
+        try callSse(a, "spawn_agent", try JS.compact(a, args_worker), "call_parent_2"),
+        try callSse(a, "read", try JS.compact(a, args_read), "call_child_1"),
+        try replySse(a, "worker saw readme"),
+        try replySse(a, "parent done"),
+    };
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &resps, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
+    var cfg = JS.obj();
+    try JS.putStr(a, &cfg, "model", "fake-model");
+    try JS.putStr(a, &cfg, "api_base", api_base);
+    try JS.putStr(a, &cfg, "auth", "none");
+    try JS.putBool(a, &cfg, "agents_enabled", true);
+    try JS.putBool(a, &cfg, "extended_tools", true);
+    var defs = JS.obj();
+    var parent = JS.obj();
+    try JS.putBool(a, &parent, "allow_spawn", true);
+    try JS.putStr(a, &parent, "permission", "read_only");
+    try JS.putStr(a, &parent, "workspace_mode", "worktree");
+    var ptools = JS.arr(a);
+    try ptools.array.append(JS.str("read"));
+    try ptools.array.append(JS.str("spawn_agent"));
+    try JS.put(a, &parent, "tools", ptools);
+    try JS.putInt(a, &parent, "max_depth", 1);
+    try JS.putInt(a, &parent, "max_children", 2);
+    var pbudget = JS.obj();
+    try JS.putInt(a, &pbudget, "tokens", 10_000);
+    try JS.putFloat(a, &pbudget, "cost_usd", 2.0);
+    try JS.putInt(a, &pbudget, "turns", 6);
+    try JS.putInt(a, &pbudget, "tools", 20);
+    try JS.put(a, &parent, "budget", pbudget);
+    try JS.put(a, &defs, "parent", parent);
+    var worker = JS.obj();
+    try JS.putBool(a, &worker, "allow_spawn", true);
+    try JS.putStr(a, &worker, "permission", "read_only");
+    try JS.putStr(a, &worker, "workspace_mode", "shared_read_only");
+    var wtools = JS.arr(a);
+    try wtools.array.append(JS.str("read"));
+    try wtools.array.append(JS.str("spawn_agent"));
+    try JS.put(a, &worker, "tools", wtools);
+    try JS.putInt(a, &worker, "max_depth", 5);
+    try JS.putInt(a, &worker, "max_children", 2);
+    var wbudget = JS.obj();
+    try JS.putInt(a, &wbudget, "tokens", 1000);
+    try JS.putFloat(a, &wbudget, "cost_usd", 0.1);
+    try JS.putInt(a, &wbudget, "turns", 3);
+    try JS.putInt(a, &wbudget, "tools", 5);
+    try JS.put(a, &worker, "budget", wbudget);
+    try JS.put(a, &defs, "worker", worker);
+    var writer = JS.obj();
+    try JS.putStr(a, &writer, "permission", "read_only");
+    try JS.putStr(a, &writer, "workspace_mode", "shared_read_only");
+    var xtools = JS.arr(a);
+    try xtools.array.append(JS.str("write"));
+    try JS.put(a, &writer, "tools", xtools);
+    var xbudget = JS.obj();
+    try JS.putInt(a, &xbudget, "tokens", 1000);
+    try JS.putFloat(a, &xbudget, "cost_usd", 0.1);
+    try JS.putInt(a, &xbudget, "turns", 3);
+    try JS.putInt(a, &xbudget, "tools", 5);
+    try JS.put(a, &writer, "budget", xbudget);
+    try JS.put(a, &defs, "writer", writer);
+    try JS.put(a, &cfg, "agent_definitions", defs);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), try JS.default(a, cfg), null);
+    const env_extra = [_]EnvPair{
+        .{ .name = "TOKENCODE_AGENTS", .value = "1" },
+        .{ .name = "OPENAI_API_KEY", .value = "test-key" },
+    };
+    const spawn_out = try runCli(a, io, home, work, &env_extra, &.{ "agents", "spawn", "--definition", "parent", "--task", "delegate work" });
+    try std.testing.expectEqual(@as(i32, 0), spawn_out.rc);
+    const spawned = JS.parseMaybe(a, spawn_out.stdout) orelse return error.TestUnexpectedResult;
+    const id = try a.dupe(u8, JS.string(spawned, "id") orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("worktree", JS.string(JS.get(spawned, "workspace").?, "mode").?);
+    const run_out = try runCli(a, io, home, work, &env_extra, &.{ "agents", "run", id });
+    if (run_out.rc != 0) std.debug.print("nested run stderr: {s}\nstdout: {s}\n", .{ run_out.stderr, run_out.stdout });
+    try std.testing.expectEqual(@as(i32, 0), run_out.rc);
+    try group.await(io);
+    const rec = JS.parseMaybe(a, run_out.stdout) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("completed", JS.string(rec, "status").?);
+    try std.testing.expect(std.mem.indexOf(u8, JS.string(rec, "result_summary") orelse "", "parent done") != null);
+    const ws = JS.get(rec, "workspace").?;
+    try std.testing.expectEqualStrings("worktree", JS.string(ws, "mode").?);
+    try std.testing.expect(JS.truthy(JS.get(ws, "managed").?));
+    try std.testing.expect(JS.truthy(JS.get(ws, "cleaned").?));
+    try std.testing.expect(!tk.fsutil.exists(io, JS.string(ws, "path").?));
+    // Child usage rolled up into the parent ledger (5 fake API calls total).
+    try std.testing.expectEqual(@as(i64, 71), JS.intField(JS.get(rec, "used").?, "tokens"));
+    try std.testing.expect(JS.intField(JS.get(rec, "used").?, "turns") >= 5);
+    // Requests prove: writer tool escalation refused, child read executed, child had no spawn_agent at inherited depth.
+    try std.testing.expectEqual(@as(usize, 5), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "spawn_agent") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "delegation was refused") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[2], "spawn_agent") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[3], "base readme content") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[4], "worker saw readme") != null);
+    // Inspect the persisted child record and prove managed cleanup/rollup.
+    const list_out = try runCli(a, io, home, work, &env_extra, &.{ "agents", "list", "--json" });
+    try std.testing.expectEqual(@as(i32, 0), list_out.rc);
+    const list = JS.parseMaybe(a, list_out.stdout) orelse return error.TestUnexpectedResult;
+    var saw_child = false;
+    for (list.array.items) |r| {
+        if (std.mem.eql(u8, JS.string(r, "definition") orelse "", "worker")) {
+            saw_child = true;
+            try std.testing.expectEqualStrings("completed", JS.string(r, "status").?);
+            try std.testing.expectEqualStrings(id, JS.string(r, "parent_id").?);
+            try std.testing.expect(JS.truthy(JS.get(JS.get(r, "workspace").?, "cleaned").?));
+            try std.testing.expectEqual(@as(i64, 27), JS.intField(JS.get(r, "used").?, "tokens"));
+        }
+    }
+    try std.testing.expect(saw_child);
+    const wt_out = switch (tk.gitutil.ok(io, a, work, &.{ "worktree", "list", "--porcelain" }, 65536)) {
+        .ok => |x| x,
+        .err => "",
+    };
+    try std.testing.expect(std.mem.count(u8, wt_out, "worktree ") == 1);
+}
+
+test "race gc and agents cleanup/gc CLI preserve unknown directories and report JSON" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-gccli-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-gccli-work-{s}", .{rnd});
+    tk.fsutil.removeTree(io, home);
+    tk.fsutil.removeTree(io, work);
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    const race_unknown = try std.fs.path.join(a, &.{ home, "races", "unknown-dir" });
+    const agent_unknown = try std.fs.path.join(a, &.{ home, "agents", "workspaces", "unknown-dir" });
+    tk.fsutil.makePath(io, race_unknown);
+    tk.fsutil.makePath(io, agent_unknown);
+    const race_file = try std.fs.path.join(a, &.{ race_unknown, "precious.txt" });
+    const agent_file = try std.fs.path.join(a, &.{ agent_unknown, "precious.txt" });
+    try tk.fsutil.writeFile(io, a, race_file, "race evidence\n", 0o600);
+    try tk.fsutil.writeFile(io, a, agent_file, "agent evidence\n", 0o600);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), "{\"race_enabled\":true,\"agents_enabled\":true}\n", null);
+    const env_extra = [_]EnvPair{
+        .{ .name = "TOKENCODE_RACE", .value = "1" },
+        .{ .name = "TOKENCODE_AGENTS", .value = "1" },
+    };
+    const race_out = try runCli(a, io, home, work, &env_extra, &.{ "race", "gc", "--dry-run", "--keep", "0", "--days", "0", "--json" });
+    try std.testing.expectEqual(@as(i32, 0), race_out.rc);
+    const race_rep = JS.parseMaybe(a, race_out.stdout) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(JS.truthy(JS.get(race_rep, "dry_run").?));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(race_rep, "unknown_directories").?.array.items.len);
+    try std.testing.expect(tk.fsutil.exists(io, race_file));
+    const agent_gc = try runCli(a, io, home, work, &env_extra, &.{ "agents", "gc", "--dry-run", "--keep", "0", "--days", "0", "--json" });
+    try std.testing.expectEqual(@as(i32, 0), agent_gc.rc);
+    const agent_rep = JS.parseMaybe(a, agent_gc.stdout) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(JS.truthy(JS.get(agent_rep, "dry_run").?));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(agent_rep, "unknown_directories").?.array.items.len);
+    try std.testing.expect(tk.fsutil.exists(io, agent_file));
+    const cleanup = try runCli(a, io, home, work, &env_extra, &.{ "agents", "cleanup", "--orphans", "--json" });
+    try std.testing.expectEqual(@as(i32, 0), cleanup.rc);
+    const cleanup_rep = JS.parseMaybe(a, cleanup.stdout) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), JS.get(cleanup_rep, "unknown_directories").?.array.items.len);
+    try std.testing.expect(tk.fsutil.exists(io, agent_file));
+    // CLI help mentions the new commands.
+    const help = try runCli(a, io, home, work, &env_extra, &.{ "agents", "--help" });
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "agents resume") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help.stdout, "agents gc") != null);
+    const rhelp = try runCli(a, io, home, work, &env_extra, &.{ "race", "--help" });
+    try std.testing.expect(std.mem.indexOf(u8, rhelp.stdout, "race gc") != null);
+    // SDK exposes the same dry-run GC/cleanup methods with the existing feature gates.
+    var env_map = try std.process.Environ.createMap(std.testing.environ, a);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FREEHAND_HOME", home);
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ exe_path, "sdk" },
+        .cwd = .{ .path = work },
+        .environ_map = &env_map,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    var stdin_file = child.stdin.?;
+    child.stdin = null;
+    try stdin_file.writeStreamingAll(io, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"race.gc\",\"params\":{\"dry_run\":true,\"keep_latest\":0,\"retain_days\":0}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"agent.gc\",\"params\":{\"dry_run\":true,\"keep_latest\":0,\"retain_days\":0}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"agent.cleanup\",\"params\":{}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\"}\n");
+    stdin_file.close(io);
+    const stdout_file = child.stdout.?;
+    child.stdout = null;
+    var rbuf: [4096]u8 = undefined;
+    var rd = stdout_file.reader(io, &rbuf);
+    var sdk_out: std.ArrayList(u8) = .empty;
+    defer sdk_out.deinit(a);
+    var tmp: [4096]u8 = undefined;
+    while (true) {
+        const n = rd.interface.readSliceShort(&tmp) catch break;
+        if (n == 0) break;
+        try sdk_out.appendSlice(a, tmp[0..n]);
+    }
+    stdout_file.close(io);
+    const term = try child.wait(io);
+    try std.testing.expectEqual(@as(i32, 0), if (term == .exited) term.exited else 1);
+    var lines = std.mem.splitScalar(u8, sdk_out.items, '\n');
+    var ids_seen: usize = 0;
+    while (lines.next()) |line| {
+        if (std.mem.trim(u8, line, " \t\r\n").len == 0) continue;
+        const msg = JS.parseMaybe(a, line) orelse return error.TestUnexpectedResult;
+        const id = JS.intField(msg, "id");
+        if (id == 2 or id == 3 or id == 4) {
+            const result = JS.get(msg, "result") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(usize, 1), JS.get(result, "unknown_directories").?.array.items.len);
+            if (id == 2 or id == 3) try std.testing.expect(JS.truthy(JS.get(result, "dry_run").?));
+            ids_seen += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), ids_seen);
+    try std.testing.expect(tk.fsutil.exists(io, race_file));
+    try std.testing.expect(tk.fsutil.exists(io, agent_file));
 }

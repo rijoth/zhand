@@ -24,8 +24,10 @@
   `agents.zig` intersects child/racer definition policies (declared tools/read-only/permissions) before workspace creation.
 - **Phase 8-10 extensions (opt-in)**: `features.zig` gates (including `parallel_read`); `scheduler.zig` bounded task/allocator helpers; `tools.zig` typed built-ins/MCP registry;
   `sandbox.zig` Linux Landlock/seccomp wrapper; `gitutil.zig` hardened Git; `agents.zig` bounded logical agent manager,
-  hierarchical budgets, mailboxes, workspace bindings/leases, sidecar recovery; `race.zig` worktree racers, validation,
-  blind judge, selection, safe apply/rollback; `workflow.zig` trusted v1 JSON runner with journal/resume; `sdk.zig`
+  hierarchical budgets, mailboxes, managed worktree/copy bindings and leases, persisted definitions, explicit resume
+  policy, orphan process/worktree cleanup audit, evidence-preserving GC; `race.zig` Git-worktree or bounded copy-fallback
+  racers, validation, multi-judge/tie/objective policy v2, journaled apply/rollback/recovery, evidence-preserving GC;
+  `workflow.zig` trusted v1 JSON runner with journal/resume; `sdk.zig`
   Zig SDK + stdio JSON-RPC; `a2a.zig` A2A card/task store; `adapters.zig` signed webhook verification/replay;
   `cmd_ext.zig` experimental CLI commands; `c_api.zig` optional C ABI over the SDK.
 - **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` (raw-mode line editor and filtered `/` command menu with Tab
@@ -65,11 +67,19 @@ and are guarded by `std.Io.Mutex`; each connection task owns a private arena tha
   order within a root; `interactive_reserved` keeps batch runs at `max_active - reserved` so `SpawnOptions.interactive`
   agents can use reserved capacity immediately. `Limits.tool_limit` is a manager-wide permit count exposed to tools;
   cancellation while running is finalized deterministically when the executor returns; persisted non-terminal records
-  recover as `interrupted` and never auto-run.
+  recover as `interrupted`, settle reservations and never auto-run. Explicit root-only `ResumePolicy.retry_interrupted`
+  is required to requeue; interrupted children are always refused. Orphan cleanup verifies PID start times before
+  signaling stale owners and removes only canonical managed workspace paths; GC keeps `agents.json`/events/artifacts
+  and reports unknown directories without deleting them.
 - `race.zig`: `racer_concurrency` (auto `min(racer_count, 4)`, max 8) and `validation_concurrency` (1..8) bound task
   windows; worker results are committed by the coordinator in racer/check order and validation artifacts use per-racer
-  directories. The target repository lock is held only while adding/removing worktrees, so multiple races can execute
-  concurrently against one repository; the real backend allocates through `LockedAllocator`.
+  directories. The target repository lock is held only while adding/removing workspaces, so multiple races can execute
+  concurrently against one target; non-Git targets use a bounded sorted manifest (file/count/byte/depth limits, no
+  symlinks/special files) and mode-preserving copy patches. Multi-judge responses are aggregated with top-vote
+  agreement and deterministic tie policies, optional-check penalties and policy-versioned (`v2`) decision digests.
+  Apply writes a phase journal with safeguard backups; failures/crashes roll back or recover explicitly with failed-path
+  reporting and idempotent reapply. GC prunes only managed/transient paths and preserves winner patch + audit evidence;
+  the real backend allocates through `LockedAllocator`.
 - `parallel_read` (opt-in feature): only consecutive explicitly-allowed pure reads (`read`, `ls`, `glob`, `grep`,
   `git_status`, `git_diff`) enter a batch (`parallel_read_limit`), with per-call `c_allocator` arenas copied back into
   the agent allocator before release. Writes, bash/`git_commit`, MCP tools, invalid calls and ask/deny approvals are
@@ -110,7 +120,8 @@ and are guarded by `std.Io.Mutex`; each connection task owns a private arena tha
   token/cookie/Bearer auth and Host/Origin checks; its task store enforces owner isolation.
 - Typed tools and race/agent workspaces confine paths to canonical capability roots and reject traversal/symlink escape;
   agent/race/apply operations acquire exclusive workspace/target leases and roll back failed applies with safeguard
-  backups.
+  backups (including file modes); copy-fallback manifests reject symlinks/special files/oversized trees. Agent worktree
+  and orphan cleanup verifies managed path containment before deletion; GC never deletes unknown directories.
 - Permission rules are trusted config only and never derived from model output, tool results, or MCP descriptors;
   malformed rules fail closed. Approval files are 0600 with lock-protected atomic updates, redact sensitive argument
   keys in bounded previews, bind one normalized call and agent/session, expire, and cannot be re-decided once terminal.

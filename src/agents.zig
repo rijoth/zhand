@@ -260,6 +260,7 @@ pub const Binding = struct {
     cleaned: bool = false,
     cleanup_error: ?[]const u8 = null,
     files_copied: usize = 0,
+    managed: bool = false,
 };
 
 pub const Record = struct {
@@ -283,6 +284,7 @@ pub const Record = struct {
     inbox: std.ArrayList(Message) = .empty,
     session_dir: ?[]const u8 = null,
     owner_pid: i64 = 0,
+    owner_start_ticks: u64 = 0,
     detached: bool = false,
     settled: bool = false,
     keep_workspace: bool = false,
@@ -291,6 +293,7 @@ pub const Record = struct {
     admit_seq: u64 = 0,
     ready_seq: u64 = 0,
     policy: permissions.Policy = .{},
+    resume_count: usize = 0,
 };
 
 const RootServed = struct {
@@ -328,6 +331,36 @@ pub const Limits = struct {
     interactive_reserved: usize = 1,
 };
 
+pub const ResumePolicy = enum {
+    never,
+    retry_interrupted,
+
+    pub fn parse(s: []const u8) ?ResumePolicy {
+        if (std.mem.eql(u8, s, "never")) return .never;
+        if (std.mem.eql(u8, s, "retry_interrupted") or std.mem.eql(u8, s, "retry-interrupted")) return .retry_interrupted;
+        return null;
+    }
+
+    pub fn name(self: ResumePolicy) []const u8 {
+        return switch (self) {
+            .never => "never",
+            .retry_interrupted => "retry_interrupted",
+        };
+    }
+};
+
+pub const GcPolicy = struct {
+    retain_days: f64 = 30.0,
+    keep_latest: usize = 32,
+    max_bytes: u64 = 256 * 1024 * 1024,
+    dry_run: bool = false,
+};
+
+const ProcInfo = struct {
+    ticks: u64,
+    zombie: bool,
+};
+
 pub const SpawnOptions = struct {
     budget: ?Budget = null,
     keep_workspace: bool = false,
@@ -362,6 +395,64 @@ pub const Executor = struct {
 
 const MAX_INBOX = 64;
 threadlocal var in_executor: bool = false;
+
+fn procInfo(io: Io, a: Allocator, pid: i64) ?ProcInfo {
+    if (pid <= 0) return null;
+    const path = std.fmt.allocPrint(a, "/proc/{d}/stat", .{pid}) catch return null;
+    const f = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer f.close(io);
+    var rbuf: [512]u8 = undefined;
+    var r = f.reader(io, &rbuf);
+    var content: [2048]u8 = undefined;
+    var n: usize = 0;
+    while (n < content.len) {
+        const got = r.interface.readSliceShort(content[n..]) catch break;
+        if (got == 0) break;
+        n += got;
+    }
+    const raw = content[0..n];
+    const close = std.mem.lastIndexOfScalar(u8, raw, ')') orelse return null;
+    const rest = raw[close + 1 ..];
+    var it = std.mem.tokenizeAny(u8, rest, " \t\r\n");
+    var state: u8 = 0;
+    var idx: usize = 0;
+    while (it.next()) |tok| : (idx += 1) {
+        if (idx == 0 and tok.len != 0) state = tok[0];
+        if (idx == 19) {
+            const ticks = std.fmt.parseInt(u64, tok, 10) catch return null;
+            return .{ .ticks = ticks, .zombie = state == 'Z' };
+        }
+    }
+    return null;
+}
+
+fn processIdentityAlive(io: Io, a: Allocator, pid: i64, ticks: u64) ?bool {
+    const info = procInfo(io, a, pid) orelse return null;
+    if (info.ticks != ticks) return false;
+    return !info.zombie;
+}
+
+fn treeBytes(io: Io, a: Allocator, path: []const u8, depth: usize) u64 {
+    if (depth > 64) return 0;
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
+    if (st.kind != .directory) return st.size;
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var total: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        const child = std.fs.path.join(a, &.{ path, e.name }) catch continue;
+        switch (e.kind) {
+            .directory => total += treeBytes(io, a, child, depth + 1),
+            .file => {
+                const cst = Io.Dir.cwd().statFile(io, child, .{}) catch continue;
+                total += cst.size;
+            },
+            else => {},
+        }
+    }
+    return total;
+}
 
 pub const Manager = struct {
     io: Io,
@@ -431,6 +522,22 @@ pub const Manager = struct {
         self.lock();
         defer self.unlock();
         return self.findLocked(id);
+    }
+    fn maxDepthForParentLocked(self: *Manager, parent: ?*Record) usize {
+        var maxd = self.limits.max_depth;
+        var cur = parent;
+        while (cur) |c| {
+            maxd = @min(maxd, c.def.max_depth);
+            cur = if (c.parent_id) |pid| self.findLocked(pid) else null;
+        }
+        return maxd;
+    }
+
+    pub fn maxChildDepth(self: *Manager, id: []const u8) usize {
+        self.lock();
+        defer self.unlock();
+        const rec = self.findLocked(id) orelse return 0;
+        return self.maxDepthForParentLocked(rec);
     }
 
     fn activeCountLocked(self: *Manager) usize {
@@ -563,7 +670,7 @@ pub const Manager = struct {
         if (opts.workspace_override) |ov| {
             if (!fsutil.exists(self.io, ov) or !fsutil.isDir(self.io, ov)) return .{ .err = "workspace override does not exist" };
             const canon = fsutil.canonicalize(self.io, self.a, ov);
-            return .{ .ok = .{ .path = canon, .source = self.workspace_base, .mode = def.workspace_mode, .read_only = def.permission == .read_only } };
+            return .{ .ok = .{ .path = canon, .source = self.workspace_base, .mode = def.workspace_mode, .read_only = def.permission == .read_only, .managed = false } };
         }
         switch (def.workspace_mode) {
             .shared_read_only => {
@@ -575,18 +682,18 @@ pub const Manager = struct {
                         .ok => {},
                     }
                 }
-                return .{ .ok = .{ .path = self.workspace_base, .source = self.workspace_base, .mode = .shared_read_only, .read_only = true } };
+                return .{ .ok = .{ .path = self.workspace_base, .source = self.workspace_base, .mode = .shared_read_only, .read_only = true, .managed = false } };
             },
             .isolated_copy => {
                 const dest = std.fs.path.join(self.a, &.{ self.state_dir, "workspaces", id }) catch return .{ .err = "out of memory" };
                 const copied = self.safeCopy(self.workspace_base, dest) catch |e| return .{ .err = std.fmt.allocPrint(self.a, "isolated workspace copy failed: {s}", .{@errorName(e)}) catch "copy failed" };
-                return .{ .ok = .{ .path = dest, .source = self.workspace_base, .mode = .isolated_copy, .read_only = def.permission == .read_only, .files_copied = copied } };
+                return .{ .ok = .{ .path = dest, .source = self.workspace_base, .mode = .isolated_copy, .read_only = def.permission == .read_only, .files_copied = copied, .managed = true } };
             },
             .worktree => {
                 const base = gitutil.head(self.io, self.a, self.workspace_base) orelse return .{ .err = "workspace is not a Git repository with a HEAD commit" };
                 const dest = std.fs.path.join(self.a, &.{ self.state_dir, "workspaces", id }) catch return .{ .err = "out of memory" };
                 if (gitutil.worktreeAdd(self.io, self.a, self.workspace_base, dest, base)) |m| return .{ .err = std.fmt.allocPrint(self.a, "worktree creation failed: {s}", .{m}) catch "worktree failed" };
-                return .{ .ok = .{ .path = dest, .source = self.workspace_base, .mode = .worktree, .read_only = def.permission == .read_only } };
+                return .{ .ok = .{ .path = dest, .source = self.workspace_base, .mode = .worktree, .read_only = def.permission == .read_only, .managed = true } };
             },
         }
     }
@@ -615,9 +722,8 @@ pub const Manager = struct {
         }
         if (self.activeCountLocked() >= self.limits.max_agents) return .{ .err = "logical agent cap reached" };
         const depth: usize = if (parent) |p| p.depth + 1 else 0;
-        if (depth > self.limits.max_depth) return .{ .err = "nesting depth cap reached" };
+        if (depth > self.maxDepthForParentLocked(parent)) return .{ .err = "nesting depth cap reached" };
         if (parent) |p| {
-            if (depth > p.def.max_depth) return .{ .err = "parent definition max_depth reached" };
             if (p.children.items.len >= @min(p.def.max_children, self.limits.max_children)) return .{ .err = "parent child cap reached" };
             if (def_in.permission.rank() > p.def.permission.rank()) return .{ .err = "child permission would expand parent capability" };
             for (def_in.tools) |t| {
@@ -740,6 +846,7 @@ pub const Manager = struct {
     fn claimRecordLocked(self: *Manager, rec: *Record) void {
         rec.status = .running;
         rec.owner_pid = @intCast(std.c.getpid());
+        rec.owner_start_ticks = if (procInfo(self.io, self.a, rec.owner_pid)) |pi| pi.ticks else 0;
         rec.updated = core.now();
         self.active_runs += 1;
         if (!rec.interactive) self.active_batch += 1;
@@ -1106,23 +1213,90 @@ pub const Manager = struct {
         self.cond.signal(self.io);
     }
 
+    fn pathInside(child: []const u8, parent: []const u8) bool {
+        if (child.len <= parent.len or !std.mem.startsWith(u8, child, parent)) return false;
+        return child[parent.len] == '/' and parent.len != 0;
+    }
+
+    fn workspaceRoot(self: *Manager) []const u8 {
+        return std.fs.path.join(self.a, &.{ self.state_dir, "workspaces" }) catch "";
+    }
+
+    fn managedWorkspacePath(self: *Manager, path: []const u8) bool {
+        if (path.len == 0) return false;
+        const root = self.workspaceRoot();
+        if (root.len == 0 or std.mem.eql(u8, path, root) or std.mem.eql(u8, path, self.workspace_base)) return false;
+        if (fsutil.exists(self.io, path)) {
+            const canon_root = fsutil.canonicalize(self.io, self.a, root);
+            const canon_path = fsutil.canonicalize(self.io, self.a, path);
+            return pathInside(canon_path, canon_root);
+        }
+        if (!pathInside(path, root)) return false;
+        const base = std.fs.path.basename(path);
+        return base.len != 0 and !std.mem.eql(u8, base, "..") and std.mem.indexOfScalar(u8, base, '/') == null;
+    }
+
     fn cleanupWorkspace(self: *Manager, rec: *Record) void {
         if (rec.keep_workspace or rec.binding.cleaned) return;
         switch (rec.binding.mode) {
             .shared_read_only => {
                 rec.binding.cleaned = true;
+                rec.binding.cleanup_error = null;
             },
             .isolated_copy => {
-                if (!std.mem.eql(u8, rec.binding.path, self.workspace_base)) fsutil.removeTree(self.io, rec.binding.path);
+                if (!rec.binding.managed or !self.managedWorkspacePath(rec.binding.path)) {
+                    // External/override directories and unknown paths are never deleted.
+                    rec.binding.cleaned = true;
+                    rec.binding.cleanup_error = null;
+                    return;
+                }
+                fsutil.removeTree(self.io, rec.binding.path);
                 if (!fsutil.exists(self.io, rec.binding.path)) {
                     rec.binding.cleaned = true;
+                    rec.binding.cleanup_error = null;
                 } else rec.binding.cleanup_error = "workspace directory still exists after cleanup";
             },
             .worktree => {
+                if (!rec.binding.managed or !self.managedWorkspacePath(rec.binding.path)) {
+                    rec.binding.cleaned = true;
+                    rec.binding.cleanup_error = null;
+                    return;
+                }
                 if (gitutil.worktreeRemove(self.io, self.a, self.workspace_base, rec.binding.path)) |m| {
                     rec.binding.cleanup_error = m;
-                } else rec.binding.cleaned = true;
+                } else if (fsutil.exists(self.io, rec.binding.path)) {
+                    rec.binding.cleanup_error = "worktree directory still exists after cleanup";
+                } else {
+                    rec.binding.cleaned = true;
+                    rec.binding.cleanup_error = null;
+                }
             },
+        }
+    }
+
+    fn reconcileInterruptedLocked(self: *Manager) void {
+        var list: std.ArrayList(*Record) = .empty;
+        defer list.deinit(self.a);
+        for (self.records.items) |r| list.append(self.a, r) catch {};
+        std.mem.sort(*Record, list.items, {}, struct {
+            fn lt(_: void, x: *Record, y: *Record) bool {
+                if (x.depth != y.depth) return x.depth > y.depth;
+                return std.mem.lessThan(u8, x.id, y.id);
+            }
+        }.lt);
+        for (list.items) |r| {
+            if (r.status != .interrupted or r.settled) continue;
+            r.settled = true;
+            r.updated = core.now();
+            if (r.parent_id) |pid| {
+                if (self.findLocked(pid)) |p| {
+                    p.children_reserved = budgetSub(p.children_reserved, r.grant);
+                    p.used = budgetAdd(p.used, r.used);
+                }
+            } else {
+                self.root_reserved = budgetSub(self.root_reserved, r.grant);
+                self.total_spent = budgetAdd(self.total_spent, r.used);
+            }
         }
     }
 
@@ -1229,6 +1403,7 @@ pub const Manager = struct {
         JS.putBool(self.a, &ws, "read_only", rec.binding.read_only) catch {};
         JS.putBool(self.a, &ws, "cleaned", rec.binding.cleaned) catch {};
         JS.putInt(self.a, &ws, "files_copied", @intCast(rec.binding.files_copied)) catch {};
+        JS.putBool(self.a, &ws, "managed", rec.binding.managed) catch {};
         if (rec.binding.cleanup_error) |m| JS.putStr(self.a, &ws, "cleanup_error", m) catch {};
         JS.put(self.a, &o, "workspace", ws) catch {};
         var kids = JS.arr(self.a);
@@ -1248,6 +1423,10 @@ pub const Manager = struct {
         JS.putBool(self.a, &o, "keep_workspace", rec.keep_workspace) catch {};
         JS.putBool(self.a, &o, "cancel_requested", rec.cancel_requested) catch {};
         JS.putBool(self.a, &o, "detached", rec.detached) catch {};
+        JS.putBool(self.a, &o, "settled", rec.settled) catch {};
+        JS.putInt(self.a, &o, "owner_start_ticks", @intCast(rec.owner_start_ticks)) catch {};
+        JS.putInt(self.a, &o, "resume_count", @intCast(rec.resume_count)) catch {};
+        JS.put(self.a, &o, "definition_config", definitionJ(self.a, rec.def) catch JS.obj()) catch {};
         return o;
     }
 
@@ -1297,6 +1476,9 @@ pub const Manager = struct {
         if (JS.get(doc, "records")) |rv| if (rv == .array) {
             for (rv.array.items) |item| {
                 const rec = recordFromJ(a, item) catch continue;
+                if (JS.get(item, "definition_config") == null) {
+                    if (mgr.registry.find(rec.def.name)) |d| rec.def = d;
+                }
                 mgr.records.append(mgr.a, rec) catch {};
                 if (rec.admit_seq > mgr.admit_seq) mgr.admit_seq = rec.admit_seq;
                 mgr.noteRootLocked(rec.root_id);
@@ -1308,12 +1490,16 @@ pub const Manager = struct {
                 if (!r.status.terminal()) {
                     r.status = .interrupted;
                     r.cancel_requested = true;
+                    r.settled = false;
                     r.updated = core.now();
                     recovered += 1;
                     mgr.emitLocked(r.id, r.parent_id, "agent_interrupted_recovery", JS.obj());
                 }
             }
-            if (recovered > 0) mgr.saveLocked() catch {};
+            if (recovered > 0) {
+                mgr.reconcileInterruptedLocked();
+                mgr.saveLocked() catch {};
+            }
         }
         return mgr;
     }
@@ -1329,11 +1515,338 @@ pub const Manager = struct {
                 JS.putStr(self.a, &x, "id", r.id) catch {};
                 JS.putStr(self.a, &x, "status", @tagName(r.status)) catch {};
                 JS.putStr(self.a, &x, "workspace", r.binding.path) catch {};
+                JS.putStr(self.a, &x, "workspace_mode", r.binding.mode.name()) catch {};
                 JS.putBool(self.a, &x, "workspace_exists", fsutil.exists(self.io, r.binding.path)) catch {};
+                JS.putBool(self.a, &x, "managed", r.binding.managed) catch {};
+                JS.putInt(self.a, &x, "owner_pid", r.owner_pid) catch {};
+                JS.putInt(self.a, &x, "owner_start_ticks", @intCast(r.owner_start_ticks)) catch {};
+                if (r.owner_start_ticks != 0) {
+                    const alive = processIdentityAlive(self.io, self.a, r.owner_pid, r.owner_start_ticks);
+                    JS.putBool(self.a, &x, "owner_process_alive", alive orelse false) catch {};
+                }
+                if (r.binding.cleanup_error) |m| JS.putStr(self.a, &x, "cleanup_error", m) catch {};
                 arr.array.append(x) catch {};
             }
         }
         JS.put(self.a, &o, "orphans", arr) catch {};
+        return o;
+    }
+
+    pub fn resumeWithPolicy(self: *Manager, id: []const u8, policy: ResumePolicy) union(enum) { ok: void, err: []const u8 } {
+        if (policy != .retry_interrupted) return .{ .err = "resume policy is never; an explicit trusted retry_interrupted policy is required" };
+        self.lock();
+        defer self.unlock();
+        const rec = self.findLocked(id) orelse return .{ .err = "agent not found" };
+        if (rec.status != .interrupted) return .{ .err = "only interrupted agents can be resumed" };
+        if (rec.parent_id != null) return .{ .err = "interrupted child agents are never auto-executed; spawn a new child explicitly" };
+        if (rec.settled) {
+            self.root_reserved = budgetAdd(self.root_reserved, rec.grant);
+            self.total_spent = budgetSub(self.total_spent, rec.used);
+        }
+        rec.settled = false;
+        rec.status = .admitted;
+        rec.cancel_requested = false;
+        rec.error_text = null;
+        rec.owner_pid = 0;
+        rec.owner_start_ticks = 0;
+        rec.ready_seq = self.nextSeqLocked();
+        rec.resume_count += 1;
+        rec.updated = core.now();
+        var data = JS.obj();
+        JS.putStr(self.a, &data, "policy", policy.name()) catch {};
+        JS.putInt(self.a, &data, "resume_count", @intCast(rec.resume_count)) catch {};
+        self.emitLocked(rec.id, rec.parent_id, "agent_resumed", data);
+        self.saveLocked() catch {};
+        self.cond.broadcast(self.io);
+        return .{ .ok = {} };
+    }
+
+    fn cleanupStaleProcessLocked(self: *Manager, rec: *Record, out: *J) bool {
+        if (rec.owner_pid <= 0 or rec.owner_pid == @as(i64, @intCast(std.c.getpid())) or rec.owner_start_ticks == 0) return false;
+        const info = procInfo(self.io, self.a, rec.owner_pid) orelse return false;
+        if (info.ticks != rec.owner_start_ticks) {
+            var p = JS.obj();
+            JS.putInt(self.a, &p, "pid", rec.owner_pid) catch {};
+            JS.putStr(self.a, &p, "action", "skipped_pid_identity_mismatch") catch {};
+            JS.putBool(self.a, &p, "killed", false) catch {};
+            JS.put(self.a, out, "process", p) catch {};
+            return true;
+        }
+        if (info.zombie) return false;
+        const pid: std.posix.pid_t = @intCast(rec.owner_pid);
+        var kill_err: ?[]const u8 = null;
+        std.posix.kill(-pid, .TERM) catch {
+            std.posix.kill(pid, .TERM) catch |e| {
+                kill_err = @errorName(e);
+            };
+        };
+        var alive = processIdentityAlive(self.io, self.a, rec.owner_pid, rec.owner_start_ticks) orelse false;
+        var spins: usize = 0;
+        while (alive and spins < 25) : (spins += 1) {
+            self.io.sleep(.fromMilliseconds(4), .awake) catch {};
+            alive = processIdentityAlive(self.io, self.a, rec.owner_pid, rec.owner_start_ticks) orelse false;
+        }
+        if (alive) {
+            std.posix.kill(-pid, .KILL) catch {
+                std.posix.kill(pid, .KILL) catch |e| {
+                    kill_err = @errorName(e);
+                };
+            };
+            spins = 0;
+            while (alive and spins < 10) : (spins += 1) {
+                self.io.sleep(.fromMilliseconds(4), .awake) catch {};
+                alive = processIdentityAlive(self.io, self.a, rec.owner_pid, rec.owner_start_ticks) orelse false;
+            }
+        }
+        var p = JS.obj();
+        JS.putInt(self.a, &p, "pid", rec.owner_pid) catch {};
+        JS.putStr(self.a, &p, "action", if (kill_err != null) "kill_failed" else "terminated") catch {};
+        JS.putBool(self.a, &p, "killed", !alive) catch {};
+        if (kill_err) |e| JS.putStr(self.a, &p, "error", e) catch {};
+        JS.put(self.a, out, "process", p) catch {};
+        return true;
+    }
+
+    pub fn cleanupOrphans(self: *Manager) J {
+        self.lock();
+        defer self.unlock();
+        var processed = JS.arr(self.a);
+        var failed = JS.arr(self.a);
+        var changed = false;
+        for (self.records.items) |r| {
+            if (r.status != .interrupted) continue;
+            var outcome = JS.obj();
+            var acted = false;
+            JS.putStr(self.a, &outcome, "id", r.id) catch {};
+            if (self.cleanupStaleProcessLocked(r, &outcome)) acted = true;
+            const existed = fsutil.exists(self.io, r.binding.path);
+            var ws = JS.obj();
+            JS.putStr(self.a, &ws, "path", r.binding.path) catch {};
+            JS.putStr(self.a, &ws, "mode", r.binding.mode.name()) catch {};
+            if (r.binding.cleaned) {
+                JS.putStr(self.a, &ws, "action", "already_cleaned") catch {};
+            } else if (r.keep_workspace) {
+                JS.putStr(self.a, &ws, "action", "preserved_keep_workspace") catch {};
+                acted = true;
+            } else if (r.binding.mode == .shared_read_only) {
+                self.cleanupWorkspace(r);
+                JS.putStr(self.a, &ws, "action", "shared_read_only") catch {};
+                acted = true;
+            } else if (!r.binding.managed or !self.managedWorkspacePath(r.binding.path)) {
+                JS.putStr(self.a, &ws, "action", "skipped_unmanaged_or_unsafe") catch {};
+                JS.putBool(self.a, &ws, "exists", existed) catch {};
+                var e = JS.obj();
+                JS.putStr(self.a, &e, "id", r.id) catch {};
+                JS.putStr(self.a, &e, "path", r.binding.path) catch {};
+                JS.putStr(self.a, &e, "error", "refusing to delete unmanaged or unknown workspace path") catch {};
+                failed.array.append(e) catch {};
+                acted = true;
+            } else {
+                self.cleanupWorkspace(r);
+                JS.putBool(self.a, &ws, "removed", existed and !fsutil.exists(self.io, r.binding.path)) catch {};
+                if (r.binding.cleanup_error) |m| {
+                    JS.putStr(self.a, &ws, "error", m) catch {};
+                    var e = JS.obj();
+                    JS.putStr(self.a, &e, "id", r.id) catch {};
+                    JS.putStr(self.a, &e, "path", r.binding.path) catch {};
+                    JS.putStr(self.a, &e, "error", m) catch {};
+                    failed.array.append(e) catch {};
+                } else JS.putStr(self.a, &ws, "action", "cleaned") catch {};
+                acted = true;
+                changed = true;
+            }
+            JS.put(self.a, &outcome, "workspace", ws) catch {};
+            if (acted) {
+                processed.array.append(outcome) catch {};
+                self.emitLocked(r.id, r.parent_id, "agent_orphan_cleanup", outcome);
+                if (changed) self.saveLocked() catch {};
+            }
+        }
+        // Report unknown workspace directories without touching them.
+        var unknown = JS.arr(self.a);
+        const root = self.workspaceRoot();
+        if (Io.Dir.cwd().openDir(self.io, root, .{ .iterate = true })) |d0| {
+            var d = d0;
+            defer d.close(self.io);
+            var it = d.iterate();
+            while (it.next(self.io) catch null) |e| {
+                if (e.kind != .directory) continue;
+                var known = false;
+                for (self.records.items) |r| if (std.mem.eql(u8, r.id, e.name)) {
+                    known = true;
+                };
+                if (!known) {
+                    var u = JS.obj();
+                    JS.putStr(self.a, &u, "name", self.a.dupe(u8, e.name) catch e.name) catch {};
+                    JS.putStr(self.a, &u, "path", std.fs.path.join(self.a, &.{ root, e.name }) catch "") catch {};
+                    JS.putStr(self.a, &u, "reason", "unknown directory; never deleted") catch {};
+                    unknown.array.append(u) catch {};
+                }
+            }
+        } else |_| {}
+        var report = JS.obj();
+        JS.putBool(self.a, &report, "ok", true) catch {};
+        JS.put(self.a, &report, "processed", processed) catch {};
+        JS.put(self.a, &report, "failed", failed) catch {};
+        JS.put(self.a, &report, "unknown_directories", unknown) catch {};
+        return report;
+    }
+
+    pub fn cleanupRecord(self: *Manager, id: []const u8) union(enum) { ok: J, err: []const u8 } {
+        self.lock();
+        defer self.unlock();
+        const rec = self.findLocked(id) orelse return .{ .err = "agent not found" };
+        if (!rec.status.terminal()) return .{ .err = "agent is still active; cancel it before cleanup" };
+        if (rec.keep_workspace) return .{ .err = "agent workspace is kept by policy" };
+        const existed = fsutil.exists(self.io, rec.binding.path);
+        self.cleanupWorkspace(rec);
+        var data = JS.obj();
+        JS.putStr(self.a, &data, "id", rec.id) catch {};
+        JS.putStr(self.a, &data, "path", rec.binding.path) catch {};
+        JS.putBool(self.a, &data, "removed", existed and !fsutil.exists(self.io, rec.binding.path)) catch {};
+        if (rec.binding.cleanup_error) |m| JS.putStr(self.a, &data, "error", m) catch {};
+        self.emitLocked(rec.id, rec.parent_id, "agent_cleanup", data);
+        self.saveLocked() catch {};
+        if (rec.binding.cleanup_error) |m| return .{ .err = m };
+        return .{ .ok = self.recordJLocked(rec) };
+    }
+
+    pub fn gc(self: *Manager, policy: GcPolicy) J {
+        self.lock();
+        defer self.unlock();
+        var removed = JS.arr(self.a);
+        var errors = JS.arr(self.a);
+        var skipped = JS.arr(self.a);
+        var unknown = JS.arr(self.a);
+        var total_freed: u64 = 0;
+        const now = core.now();
+        var total_ws: u64 = 0;
+        const root = self.workspaceRoot();
+        if (Io.Dir.cwd().openDir(self.io, root, .{ .iterate = true })) |d0| {
+            var d = d0;
+            defer d.close(self.io);
+            var it = d.iterate();
+            while (it.next(self.io) catch null) |e| {
+                if (e.kind != .directory) continue;
+                total_ws += treeBytes(self.io, self.a, std.fs.path.join(self.a, &.{ root, e.name }) catch continue, 0);
+            }
+        } else |_| {}
+        for (self.records.items) |r| {
+            if (!r.status.terminal()) {
+                var o = JS.obj();
+                JS.putStr(self.a, &o, "id", r.id) catch {};
+                JS.putStr(self.a, &o, "reason", "active") catch {};
+                skipped.array.append(o) catch {};
+                continue;
+            }
+            if (r.keep_workspace) {
+                var o = JS.obj();
+                JS.putStr(self.a, &o, "id", r.id) catch {};
+                JS.putStr(self.a, &o, "reason", "keep_workspace") catch {};
+                skipped.array.append(o) catch {};
+                continue;
+            }
+            if (r.binding.cleaned) continue;
+            var newer: usize = 0;
+            for (self.records.items) |other| {
+                if (other.updated > r.updated or (other.updated == r.updated and std.mem.lessThan(u8, other.id, r.id))) newer += 1;
+            }
+            if (newer < policy.keep_latest) {
+                var o = JS.obj();
+                JS.putStr(self.a, &o, "id", r.id) catch {};
+                JS.putStr(self.a, &o, "reason", "within keep_latest") catch {};
+                skipped.array.append(o) catch {};
+                continue;
+            }
+            const age_days = (now - r.updated) / 86400.0;
+            if (policy.retain_days > 0 and age_days < policy.retain_days and total_ws <= policy.max_bytes) {
+                var o = JS.obj();
+                JS.putStr(self.a, &o, "id", r.id) catch {};
+                JS.putStr(self.a, &o, "reason", "within retention window") catch {};
+                skipped.array.append(o) catch {};
+                continue;
+            }
+            if (r.binding.mode == .shared_read_only) {
+                if (!policy.dry_run) {
+                    self.cleanupWorkspace(r);
+                    self.saveLocked() catch {};
+                }
+                continue;
+            }
+            if (!r.binding.managed or !self.managedWorkspacePath(r.binding.path)) {
+                var o = JS.obj();
+                JS.putStr(self.a, &o, "id", r.id) catch {};
+                JS.putStr(self.a, &o, "path", r.binding.path) catch {};
+                JS.putStr(self.a, &o, "reason", "unmanaged or unknown path; never deleted") catch {};
+                skipped.array.append(o) catch {};
+                continue;
+            }
+            const existed = fsutil.exists(self.io, r.binding.path);
+            const bytes = if (existed) treeBytes(self.io, self.a, r.binding.path, 0) else 0;
+            if (policy.dry_run) {
+                if (!existed) continue;
+            } else {
+                self.cleanupWorkspace(r);
+                if (r.binding.cleanup_error) |m| {
+                    var e = JS.obj();
+                    JS.putStr(self.a, &e, "id", r.id) catch {};
+                    JS.putStr(self.a, &e, "path", r.binding.path) catch {};
+                    JS.putStr(self.a, &e, "error", m) catch {};
+                    errors.array.append(e) catch {};
+                    continue;
+                }
+                var data = JS.obj();
+                JS.putStr(self.a, &data, "id", r.id) catch {};
+                JS.putStr(self.a, &data, "path", r.binding.path) catch {};
+                JS.putStr(self.a, &data, "mode", r.binding.mode.name()) catch {};
+                JS.putBool(self.a, &data, "removed", existed and !fsutil.exists(self.io, r.binding.path)) catch {};
+                self.emitLocked(r.id, r.parent_id, "agent_gc", data);
+                self.saveLocked() catch {};
+            }
+            total_freed += bytes;
+            total_ws -|= bytes;
+            var o = JS.obj();
+            JS.putStr(self.a, &o, "id", r.id) catch {};
+            JS.putStr(self.a, &o, "path", r.binding.path) catch {};
+            JS.putStr(self.a, &o, "mode", r.binding.mode.name()) catch {};
+            JS.putInt(self.a, &o, "bytes", @intCast(bytes)) catch {};
+            removed.array.append(o) catch {};
+        }
+        // Never delete unknown workspace directories; report them.
+        if (Io.Dir.cwd().openDir(self.io, root, .{ .iterate = true })) |d0| {
+            var d = d0;
+            defer d.close(self.io);
+            var it = d.iterate();
+            while (it.next(self.io) catch null) |e| {
+                if (e.kind != .directory) continue;
+                var known = false;
+                for (self.records.items) |r| if (std.mem.eql(u8, r.id, e.name)) {
+                    known = true;
+                };
+                if (!known) {
+                    var u = JS.obj();
+                    JS.putStr(self.a, &u, "name", self.a.dupe(u8, e.name) catch e.name) catch {};
+                    JS.putStr(self.a, &u, "path", std.fs.path.join(self.a, &.{ root, e.name }) catch "") catch {};
+                    JS.putStr(self.a, &u, "reason", "unknown directory; never deleted") catch {};
+                    unknown.array.append(u) catch {};
+                }
+            }
+        } else |_| {}
+        var o = JS.obj();
+        JS.putBool(self.a, &o, "ok", true) catch {};
+        JS.putBool(self.a, &o, "dry_run", policy.dry_run) catch {};
+        JS.put(self.a, &o, "removed", removed) catch {};
+        JS.put(self.a, &o, "skipped", skipped) catch {};
+        JS.put(self.a, &o, "unknown_directories", unknown) catch {};
+        JS.put(self.a, &o, "errors", errors) catch {};
+        JS.putInt(self.a, &o, "bytes_freed", @intCast(total_freed)) catch {};
+        JS.putInt(self.a, &o, "bytes_remaining", @intCast(total_ws)) catch {};
+        var preserved = JS.arr(self.a);
+        for ([_][]const u8{ "agents.json", "events.jsonl", "artifacts" }) |n| {
+            const p = std.fs.path.join(self.a, &.{ self.state_dir, n }) catch continue;
+            if (fsutil.exists(self.io, p)) preserved.array.append(JS.str(p)) catch {};
+        }
+        JS.put(self.a, &o, "preserved", preserved) catch {};
         return o;
     }
 
@@ -1345,6 +1858,23 @@ pub const Manager = struct {
         return arr;
     }
 };
+
+fn definitionJ(a: Allocator, d: Definition) !J {
+    var o = JS.obj();
+    try JS.putStr(a, &o, "instructions", d.instructions);
+    try JS.putStr(a, &o, "model", d.model);
+    var tools = JS.arr(a);
+    for (d.tools) |t| try tools.array.append(JS.str(t));
+    try JS.put(a, &o, "tools", tools);
+    try JS.putStr(a, &o, "permission", d.permission.name());
+    try JS.putStr(a, &o, "workspace_mode", d.workspace_mode.name());
+    try JS.put(a, &o, "budget", try budgetJ(a, d.budget));
+    try JS.putInt(a, &o, "max_depth", @intCast(d.max_depth));
+    try JS.putInt(a, &o, "max_children", @intCast(d.max_children));
+    try JS.putBool(a, &o, "allow_spawn", d.allow_spawn);
+    if (d.permissions != .null) try JS.put(a, &o, "permissions", d.permissions);
+    return o;
+}
 
 fn budgetJ(a: Allocator, b: Budget) !J {
     var o = JS.obj();
@@ -1363,7 +1893,10 @@ fn recordFromJ(a: Allocator, v: J) !*Record {
     if (v != .object) return error.InvalidState;
     const rec = try a.create(Record);
     const def_name = JS.string(v, "definition") orelse "default";
-    const def = Definition{ .name = try a.dupe(u8, def_name) };
+    var def = Definition{ .name = try a.dupe(u8, def_name) };
+    if (JS.get(v, "definition_config")) |dv| {
+        if (dv == .object) def = parseDefinition(a, def_name, Definition{}, dv) catch def;
+    }
     const id = try a.dupe(u8, JS.string(v, "id") orelse "");
     var binding = Binding{
         .path = try a.dupe(u8, JS.strOf(JS.getPath(v, &.{ "workspace", "path" }) orelse .null) orelse ""),
@@ -1372,6 +1905,7 @@ fn recordFromJ(a: Allocator, v: J) !*Record {
         .read_only = JS.truthy(JS.getPath(v, &.{ "workspace", "read_only" }) orelse .null),
         .cleaned = JS.truthy(JS.getPath(v, &.{ "workspace", "cleaned" }) orelse .null),
         .files_copied = @intCast(@max(0, JS.intField(JS.getPath(v, &.{ "workspace", "files_copied" }) orelse .null, ""))),
+        .managed = JS.truthy(JS.getPath(v, &.{ "workspace", "managed" }) orelse .null),
     };
     if (JS.getPath(v, &.{ "workspace", "cleanup_error" })) |e| {
         if (JS.strOf(e)) |s| binding.cleanup_error = try a.dupe(u8, s);
@@ -1400,6 +1934,9 @@ fn recordFromJ(a: Allocator, v: J) !*Record {
         .interactive = JS.truthy(JS.get(v, "interactive") orelse .null),
         .admit_seq = @intCast(@max(0, JS.intField(v, "admit_seq"))),
         .ready_seq = @intCast(@max(0, JS.intField(v, "ready_seq"))),
+        .settled = JS.truthy(JS.get(v, "settled") orelse .null),
+        .owner_start_ticks = @intCast(@max(0, JS.intField(v, "owner_start_ticks"))),
+        .resume_count = @intCast(@max(0, JS.intField(v, "resume_count"))),
     };
     if (JS.get(v, "children")) |cv| if (cv == .array) for (cv.array.items) |x| if (JS.strOf(x)) |s| try rec.children.append(a, try a.dupe(u8, s));
     if (JS.get(v, "inbox")) |mv| if (mv == .array) for (mv.array.items) |m| {
@@ -1472,7 +2009,7 @@ fn realRun(ctx: *anyopaque, mgr: *Manager, id: []const u8) ExecResult {
     JS.putInt(mgr.a, &overrides, "max_turns", def.budget.turns) catch {};
     if (def.budget.cost_usd > 0) JS.putFloat(mgr.a, &overrides, "max_cost_usd", def.budget.cost_usd) catch {};
     if (rec.binding.read_only) JS.putStr(mgr.a, &overrides, "sandbox_profile", "read_only") catch {};
-    JS.putBool(mgr.a, &overrides, "allow_spawn_agent", def.allow_spawn and rec.depth < @min(def.max_depth, mgr.limits.max_depth)) catch {};
+    JS.putBool(mgr.a, &overrides, "allow_spawn_agent", def.allow_spawn and rec.depth < mgr.maxChildDepth(id)) catch {};
     if (mgr.limits.tool_limit > 0) JS.putInt(mgr.a, &overrides, "parallel_read_limit", @intCast(@min(mgr.limits.tool_limit, 8))) catch {};
     const created = session.create(mgr.io, mgr.a, rec.binding.path, false, overrides, false) catch |e| return .{ .outcome = .failed, .error_text = std.fmt.allocPrint(mgr.a, "cannot create child session: {s}", .{@errorName(e)}) catch "session error" };
     const sdir = switch (created) {
@@ -1974,8 +2511,8 @@ test "agent scheduler fairness across roots and reserved interactive capacity un
     const parent_def = Definition{
         .name = "parent",
         .tools = &READ_TOOLS,
-        .permission = .read_only,
-        .workspace_mode = .shared_read_only,
+        .permission = .workspace_write,
+        .workspace_mode = .isolated_copy,
         .allow_spawn = true,
         .max_depth = 2,
         .max_children = 2,
@@ -2119,4 +2656,260 @@ test "agent scheduler fairness across roots and reserved interactive capacity un
         if (r.status == .completed) completed += 1;
     }
     try std.testing.expectEqual(@as(usize, 65), completed);
+}
+
+test "agent resume policy, recovery reservation reconciliation and orphan cleanup audit" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "/tmp/tokencode-agents-resume-base";
+    const state = "/tmp/tokencode-agents-resume-state";
+    fsutil.removeTree(io, base);
+    fsutil.removeTree(io, state);
+    fsutil.makePath(io, base);
+    defer fsutil.removeTree(io, base);
+    defer fsutil.removeTree(io, state);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ base, "f.txt" }) catch "", "x\n", null);
+    const reg = try DefinitionRegistry.builtin(a);
+    var mgr = try Manager.init(io, a, state, base, reg, .{}, .{ .tokens = 10_000, .cost_usd = 10, .turns = 100, .tools = 1000 });
+    const parent_def = Definition{
+        .name = "parent",
+        .tools = &READ_TOOLS,
+        .permission = .workspace_write,
+        .workspace_mode = .isolated_copy,
+        .allow_spawn = true,
+        .max_depth = 2,
+        .max_children = 2,
+        .budget = .{ .tokens = 100, .cost_usd = 1.0, .turns = 4, .tools = 20 },
+    };
+    const child_def = Definition{
+        .name = "child",
+        .tools = &READ_TOOLS,
+        .permission = .workspace_write,
+        .workspace_mode = .isolated_copy,
+        .budget = .{ .tokens = 40, .cost_usd = 0.4, .turns = 2, .tools = 8 },
+    };
+    const root_id = switch (mgr.spawnCustom(null, parent_def, "root", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const child_id = switch (mgr.spawnCustom(root_id, child_def, "child", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    try mgr.save();
+    // Recovery marks interrupted and settles reservations without executing anything.
+    var mgr2 = try Manager.load(io, a, state, base, reg, .{}, .{ .tokens = 10_000, .cost_usd = 10, .turns = 100, .tools = 1000 });
+    const r2 = mgr2.find(root_id).?;
+    const c2 = mgr2.find(child_id).?;
+    try std.testing.expectEqual(Status.interrupted, r2.status);
+    try std.testing.expectEqual(Status.interrupted, c2.status);
+    try std.testing.expect(r2.settled and c2.settled);
+    try std.testing.expectEqual(@as(i64, 0), mgr2.root_reserved.tokens);
+    try std.testing.expectEqual(@as(i64, 0), r2.children_reserved.tokens);
+    var fc = FakeCtx{};
+    const ex = Executor{ .ctx = @ptrCast(&fc), .run = fakeRun };
+    try std.testing.expectEqual(@as(usize, 0), mgr2.drain(ex, 20));
+    switch (mgr2.resumeWithPolicy(root_id, .never)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "policy is never") != null),
+    }
+    // Interrupted children are never auto-executed.
+    switch (mgr2.resumeWithPolicy(child_id, .retry_interrupted)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "never auto-executed") != null),
+    }
+    // Orphan cleanup removes managed workspaces and records an audit event.
+    const cleanup = mgr2.cleanupOrphans();
+    try std.testing.expect(JS.get(cleanup, "processed").?.array.items.len >= 2);
+    try std.testing.expect(JS.get(cleanup, "failed").?.array.items.len == 0);
+    try std.testing.expect(r2.binding.cleaned and c2.binding.cleaned);
+    try std.testing.expect(!fsutil.exists(io, r2.binding.path));
+    try std.testing.expect(!fsutil.exists(io, c2.binding.path));
+    // Explicit root resume is allowed after cleanup; interrupted child stays terminal.
+    switch (mgr2.resumeWithPolicy(root_id, .retry_interrupted)) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expectEqual(Status.admitted, r2.status);
+    try std.testing.expectEqual(@as(usize, 1), r2.resume_count);
+    try std.testing.expectEqual(Status.interrupted, c2.status);
+    try std.testing.expectEqual(@as(usize, 1), mgr2.drain(ex, 20)); // only resumed root may execute
+    try std.testing.expectEqual(Status.completed, r2.status);
+    try std.testing.expectEqual(Status.interrupted, c2.status);
+    // Stale owner process identity is cleaned up and reported.
+    var child_proc = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "30" },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+        .pgid = 0,
+    });
+    const proc_pid: i64 = @intCast(child_proc.id.?);
+    defer if (child_proc.id != null) {
+        std.posix.kill(child_proc.id.?, .KILL) catch {};
+        _ = child_proc.wait(io) catch {};
+    };
+    const pi = procInfo(io, a, proc_pid) orelse return error.TestUnexpectedResult;
+    c2.owner_pid = proc_pid;
+    c2.owner_start_ticks = pi.ticks;
+    c2.updated = core.now();
+    const cleanup2 = mgr2.cleanupOrphans();
+    var killed = false;
+    for (JS.get(cleanup2, "processed").?.array.items) |item| {
+        if (JS.string(item, "id")) |id_s| if (std.mem.eql(u8, id_s, child_id)) {
+            if (JS.get(item, "process")) |pr| killed = JS.truthy(JS.get(pr, "killed") orelse .null);
+        };
+    }
+    try std.testing.expect(killed);
+    const term = try child_proc.wait(io);
+    child_proc.id = null;
+    try std.testing.expect(term != .exited or term.exited != 0);
+    const events = fsutil.readFileNoLimit(io, a, std.fs.path.join(a, &.{ state, "events.jsonl" }) catch "") orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, events, "agent_orphan_cleanup") != null);
+    try std.testing.expect(std.mem.indexOf(u8, events, "agent_resumed") != null);
+}
+
+test "manager Git worktree binding, inherited depth/tool caps and persisted definitions" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo = "/tmp/tokencode-agents-wt-repo";
+    const state = "/tmp/tokencode-agents-wt-state";
+    fsutil.removeTree(io, repo);
+    fsutil.removeTree(io, state);
+    fsutil.makePath(io, repo);
+    defer fsutil.removeTree(io, repo);
+    defer fsutil.removeTree(io, state);
+    _ = gitutil.ok(io, a, repo, &.{ "init", "-q" }, 4096);
+    _ = gitutil.ok(io, a, repo, &.{ "config", "user.name", "Test" }, 4096);
+    _ = gitutil.ok(io, a, repo, &.{ "config", "user.email", "test@localhost" }, 4096);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ repo, "README.md" }) catch "", "base\n", null);
+    _ = gitutil.ok(io, a, repo, &.{ "add", "README.md" }, 4096);
+    _ = gitutil.ok(io, a, repo, &.{ "commit", "-q", "-m", "base" }, 65536);
+    const reg = try DefinitionRegistry.builtin(a);
+    var mgr = try Manager.init(io, a, state, repo, reg, .{ .max_agents = 8, .max_depth = 4, .max_children = 4 }, .{ .tokens = 100_000, .cost_usd = 10, .turns = 100, .tools = 1000 });
+    const parent_def = Definition{
+        .name = "root",
+        .tools = &[_][]const u8{ "read", "spawn_agent" },
+        .permission = .workspace_write,
+        .workspace_mode = .worktree,
+        .allow_spawn = true,
+        .max_depth = 1,
+        .max_children = 2,
+        .budget = .{ .tokens = 1000, .cost_usd = 1, .turns = 10, .tools = 20 },
+    };
+    const root_id = switch (mgr.spawnCustom(null, parent_def, "root", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const root = mgr.find(root_id).?;
+    try std.testing.expectEqual(WorkspaceMode.worktree, root.binding.mode);
+    try std.testing.expect(root.binding.managed);
+    try std.testing.expect(fsutil.exists(io, root.binding.path));
+    try std.testing.expect(fsutil.exists(io, std.fs.path.join(a, &.{ root.binding.path, ".git" }) catch ""));
+    // Tool escalation is rejected.
+    switch (mgr.spawnCustom(root_id, Definition{ .name = "badtool", .tools = &[_][]const u8{"write"}, .permission = .workspace_write, .workspace_mode = .worktree }, "bad", .{})) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "expand parent capability") != null),
+    }
+    // A child at the inherited depth cap can be created but cannot spawn grandchildren even if its own def allows it.
+    const child_def = Definition{
+        .name = "child",
+        .tools = &[_][]const u8{ "read", "spawn_agent" },
+        .permission = .workspace_write,
+        .workspace_mode = .worktree,
+        .allow_spawn = true,
+        .max_depth = 5,
+        .max_children = 2,
+        .budget = .{ .tokens = 100, .cost_usd = 0.1, .turns = 2, .tools = 5 },
+    };
+    const child_id = switch (mgr.spawnCustom(root_id, child_def, "child", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const child = mgr.find(child_id).?;
+    try std.testing.expectEqual(WorkspaceMode.worktree, child.binding.mode);
+    try std.testing.expect(fsutil.exists(io, child.binding.path));
+    switch (mgr.spawnCustom(child_id, Definition{ .name = "grand", .tools = &[_][]const u8{"read"}, .permission = .workspace_write, .workspace_mode = .worktree, .budget = .{ .tokens = 10, .cost_usd = 0.1, .turns = 1, .tools = 1 } }, "grand", .{})) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "depth cap") != null),
+    }
+    // Persisted definition config and managed flag survive a manager reopen.
+    try mgr.save();
+    var reopened = try Manager.open(io, a, state, repo, reg, .{ .max_agents = 8, .max_depth = 4, .max_children = 4 }, .{ .tokens = 100_000, .cost_usd = 10, .turns = 100, .tools = 1000 }, false);
+    const rr = reopened.find(root_id).?;
+    try std.testing.expectEqual(WorkspaceMode.worktree, rr.binding.mode);
+    try std.testing.expect(rr.binding.managed);
+    try std.testing.expect(rr.def.allow_spawn);
+    try std.testing.expectEqual(@as(usize, 1), rr.def.max_depth);
+    try std.testing.expectEqual(@as(usize, 2), rr.def.tools.len);
+    // Cancellation cascades and removes managed worktrees.
+    _ = reopened.cancel(root_id);
+    try std.testing.expect(rr.binding.cleaned);
+    try std.testing.expect(child.binding.cleaned or reopened.find(child_id).?.binding.cleaned);
+    try std.testing.expect(!fsutil.exists(io, root.binding.path));
+    try std.testing.expect(!fsutil.exists(io, child.binding.path));
+    const wt_out = switch (gitutil.ok(io, a, repo, &.{ "worktree", "list", "--porcelain" }, 65536)) {
+        .ok => |s| s,
+        .err => "",
+    };
+    try std.testing.expect(std.mem.count(u8, wt_out, "worktree ") == 1);
+}
+
+test "agent GC cleans managed terminal workspaces while preserving audit and unknown directories" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "/tmp/tokencode-agents-gc-base";
+    const state = "/tmp/tokencode-agents-gc-state";
+    fsutil.removeTree(io, base);
+    fsutil.removeTree(io, state);
+    fsutil.makePath(io, base);
+    defer fsutil.removeTree(io, base);
+    defer fsutil.removeTree(io, state);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ base, "f.txt" }) catch "", "x\n", null);
+    const reg = try DefinitionRegistry.builtin(a);
+    var mgr = try Manager.init(io, a, state, base, reg, .{}, .{ .tokens = 1000, .cost_usd = 1, .turns = 10, .tools = 20 });
+    const id = switch (mgr.spawnCustom(null, Definition{ .name = "g", .workspace_mode = .isolated_copy, .budget = .{ .tokens = 100, .cost_usd = 0.1, .turns = 2, .tools = 5 } }, "gc", .{})) {
+        .ok => |x| x,
+        .err => return error.TestUnexpectedResult,
+    };
+    const rec = mgr.find(id).?;
+    // Simulate a terminal record whose managed workspace was left behind.
+    rec.status = .completed;
+    rec.settled = true;
+    rec.keep_workspace = false;
+    rec.binding.cleaned = false;
+    rec.updated = core.now() - 100.0 * 86400.0;
+    fsutil.makePath(io, rec.binding.path);
+    const leftover = std.fs.path.join(a, &.{ rec.binding.path, "leftover.txt" }) catch "";
+    try fsutil.writeFile(io, a, leftover, "leftover\n", 0o600);
+    try mgr.save();
+    const ws_root = std.fs.path.join(a, &.{ state, "workspaces" }) catch "";
+    const unknown_dir = std.fs.path.join(a, &.{ ws_root, "unknown-agent-dir" }) catch "";
+    fsutil.makePath(io, unknown_dir);
+    const unknown_file = std.fs.path.join(a, &.{ unknown_dir, "precious.txt" }) catch "";
+    try fsutil.writeFile(io, a, unknown_file, "keep\n", 0o600);
+    const dry_policy = GcPolicy{ .retain_days = 1.0, .keep_latest = 0, .max_bytes = 1024 * 1024 * 1024, .dry_run = true };
+    const dry = mgr.gc(dry_policy);
+    try std.testing.expect(JS.truthy(JS.get(dry, "dry_run").?));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(dry, "removed").?.array.items.len);
+    try std.testing.expect(fsutil.exists(io, leftover));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(dry, "unknown_directories").?.array.items.len);
+    var real_policy = dry_policy;
+    real_policy.dry_run = false;
+    const rep = mgr.gc(real_policy);
+    try std.testing.expect(JS.intField(rep, "bytes_freed") > 0);
+    try std.testing.expect(!fsutil.exists(io, rec.binding.path));
+    try std.testing.expect(fsutil.exists(io, unknown_file));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(rep, "unknown_directories").?.array.items.len);
+    const agents_json = fsutil.readFileNoLimit(io, a, std.fs.path.join(a, &.{ state, "agents.json" }) catch "") orelse "";
+    const events = fsutil.readFileNoLimit(io, a, std.fs.path.join(a, &.{ state, "events.jsonl" }) catch "") orelse "";
+    try std.testing.expect(agents_json.len > 0);
+    try std.testing.expect(std.mem.indexOf(u8, events, "agent_gc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, events, id) != null);
 }

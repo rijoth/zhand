@@ -63,11 +63,14 @@ pub fn runRace(io: Io, a: Allocator, args: []const []const u8) i32 {
     if (!requireFeature(io, a, st, .race, "race")) return 2;
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         out(io,
-            \\usage: tokencode race start --task TEXT [--repo DIR] [--racers N] [--validation CMD]... [--judge-model M] [--json]
+            \\usage: tokencode race start --task TEXT [--repo DIR] [--racers N] [--validation CMD]... [--judge-model M]
+            \\                            [--judges N] [--tie-policy needs_human|highest_confidence|lowest_label]
+            \\                            [--judge-agreement 0.67] [--objective-weight 0] [--json]
             \\       tokencode race status ID [--json] | list [--json]
             \\       tokencode race apply ID --yes | cancel ID | cleanup ID | recover
-            \\Experimental Phase 9: each racer runs in an isolated Git worktree, is validated, and judged blind.
-            \\The target repository is modified only by an explicit `race apply ID --yes`.
+            \\       tokencode race gc [--dry-run] [--days N] [--keep N] [--max-bytes N] [--json]
+            \\Experimental Phase 9: each racer runs in an isolated Git worktree (or bounded copy for non-Git folders),
+            \\is validated, and judged blind. The target is modified only by an explicit `race apply ID --yes`.
             \\
         );
         return 0;
@@ -82,6 +85,10 @@ pub fn runRace(io: Io, a: Allocator, args: []const []const u8) i32 {
         var rubric: []const u8 = "";
         var keep = false;
         var as_json = false;
+        var judge_count: usize = 1;
+        var tie_policy: race.TiePolicy = .needs_human;
+        var judge_agreement: f64 = 0.67;
+        var objective_weight: f64 = 0.0;
         var checks: std.ArrayList(race.Check) = .empty;
         var i: usize = 1;
         while (i < args.len) : (i += 1) {
@@ -100,6 +107,22 @@ pub fn runRace(io: Io, a: Allocator, args: []const []const u8) i32 {
                 const name = std.fmt.allocPrint(a, "check-{d}", .{checks.items.len + 1}) catch "check";
                 checks.append(a, .{ .name = name, .command = cmd, .required = true, .timeout_s = 60.0 }) catch {};
             }
+            if (std.mem.eql(u8, arg, "--judges")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "race start: --judges needs a number");
+                judge_count = std.fmt.parseInt(usize, v, 10) catch return usageErr(io, a, "race start: --judges must be an integer");
+            }
+            if (std.mem.eql(u8, arg, "--tie-policy")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "race start: --tie-policy needs a value");
+                tie_policy = race.TiePolicy.parse(v) orelse return usageErr(io, a, "race start: --tie-policy must be needs_human, highest_confidence or lowest_label");
+            }
+            if (std.mem.eql(u8, arg, "--judge-agreement")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "race start: --judge-agreement needs a number");
+                judge_agreement = std.fmt.parseFloat(f64, v) catch return usageErr(io, a, "race start: --judge-agreement must be a number");
+            }
+            if (std.mem.eql(u8, arg, "--objective-weight")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "race start: --objective-weight needs a number");
+                objective_weight = std.fmt.parseFloat(f64, v) catch return usageErr(io, a, "race start: --objective-weight must be a number");
+            }
             if (std.mem.eql(u8, arg, "--keep-worktrees")) keep = true;
             if (std.mem.eql(u8, arg, "--json")) as_json = true;
         }
@@ -112,6 +135,10 @@ pub fn runRace(io: Io, a: Allocator, args: []const []const u8) i32 {
             .rubric = if (rubric.len != 0) rubric else "Prefer the correct, complete, minimal patch that satisfies the task and passes objective checks.",
             .validation = checks.items,
             .keep_worktrees = keep,
+            .judge_count = judge_count,
+            .tie_policy = tie_policy,
+            .judge_agreement = judge_agreement,
+            .objective_weight = objective_weight,
         };
         const backend = race.realBackend(io, a, st);
         switch (race.start(io, a, req, backend)) {
@@ -186,6 +213,35 @@ pub fn runRace(io: Io, a: Allocator, args: []const []const u8) i32 {
         switch (race.cleanup(io, a, id)) {
             .ok => |v| {
                 printRaceResult(io, a, v, false);
+                return 0;
+            },
+            .err => |m| return fail(io, a, m),
+        }
+    }
+    if (std.mem.eql(u8, sub, "gc")) {
+        var policy = race.GcPolicy{};
+        var as_json = false;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--dry-run")) policy.dry_run = true;
+            if (std.mem.eql(u8, args[i], "--json")) as_json = true;
+            if (std.mem.eql(u8, args[i], "--days")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "race gc: --days needs a number");
+                policy.retain_days = std.fmt.parseFloat(f64, v) catch return usageErr(io, a, "race gc: --days must be a number");
+                if (policy.retain_days < 0 or !std.math.isFinite(policy.retain_days)) return usageErr(io, a, "race gc: --days must be finite and non-negative");
+            }
+            if (std.mem.eql(u8, args[i], "--keep")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "race gc: --keep needs a number");
+                policy.keep_latest = std.fmt.parseInt(usize, v, 10) catch return usageErr(io, a, "race gc: --keep must be an integer");
+            }
+            if (std.mem.eql(u8, args[i], "--max-bytes")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "race gc: --max-bytes needs a number");
+                policy.max_bytes = std.fmt.parseInt(u64, v, 10) catch return usageErr(io, a, "race gc: --max-bytes must be an integer");
+            }
+        }
+        switch (race.gc(io, a, policy)) {
+            .ok => |v| {
+                if (as_json) println(io, a, "{s}", .{JS.unicode(a, v) catch "{}"}) else println(io, a, "race gc: pruned {d}, bytes_freed={d}, unknown_directories={d}, dry_run={s}", .{ if (JS.get(v, "pruned")) |x| x.array.items.len else 0, JS.intField(v, "bytes_freed"), if (JS.get(v, "unknown_directories")) |x| x.array.items.len else 0, if (JS.truthy(JS.get(v, "dry_run") orelse .null)) "true" else "false" });
                 return 0;
             },
             .err => |m| return fail(io, a, m),
@@ -386,6 +442,9 @@ pub fn runAgents(io: Io, a: Allocator, args: []const []const u8) i32 {
             \\usage: tokencode agents list [--json]
             \\       tokencode agents spawn --definition NAME --task TEXT [--cwd DIR] [--keep-workspace] [--budget TOKENS]
             \\       tokencode agents run ID | status ID | cancel ID | recover
+            \\       tokencode agents resume ID --policy retry-interrupted
+            \\       tokencode agents cleanup [ID | --orphans] [--json]
+            \\       tokencode agents gc [--dry-run] [--days N] [--keep N] [--max-bytes N] [--json]
             \\Experimental Phase 8/10: bounded logical agents with isolated workspaces and budgets.
             \\
         );
@@ -439,6 +498,73 @@ pub fn runAgents(io: Io, a: Allocator, args: []const []const u8) i32 {
             },
             .err => |m| return fail(io, a, m),
         }
+    }
+    if (std.mem.eql(u8, sub, "resume")) {
+        if (args.len < 2) return usageErr(io, a, "agents resume needs an id");
+        var policy: agents.ResumePolicy = .never;
+        var i: usize = 2;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--policy")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "agents resume: --policy needs a value");
+                policy = agents.ResumePolicy.parse(v) orelse return usageErr(io, a, "agents resume: --policy must be never or retry_interrupted");
+            }
+        }
+        switch (mgr.resumeWithPolicy(args[1], policy)) {
+            .ok => {},
+            .err => |m| return fail(io, a, m),
+        }
+        mgr.save() catch {};
+        const rec = mgr.find(args[1]) orelse return fail(io, a, "agent not found");
+        println(io, a, "{s}", .{JS.unicode(a, mgr.recordJ(rec)) catch "{}"});
+        return 0;
+    }
+    if (std.mem.eql(u8, sub, "cleanup")) {
+        var as_json = false;
+        var orphans = false;
+        var id: ?[]const u8 = null;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--json")) as_json = true;
+            if (std.mem.eql(u8, args[i], "--orphans")) orphans = true;
+            if (!std.mem.startsWith(u8, args[i], "--")) id = args[i];
+        }
+        if (orphans or id == null) {
+            const rep = mgr.cleanupOrphans();
+            println(io, a, "{s}", .{JS.unicode(a, rep) catch "{}"});
+            return 0;
+        }
+        switch (mgr.cleanupRecord(id.?)) {
+            .ok => |rec| {
+                if (as_json) println(io, a, "{s}", .{JS.unicode(a, rec) catch "{}"}) else println(io, a, "agent {s}: workspace cleaned", .{id.?});
+                return 0;
+            },
+            .err => |m| return fail(io, a, m),
+        }
+    }
+    if (std.mem.eql(u8, sub, "gc")) {
+        var policy = agents.GcPolicy{};
+        var as_json = false;
+        var i: usize = 1;
+        while (i < args.len) : (i += 1) {
+            if (std.mem.eql(u8, args[i], "--dry-run")) policy.dry_run = true;
+            if (std.mem.eql(u8, args[i], "--json")) as_json = true;
+            if (std.mem.eql(u8, args[i], "--days")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "agents gc: --days needs a number");
+                policy.retain_days = std.fmt.parseFloat(f64, v) catch return usageErr(io, a, "agents gc: --days must be a number");
+                if (policy.retain_days < 0 or !std.math.isFinite(policy.retain_days)) return usageErr(io, a, "agents gc: --days must be finite and non-negative");
+            }
+            if (std.mem.eql(u8, args[i], "--keep")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "agents gc: --keep needs a number");
+                policy.keep_latest = std.fmt.parseInt(usize, v, 10) catch return usageErr(io, a, "agents gc: --keep must be an integer");
+            }
+            if (std.mem.eql(u8, args[i], "--max-bytes")) {
+                const v = nextArg(args, &i) orelse return usageErr(io, a, "agents gc: --max-bytes needs a number");
+                policy.max_bytes = std.fmt.parseInt(u64, v, 10) catch return usageErr(io, a, "agents gc: --max-bytes must be an integer");
+            }
+        }
+        const rep = mgr.gc(policy);
+        if (as_json) println(io, a, "{s}", .{JS.unicode(a, rep) catch "{}"}) else println(io, a, "agents gc: removed={d}, bytes_freed={d}, unknown_directories={d}, dry_run={s}", .{ if (JS.get(rep, "removed")) |x| x.array.items.len else 0, JS.intField(rep, "bytes_freed"), if (JS.get(rep, "unknown_directories")) |x| x.array.items.len else 0, if (JS.truthy(JS.get(rep, "dry_run") orelse .null)) "true" else "false" });
+        return 0;
     }
     if (args.len < 2) return usageErr(io, a, "agents subcommand needs an id");
     const id = args[1];

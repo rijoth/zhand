@@ -386,6 +386,35 @@ fn dispatchAgents(io: Io, a: Allocator, method: []const u8, params: J, st: J) Ca
         mgr.save() catch {};
         return ok(mgr.recordJ(mgr.find(id).?));
     }
+    if (std.mem.eql(u8, method, "agent.resume")) {
+        const id = JS.string(params, "id") orelse return errFmt(a, -32602, "agent.resume needs id", .{});
+        if (mgr.find(id) == null) return errFmt(a, -32004, "agent not found", .{});
+        const p = JS.string(params, "policy") orelse "never";
+        const policy = agents.ResumePolicy.parse(p) orelse return errFmt(a, -32602, "agent.resume policy must be never or retry_interrupted", .{});
+        switch (mgr.resumeWithPolicy(id, policy)) {
+            .ok => {},
+            .err => |m| return errFmt(a, -32000, "{s}", .{m}),
+        }
+        mgr.save() catch {};
+        return ok(mgr.recordJ(mgr.find(id).?));
+    }
+    if (std.mem.eql(u8, method, "agent.cleanup")) {
+        if (JS.string(params, "id")) |id| {
+            switch (mgr.cleanupRecord(id)) {
+                .ok => |rec| return ok(rec),
+                .err => |m| return errFmt(a, -32000, "{s}", .{m}),
+            }
+        }
+        return ok(mgr.cleanupOrphans());
+    }
+    if (std.mem.eql(u8, method, "agent.gc")) {
+        var policy = agents.GcPolicy{};
+        if (JS.get(params, "retain_days")) |x| policy.retain_days = JS.number(x) orelse policy.retain_days;
+        if (JS.get(params, "keep_latest")) |x| policy.keep_latest = @intCast(@max(0, JS.intOf(x)));
+        if (JS.get(params, "max_bytes")) |x| policy.max_bytes = @intCast(@max(0, JS.intOf(x)));
+        policy.dry_run = JS.flag(params, "dry_run", false);
+        return ok(mgr.gc(policy));
+    }
     return errFmt(a, -32601, "method not found", .{});
 }
 
@@ -420,6 +449,17 @@ fn dispatchRace(io: Io, a: Allocator, method: []const u8, params: J, st: J) Call
         else
             race.apply(io, a, id, JS.flag(params, "authorize", false));
         return switch (res) {
+            .ok => |v| ok(v),
+            .err => |m| errFmt(a, -32000, "{s}", .{m}),
+        };
+    }
+    if (std.mem.eql(u8, method, "race.gc")) {
+        var policy = race.GcPolicy{};
+        if (JS.get(params, "retain_days")) |x| policy.retain_days = JS.number(x) orelse policy.retain_days;
+        if (JS.get(params, "keep_latest")) |x| policy.keep_latest = @intCast(@max(0, JS.intOf(x)));
+        if (JS.get(params, "max_bytes")) |x| policy.max_bytes = @intCast(@max(0, JS.intOf(x)));
+        policy.dry_run = JS.flag(params, "dry_run", false);
+        return switch (race.gc(io, a, policy)) {
             .ok => |v| ok(v),
             .err => |m| errFmt(a, -32000, "{s}", .{m}),
         };

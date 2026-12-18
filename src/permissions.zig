@@ -286,7 +286,9 @@ pub fn policyForDefinition(a: Allocator, def_permissions: ?J, allowed_tools: []c
     base_rules[0] = .{ .default = .deny, .rules = try allow_rules.toOwnedSlice(a) };
     var idx: usize = 1;
     if (read_only) {
-        const denied = [_][]const u8{ "bash", "write", "edit", "git_commit", "spawn_agent" };
+        // spawn_agent is left to the explicit allow_spawn flag and Manager child-capability checks:
+        // a read-only parent may delegate only read-only children whose tools are a subset of its own.
+        const denied = [_][]const u8{ "bash", "write", "edit", "git_commit" };
         const rr = try a.alloc(Rule, denied.len);
         for (denied, 0..) |t, i| rr[i] = .{ .kind = .tool, .decision = .deny, .tool = t };
         base_rules[idx] = .{ .default = .allow, .rules = rr };

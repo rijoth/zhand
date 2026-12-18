@@ -22,8 +22,65 @@ const scheduler = @import("scheduler.zig");
 
 pub const MAX_RACERS: usize = 8;
 pub const MIN_RACERS: usize = 2;
-pub const POLICY_VERSION = "v1";
+pub const POLICY_VERSION = "v2";
 pub const PATCH_LIMIT: usize = 8_000_000;
+pub const MAX_JUDGES: usize = 5;
+pub const MAX_FALLBACK_FILES: usize = 5000;
+pub const MAX_FALLBACK_FILE_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_FALLBACK_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_FALLBACK_DEPTH: usize = 64;
+
+pub const TiePolicy = enum {
+    needs_human,
+    highest_confidence,
+    lowest_label,
+
+    pub fn parse(s: []const u8) ?TiePolicy {
+        if (std.mem.eql(u8, s, "needs_human")) return .needs_human;
+        if (std.mem.eql(u8, s, "highest_confidence")) return .highest_confidence;
+        if (std.mem.eql(u8, s, "lowest_label")) return .lowest_label;
+        return null;
+    }
+
+    pub fn name(self: TiePolicy) []const u8 {
+        return switch (self) {
+            .needs_human => "needs_human",
+            .highest_confidence => "highest_confidence",
+            .lowest_label => "lowest_label",
+        };
+    }
+};
+
+pub const ApplyPhase = enum {
+    after_backup,
+    after_stage,
+    after_mutate,
+    before_verify,
+    after_verify,
+    before_record,
+
+    pub fn name(self: ApplyPhase) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const ApplyHooks = struct {
+    /// Normal failure injected at a phase: rollback runs and is audited.
+    fail_at: ?ApplyPhase = null,
+    /// Simulated crash at a phase: leaves the apply journal and partial target for recover().
+    crash_at: ?ApplyPhase = null,
+    /// Force rollback failure for this path (tests rollback failure surfacing).
+    fail_rollback_path: ?[]const u8 = null,
+    /// Force the apply --check/conflict gate to fail.
+    force_conflict: bool = false,
+};
+
+pub const GcPolicy = struct {
+    retain_days: f64 = 30.0,
+    keep_latest: usize = 32,
+    max_bytes: u64 = 512 * 1024 * 1024,
+    dry_run: bool = false,
+};
 
 pub const Check = struct {
     name: []const u8,
@@ -49,6 +106,14 @@ pub const Request = struct {
     racer_concurrency: usize = 0,
     /// Concurrent validation checks for this race (1..8).
     validation_concurrency: usize = 4,
+    /// Independent blind judge calls; scores are aggregated deterministically (1..5).
+    judge_count: usize = 1,
+    /// Policy when aggregate scores are tied within 0.5.
+    tie_policy: TiePolicy = .needs_human,
+    /// Minimum fraction of judges that must agree on the top candidate (0.5..1.0).
+    judge_agreement: f64 = 0.67,
+    /// Maximum objective-check penalty points (0..50) applied to aggregate judge scores.
+    objective_weight: f64 = 0.0,
 };
 
 pub const Status = enum {
@@ -126,6 +191,8 @@ pub const Race = struct {
     apply_error: ?[]const u8 = null,
     cleanup_done: bool = false,
     rubric: []const u8 = "",
+    workspace_kind: []const u8 = "git",
+    base_manifest_sha: []const u8 = "",
 };
 
 pub const RacerRunOutcome = enum { completed, failed, canceled };
@@ -184,6 +251,21 @@ pub fn parseRequestJ(a: Allocator, v: J) union(enum) { ok: Request, err: []const
         if (n < 1 or n > MAX_RACERS) return .{ .err = "validation_concurrency must be between 1 and 8" };
         req.validation_concurrency = @intCast(n);
     }
+    if (JS.get(v, "judge_count")) |x| {
+        const n = JS.intOf(x);
+        if (n < 1 or n > MAX_JUDGES) return .{ .err = "judge_count must be between 1 and 5" };
+        req.judge_count = @intCast(n);
+    }
+    if (JS.get(v, "tie_policy")) |x| {
+        const t = JS.strOf(x) orelse return .{ .err = "tie_policy must be one of needs_human, highest_confidence, lowest_label" };
+        req.tie_policy = TiePolicy.parse(t) orelse return .{ .err = "tie_policy must be one of needs_human, highest_confidence, lowest_label" };
+    }
+    if (JS.get(v, "judge_agreement")) |x| {
+        req.judge_agreement = JS.number(x) orelse return .{ .err = "judge_agreement must be a number between 0.5 and 1.0" };
+    }
+    if (JS.get(v, "objective_weight")) |x| {
+        req.objective_weight = JS.number(x) orelse return .{ .err = "objective_weight must be a number between 0 and 50" };
+    }
     if (JS.get(v, "validation")) |vv| {
         if (vv != .array) return .{ .err = "validation must be an array" };
         var checks: std.ArrayList(Check) = .empty;
@@ -226,6 +308,9 @@ fn validRequest(req: *const Request) ?[]const u8 {
     if (req.racer_count < MIN_RACERS or req.racer_count > MAX_RACERS) return "racer_count must be between 2 and 8";
     if (req.racer_concurrency > req.racer_count or req.racer_concurrency > MAX_RACERS) return "racer_concurrency must be between 1 and racer_count";
     if (req.validation_concurrency < 1 or req.validation_concurrency > MAX_RACERS) return "validation_concurrency must be between 1 and 8";
+    if (req.judge_count < 1 or req.judge_count > MAX_JUDGES) return "judge_count must be between 1 and 5";
+    if (!std.math.isFinite(req.judge_agreement) or req.judge_agreement < 0.5 or req.judge_agreement > 1.0) return "judge_agreement must be between 0.5 and 1.0";
+    if (!std.math.isFinite(req.objective_weight) or req.objective_weight < 0 or req.objective_weight > 50.0) return "objective_weight must be between 0 and 50";
     if (!validBudget(req.racer_budget)) return "invalid racer budget";
     if (!validBudget(req.judge_budget)) return "invalid judge budget";
     if (req.validation.len > 64) return "too many validation checks";
@@ -263,6 +348,240 @@ fn parseBudget(v: J, base: agents.Budget) agents.Budget {
     if (JS.get(v, "turns")) |x| b.turns = JS.intOf(x);
     if (JS.get(v, "tools")) |x| b.tools = JS.intOf(x);
     return b;
+}
+
+const ManifestEntry = struct {
+    path: []const u8,
+    is_dir: bool,
+    mode: u32,
+    size: u64,
+    sha: []const u8 = "",
+};
+
+const Manifest = struct {
+    entries: []ManifestEntry,
+    total_bytes: u64,
+    sha: []const u8,
+};
+
+fn safeRelativePath(path: []const u8) bool {
+    if (path.len == 0 or path.len > 4096 or std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return false;
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..") or std.mem.eql(u8, seg, ".git")) return false;
+    }
+    return true;
+}
+
+fn manifestErrorName(e: anyerror) []const u8 {
+    return switch (e) {
+        error.SymlinkNotAllowed => "workspace contains a symlink; copy fallback rejects symlinks",
+        error.SpecialFileNotAllowed => "workspace contains a special file; copy fallback refuses pipes/sockets/devices",
+        error.WorkspaceTooLarge => "workspace exceeds bounded copy manifest limits",
+        error.UnsafePath => "workspace contains an unsafe path or Git metadata",
+        else => @errorName(e),
+    };
+}
+
+fn chmodPath(a: Allocator, path: []const u8, mode: u32) void {
+    const z = a.dupeZ(u8, path) catch return;
+    _ = std.c.chmod(z.ptr, @intCast(mode));
+}
+
+fn collectManifest(io: Io, a: Allocator, root: []const u8, rel: []const u8, entries: *std.ArrayList(ManifestEntry), total: *u64, depth: usize) !void {
+    if (depth > MAX_FALLBACK_DEPTH) return error.WorkspaceTooLarge;
+    const cur = if (rel.len == 0) root else try std.fs.path.join(a, &.{ root, rel });
+    var dir = try Io.Dir.cwd().openDir(io, cur, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (try it.next(io)) |e| {
+        const name = e.name;
+        if (name.len == 0 or name.len > 255 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+            std.mem.indexOfAny(u8, name, "/\\\x00") != null) return error.UnsafePath;
+        if (std.mem.eql(u8, name, ".git")) return error.UnsafePath;
+        if (entries.items.len >= MAX_FALLBACK_FILES) return error.WorkspaceTooLarge;
+        const child_rel = if (rel.len == 0) try a.dupe(u8, name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ rel, name });
+        if (!safeRelativePath(child_rel)) return error.UnsafePath;
+        const full = try std.fs.path.join(a, &.{ root, child_rel });
+        switch (e.kind) {
+            .sym_link => return error.SymlinkNotAllowed,
+            .directory => {
+                const st = Io.Dir.cwd().statFile(io, full, .{}) catch return error.InvalidWorkspace;
+                if (st.kind != .directory) return error.SpecialFileNotAllowed;
+                try entries.append(a, .{ .path = child_rel, .is_dir = true, .mode = @intCast(st.permissions.toMode() & 0o777), .size = 0 });
+                try collectManifest(io, a, root, child_rel, entries, total, depth + 1);
+            },
+            .file => {
+                const st = Io.Dir.cwd().statFile(io, full, .{}) catch return error.InvalidWorkspace;
+                if (st.kind != .file) return error.SpecialFileNotAllowed;
+                if (st.size > MAX_FALLBACK_FILE_BYTES or total.* + st.size > MAX_FALLBACK_TOTAL_BYTES) return error.WorkspaceTooLarge;
+                const data = fsutil.readFileNoLimit(io, a, full) orelse return error.InvalidWorkspace;
+                if (data.len > MAX_FALLBACK_FILE_BYTES or total.* + data.len > MAX_FALLBACK_TOTAL_BYTES) return error.WorkspaceTooLarge;
+                total.* += data.len;
+                const sha = try core.sha256Hex(a, data);
+                try entries.append(a, .{ .path = child_rel, .is_dir = false, .mode = @intCast(st.permissions.toMode() & 0o777), .size = data.len, .sha = sha });
+            },
+            else => return error.SpecialFileNotAllowed,
+        }
+    }
+}
+
+fn manifestEntryLess(_: void, x: ManifestEntry, y: ManifestEntry) bool {
+    return std.mem.lessThan(u8, x.path, y.path);
+}
+
+fn manifestDigest(a: Allocator, entries: []const ManifestEntry) ![]const u8 {
+    var arr = JS.arr(a);
+    for (entries) |e| {
+        var x = JS.obj();
+        try JS.putStr(a, &x, "path", e.path);
+        try JS.putBool(a, &x, "dir", e.is_dir);
+        try JS.putInt(a, &x, "mode", @intCast(e.mode));
+        try JS.putInt(a, &x, "size", @intCast(e.size));
+        try JS.putStr(a, &x, "sha256", e.sha);
+        try arr.array.append(x);
+    }
+    var o = JS.obj();
+    try JS.putStr(a, &o, "format", "tokencode-copy-manifest-v1");
+    try JS.put(a, &o, "entries", arr);
+    const canon = try JS.compact(a, o);
+    return core.sha256Hex(a, canon);
+}
+
+fn captureManifest(io: Io, a: Allocator, root: []const u8) !Manifest {
+    if (!fsutil.exists(io, root) or !fsutil.isDir(io, root)) return error.InvalidWorkspace;
+    var items: std.ArrayList(ManifestEntry) = .empty;
+    var total: u64 = 0;
+    try collectManifest(io, a, root, "", &items, &total, 0);
+    const entries = try items.toOwnedSlice(a);
+    std.mem.sort(ManifestEntry, entries, {}, manifestEntryLess);
+    return .{ .entries = entries, .total_bytes = total, .sha = try manifestDigest(a, entries) };
+}
+
+fn manifestToJ(a: Allocator, m: *const Manifest) !J {
+    var arr = JS.arr(a);
+    for (m.entries) |e| {
+        var x = JS.obj();
+        try JS.putStr(a, &x, "path", e.path);
+        try JS.putBool(a, &x, "dir", e.is_dir);
+        try JS.putInt(a, &x, "mode", @intCast(e.mode));
+        try JS.putInt(a, &x, "size", @intCast(e.size));
+        try JS.putStr(a, &x, "sha256", e.sha);
+        try arr.array.append(x);
+    }
+    var o = JS.obj();
+    try JS.putStr(a, &o, "format", "tokencode-copy-manifest-v1");
+    try JS.putStr(a, &o, "sha256", m.sha);
+    try JS.putInt(a, &o, "total_bytes", @intCast(m.total_bytes));
+    try JS.put(a, &o, "entries", arr);
+    return o;
+}
+
+fn copyManifestWorkspace(io: Io, a: Allocator, src: []const u8, dst: []const u8, m: *const Manifest) !void {
+    try Io.Dir.cwd().createDirPath(io, dst);
+    for (m.entries) |e| {
+        const dpath = try std.fs.path.join(a, &.{ dst, e.path });
+        if (e.is_dir) {
+            try Io.Dir.cwd().createDirPath(io, dpath);
+        } else {
+            const spath = try std.fs.path.join(a, &.{ src, e.path });
+            const data = fsutil.readFileNoLimit(io, a, spath) orelse return error.InvalidWorkspace;
+            if (data.len > MAX_FALLBACK_FILE_BYTES or data.len != e.size) return error.WorkspaceTooLarge;
+            try fsutil.writeFile(io, a, dpath, data, e.mode);
+        }
+    }
+    var i = m.entries.len;
+    while (i > 0) {
+        i -= 1;
+        const e = m.entries[i];
+        if (e.is_dir) chmodPath(a, try std.fs.path.join(a, &.{ dst, e.path }), e.mode);
+    }
+}
+
+fn freezeCopyRacer(io: Io, a: Allocator, r: *Race, rc: *Racer, base: *const Manifest) void {
+    const cur = captureManifest(io, a, rc.worktree) catch |e| {
+        rc.freeze_error = a.dupe(u8, manifestErrorName(e)) catch "copy workspace freeze failed";
+        return;
+    };
+    var base_map: std.StringHashMapUnmanaged(usize) = .empty;
+    defer base_map.deinit(a);
+    for (base.entries, 0..) |e, i| if (!e.is_dir) base_map.put(a, e.path, i) catch {};
+    var cur_map: std.StringHashMapUnmanaged(usize) = .empty;
+    defer cur_map.deinit(a);
+    for (cur.entries, 0..) |e, i| if (!e.is_dir) cur_map.put(a, e.path, i) catch {};
+    var files = JS.arr(a);
+    var deletes = JS.arr(a);
+    var changed: std.ArrayList([]const u8) = .empty;
+    for (cur.entries) |e| {
+        if (e.is_dir) continue;
+        var changed_file = false;
+        if (base_map.get(e.path)) |bi| {
+            const be = base.entries[bi];
+            changed_file = be.sha.len == 0 or !std.mem.eql(u8, be.sha, e.sha) or be.mode != e.mode;
+        } else changed_file = true;
+        if (!changed_file) continue;
+        const full = std.fs.path.join(a, &.{ rc.worktree, e.path }) catch {
+            rc.freeze_error = "out of memory";
+            return;
+        };
+        const data = fsutil.readFileNoLimit(io, a, full) orelse {
+            rc.freeze_error = "changed file disappeared during freeze";
+            return;
+        };
+        if (data.len > MAX_FALLBACK_FILE_BYTES) {
+            rc.freeze_error = "changed file exceeds copy patch limit";
+            return;
+        }
+        const b64_len = std.base64.standard.Encoder.calcSize(data.len);
+        const b64 = a.alloc(u8, b64_len) catch {
+            rc.freeze_error = "out of memory";
+            return;
+        };
+        _ = std.base64.standard.Encoder.encode(b64, data);
+        var f = JS.obj();
+        JS.putStr(a, &f, "path", e.path) catch {};
+        JS.putStr(a, &f, "op", "upsert") catch {};
+        JS.putInt(a, &f, "mode", @intCast(e.mode)) catch {};
+        JS.putInt(a, &f, "size", @intCast(data.len)) catch {};
+        JS.putStr(a, &f, "sha256", e.sha) catch {};
+        JS.putStr(a, &f, "data_base64", b64) catch {};
+        files.array.append(f) catch {};
+        changed.append(a, e.path) catch {};
+    }
+    for (base.entries) |e| {
+        if (e.is_dir) continue;
+        if (cur_map.get(e.path) == null) {
+            deletes.array.append(JS.str(e.path)) catch {};
+            changed.append(a, e.path) catch {};
+        }
+    }
+    var patch = JS.obj();
+    JS.putStr(a, &patch, "format", "tokencode-copy-patch-v1") catch {};
+    JS.putStr(a, &patch, "base_manifest_sha", r.base_manifest_sha) catch {};
+    JS.putStr(a, &patch, "manifest_sha", cur.sha) catch {};
+    JS.put(a, &patch, "files", files) catch {};
+    JS.put(a, &patch, "deletes", deletes) catch {};
+    const text = JS.compact(a, patch) catch {
+        rc.freeze_error = "cannot serialize copy patch";
+        return;
+    };
+    if (text.len > PATCH_LIMIT) {
+        rc.freeze_error = "copy patch exceeds size limit";
+        return;
+    }
+    const patch_path = std.fs.path.join(a, &.{ r.dir, "artifacts", std.fmt.allocPrint(a, "racer-{d}.patch", .{rc.index}) catch "racer.patch" }) catch "";
+    fsutil.makePath(io, std.fs.path.dirname(patch_path) orelse r.dir);
+    fsutil.writeFile(io, a, patch_path, text, 0o600) catch |e| {
+        rc.freeze_error = std.fmt.allocPrint(a, "cannot save copy patch: {s}", .{@errorName(e)}) catch "patch save failed";
+        return;
+    };
+    rc.patch_path = patch_path;
+    rc.patch_sha = core.sha256Hex(a, text) catch "";
+    rc.patch_size = text.len;
+    var fl: std.ArrayList([]const u8) = .empty;
+    for (changed.items) |p| fl.append(a, a.dupe(u8, p) catch p) catch {};
+    rc.changed_files = fl.toOwnedSlice(a) catch &.{};
+    rc.eligible = rc.status == .completed and rc.freeze_error == null;
 }
 
 fn usageToBudget(u: agents.Usage) agents.Budget {
@@ -315,6 +634,8 @@ fn raceToJ(a: Allocator, r: *const Race) J {
     JS.putStr(a, &o, "task", r.task) catch {};
     JS.putStr(a, &o, "repo", r.repo) catch {};
     JS.putStr(a, &o, "base_sha", r.base_sha) catch {};
+    JS.putStr(a, &o, "workspace_kind", r.workspace_kind) catch {};
+    JS.putStr(a, &o, "base_manifest_sha", r.base_manifest_sha) catch {};
     JS.putStr(a, &o, "status", @tagName(r.status)) catch {};
     JS.put(a, &o, "error", if (r.error_text) |e| JS.str(e) else .null) catch {};
     JS.putFloat(a, &o, "created", r.created) catch {};
@@ -400,6 +721,8 @@ fn load(io: Io, a: Allocator, dir: []const u8) ?*Race {
         .task = a.dupe(u8, JS.string(v, "task") orelse "") catch "",
         .repo = a.dupe(u8, JS.string(v, "repo") orelse "") catch "",
         .base_sha = a.dupe(u8, JS.string(v, "base_sha") orelse "") catch "",
+        .workspace_kind = a.dupe(u8, JS.string(v, "workspace_kind") orelse "git") catch "git",
+        .base_manifest_sha = a.dupe(u8, JS.string(v, "base_manifest_sha") orelse "") catch "",
         .status = Status.parse(JS.string(v, "status") orelse "created") orelse .failed,
         .created = JS.numberField(v, "created") orelse 0,
         .updated = JS.numberField(v, "updated") orelse 0,
@@ -432,19 +755,51 @@ fn lockTarget(io: Io, a: Allocator, repo: []const u8, wait: bool) ?fsutil.FileLo
     return fsutil.acquireLock(io, path, wait) catch null;
 }
 
+fn raceWorkspaceSafe(r: *const Race, rc: *const Racer) bool {
+    if (!std.mem.startsWith(u8, rc.worktree, r.dir)) return false;
+    var buf: [64]u8 = undefined;
+    const want = std.fmt.bufPrint(&buf, "racer-{d}", .{rc.index}) catch return false;
+    return std.mem.eql(u8, std.fs.path.basename(rc.worktree), want);
+}
+
 fn cleanupWorktrees(io: Io, a: Allocator, r: *Race) void {
     if (r.cleanup_done) return;
+    var all_clean = true;
     for (r.racers) |*rc| {
         if (rc.worktree_cleaned) continue;
         if (rc.worktree.len == 0 or !fsutil.exists(io, rc.worktree)) {
             rc.worktree_cleaned = true;
+            rc.cleanup_error = null;
             continue;
         }
-        if (gitutil.worktreeRemove(io, a, r.repo, rc.worktree)) |m| {
-            rc.cleanup_error = a.dupe(u8, m) catch m;
-        } else rc.worktree_cleaned = true;
+        if (!raceWorkspaceSafe(r, rc)) {
+            rc.cleanup_error = "refusing to clean workspace outside the race directory";
+            all_clean = false;
+            continue;
+        }
+        if (std.mem.eql(u8, r.workspace_kind, "copy")) {
+            fsutil.removeTree(io, rc.worktree);
+            if (fsutil.exists(io, rc.worktree)) {
+                rc.cleanup_error = "copy workspace directory still exists after cleanup";
+                all_clean = false;
+            } else {
+                rc.worktree_cleaned = true;
+                rc.cleanup_error = null;
+            }
+        } else {
+            if (gitutil.worktreeRemove(io, a, r.repo, rc.worktree)) |m| {
+                rc.cleanup_error = a.dupe(u8, m) catch m;
+                all_clean = false;
+            } else if (fsutil.exists(io, rc.worktree)) {
+                rc.cleanup_error = "worktree directory still exists after cleanup";
+                all_clean = false;
+            } else {
+                rc.worktree_cleaned = true;
+                rc.cleanup_error = null;
+            }
+        }
     }
-    r.cleanup_done = true;
+    r.cleanup_done = all_clean;
 }
 
 pub const CheckOutcome = struct {
@@ -530,8 +885,22 @@ fn labelFor(pos: usize) []const u8 {
     return labels[@min(pos, labels.len - 1)];
 }
 
-fn unfreezeJson(io: Io, a: Allocator, r: *Race, req: *const Request, backend: Backend) bool {
+fn unfreezeJson(io: Io, a: Allocator, r: *Race, req: *const Request, backend: Backend, base_manifest: ?*const Manifest) bool {
     // Freeze patches before validation. Returns false if canceled.
+    if (std.mem.eql(u8, r.workspace_kind, "copy")) {
+        for (r.racers) |*rc| {
+            if (rc.status != .completed and rc.status != .failed) continue;
+            if (base_manifest) |bm| {
+                freezeCopyRacer(io, a, r, rc, bm);
+            } else {
+                rc.freeze_error = "copy base manifest is missing";
+                rc.eligible = false;
+            }
+        }
+        _ = req;
+        _ = backend;
+        return true;
+    }
     const spent = agents.Budget{};
     for (r.racers) |*rc| {
         if (rc.status != .completed and rc.status != .failed) continue;
@@ -680,11 +1049,22 @@ fn fieldForLabel(r: *Race, label: []const u8) ?*Racer {
     return null;
 }
 
+fn policyJ(a: Allocator, req: *const Request) J {
+    var p = JS.obj();
+    JS.putStr(a, &p, "policy_version", POLICY_VERSION) catch {};
+    JS.putStr(a, &p, "tie_policy", req.tie_policy.name()) catch {};
+    JS.putInt(a, &p, "judge_count", @intCast(req.judge_count)) catch {};
+    JS.putFloat(a, &p, "judge_agreement", req.judge_agreement) catch {};
+    JS.putFloat(a, &p, "objective_weight", req.objective_weight) catch {};
+    return p;
+}
+
 fn buildPacket(a: Allocator, r: *Race, req: *const Request) J {
     var p = JS.obj();
     JS.putStr(a, &p, "task", r.task) catch {};
     JS.putStr(a, &p, "rubric", req.rubric) catch {};
     JS.putStr(a, &p, "policy_version", POLICY_VERSION) catch {};
+    JS.put(a, &p, "policy", policyJ(a, req)) catch {};
     var cands = JS.arr(a);
     for (r.racers) |*rc| {
         if (rc.status != .completed) continue;
@@ -729,79 +1109,255 @@ fn ioGlobal() Io {
     return global_io;
 }
 
-fn selectWinner(a: Allocator, r: *Race, jr: JudgeResult) void {
-    // Reset objective gates first.
+fn scoreForLabel(jr: *const JudgeResult, label: []const u8) ?JudgeScore {
+    for (jr.scores) |s| if (std.mem.eql(u8, s.label, label)) return s;
+    return null;
+}
+
+fn selectWinnerMulti(a: Allocator, r: *Race, jrs: []const JudgeResult, req: *const Request) void {
     var eligible_count: usize = 0;
-    for (r.racers) |*rc| {
-        if (rc.eligible) eligible_count += 1;
-    }
+    for (r.racers) |*rc| if (rc.eligible) {
+        eligible_count += 1;
+    };
     if (eligible_count == 0) {
         r.status = .needs_human;
         r.error_text = "no eligible racer passed the objective gates";
         return;
     }
-    if (jr.abstain) {
-        r.status = .needs_human;
-        r.error_text = if (jr.reason.len != 0) jr.reason else "judge abstained";
-        return;
-    }
-    var best: ?*Racer = null;
-    var second_score: f64 = -1.0;
-    for (jr.scores) |s| {
-        if (!std.math.isFinite(s.score) or s.score < 0 or s.score > 100 or !std.math.isFinite(s.confidence) or s.confidence < 0 or s.confidence > 1) {
+    for (jrs) |*jr| {
+        if (jr.abstain) {
             r.status = .needs_human;
-            r.error_text = "malformed judge score";
+            r.error_text = if (jr.reason.len != 0) jr.reason else "judge abstained";
             return;
         }
-        const rc = fieldForLabel(r, s.label) orelse {
-            r.status = .needs_human;
-            r.error_text = "judge returned an unknown label";
-            return;
-        };
-        if (rc.status != .completed or !rc.eligible) continue;
-        rc.score = s.score;
-        rc.confidence = s.confidence;
-        rc.rationale = a.dupe(u8, s.rationale) catch "";
     }
-    for (r.racers) |*rc| {
-        if (rc.status != .completed or !rc.eligible) continue;
-        const sc = rc.score orelse {
+    if (jrs.len == 0) {
+        r.status = .needs_human;
+        r.error_text = "no judge response";
+        return;
+    }
+    const n = r.racers.len;
+    const sums = a.alloc(f64, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    const confs = a.alloc(f64, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    const votes = a.alloc(usize, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    const seen = a.alloc(usize, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    const rationales = a.alloc([]const u8, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    for (0..n) |i| {
+        sums[i] = 0;
+        confs[i] = 0;
+        votes[i] = 0;
+        seen[i] = 0;
+        rationales[i] = "";
+    }
+    for (jrs) |*jr| {
+        // Validate every returned score and label before aggregating anything.
+        for (jr.scores) |sc| {
+            if (!std.math.isFinite(sc.score) or sc.score < 0 or sc.score > 100 or !std.math.isFinite(sc.confidence) or sc.confidence < 0 or sc.confidence > 1) {
+                r.status = .needs_human;
+                r.error_text = "malformed judge score";
+                return;
+            }
+            if (fieldForLabel(r, sc.label) == null) {
+                r.status = .needs_human;
+                r.error_text = "judge returned an unknown label";
+                return;
+            }
+        }
+        var top_score: f64 = -1.0;
+        for (r.racers, 0..) |*rc, i| {
+            if (!rc.eligible) continue;
+            const sc = scoreForLabel(jr, rc.label) orelse {
+                r.status = .needs_human;
+                r.error_text = "judge did not score an eligible candidate";
+                return;
+            };
+            seen[i] += 1;
+            sums[i] += sc.score;
+            confs[i] += sc.confidence;
+            if (rationales[i].len == 0 and sc.rationale.len != 0) rationales[i] = a.dupe(u8, sc.rationale) catch sc.rationale;
+            if (sc.score > top_score) top_score = sc.score;
+        }
+        if (top_score < 0) {
+            r.status = .needs_human;
+            r.error_text = "no scored eligible candidate";
+            return;
+        }
+        // Each judge votes for every candidate within the deterministic tie window of its own top score.
+        for (r.racers, 0..) |*rc, i| {
+            if (!rc.eligible) continue;
+            const sc = scoreForLabel(jr, rc.label).?;
+            if (top_score - sc.score < 0.5 - 1e-12) votes[i] += 1;
+        }
+    }
+    const finals = a.alloc(f64, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    const means = a.alloc(f64, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    const penalties = a.alloc(f64, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    const mean_confs = a.alloc(f64, n) catch {
+        r.status = .needs_human;
+        r.error_text = "out of memory";
+        return;
+    };
+    const judge_den: f64 = @floatFromInt(jrs.len);
+    for (r.racers, 0..) |*rc, i| {
+        if (!rc.eligible) {
+            finals[i] = -1;
+            means[i] = 0;
+            penalties[i] = 0;
+            mean_confs[i] = 0;
+            continue;
+        }
+        if (seen[i] != jrs.len) {
             r.status = .needs_human;
             r.error_text = "judge did not score an eligible candidate";
             return;
-        };
-        if (best == null or sc > best.?.score.?) {
-            if (best != null) second_score = best.?.score.?;
-            best = rc;
-        } else if (sc > second_score) second_score = sc;
+        }
+        means[i] = sums[i] / judge_den;
+        mean_confs[i] = confs[i] / judge_den;
+        var pass_ratio: f64 = 1.0;
+        if (rc.validations.len != 0) {
+            var passed: usize = 0;
+            for (rc.validations) |v| if (v.passed) {
+                passed += 1;
+            };
+            pass_ratio = @as(f64, @floatFromInt(passed)) / @as(f64, @floatFromInt(rc.validations.len));
+        }
+        penalties[i] = req.objective_weight * (1.0 - pass_ratio);
+        finals[i] = @max(0.0, means[i] - penalties[i]);
     }
-    const w = best orelse {
+    var best_i: usize = 0;
+    var have_best = false;
+    for (0..n) |i| {
+        if (!r.racers[i].eligible) continue;
+        if (!have_best or finals[i] > finals[best_i]) {
+            best_i = i;
+            have_best = true;
+        }
+    }
+    if (!have_best) {
         r.status = .needs_human;
         r.error_text = "no scored eligible candidate";
         return;
-    };
-    if (second_score >= 0 and @abs(w.score.? - second_score) < 0.5) {
-        r.status = .needs_human;
-        r.error_text = "judge scores are tied";
-        return;
     }
-    if ((w.confidence orelse 0.0) < 0.5) {
+    var tie_count: usize = 0;
+    for (0..n) |i| if (r.racers[i].eligible and finals[best_i] - finals[i] < 0.5 - 1e-12) {
+        tie_count += 1;
+    };
+    if (tie_count > 1) {
+        switch (req.tie_policy) {
+            .needs_human => {
+                r.status = .needs_human;
+                r.error_text = "judge scores are tied";
+                return;
+            },
+            .lowest_label => {
+                var chosen: ?usize = null;
+                for (0..n) |i| {
+                    if (!r.racers[i].eligible or !(finals[best_i] - finals[i] < 0.5 - 1e-12)) continue;
+                    if (chosen == null or std.mem.lessThan(u8, r.racers[i].label, r.racers[chosen.?].label)) chosen = i;
+                }
+                best_i = chosen.?;
+            },
+            .highest_confidence => {
+                var chosen: ?usize = null;
+                for (0..n) |i| {
+                    if (!r.racers[i].eligible or !(finals[best_i] - finals[i] < 0.5 - 1e-12)) continue;
+                    if (chosen == null) {
+                        chosen = i;
+                        continue;
+                    }
+                    const ci = mean_confs[i];
+                    const cc = mean_confs[chosen.?];
+                    if (ci > cc + 1e-9 or (@abs(ci - cc) <= 1e-9 and std.mem.lessThan(u8, r.racers[i].label, r.racers[chosen.?].label))) chosen = i;
+                }
+                best_i = chosen.?;
+            },
+        }
+    }
+    const winner = &r.racers[best_i];
+    if (mean_confs[best_i] < 0.5) {
         r.status = .needs_human;
         r.error_text = "judge confidence below 0.5";
         return;
     }
-    r.winner_index = w.index;
-    r.winner_label = w.label;
+    const agreement = @as(f64, @floatFromInt(votes[best_i])) / judge_den;
+    if (agreement + 1e-9 < req.judge_agreement) {
+        r.status = .needs_human;
+        r.error_text = "judge top choices did not meet the agreement threshold";
+        return;
+    }
+    // Commit scores only after all selection gates pass.
+    for (r.racers, 0..) |*rc, i| {
+        if (!rc.eligible) continue;
+        rc.score = finals[i];
+        rc.confidence = mean_confs[i];
+        rc.rationale = rationales[i];
+    }
+    r.winner_index = winner.index;
+    r.winner_label = winner.label;
     var dec = JS.obj();
     JS.putStr(a, &dec, "race_id", r.id) catch {};
-    JS.putInt(a, &dec, "winner_index", @intCast(w.index)) catch {};
-    JS.putStr(a, &dec, "winner_label", w.label) catch {};
+    JS.putInt(a, &dec, "winner_index", @intCast(winner.index)) catch {};
+    JS.putStr(a, &dec, "winner_label", winner.label) catch {};
     JS.putStr(a, &dec, "base_sha", r.base_sha) catch {};
-    JS.putStr(a, &dec, "patch_sha", w.patch_sha) catch {};
-    JS.putFloat(a, &dec, "score", w.score.?) catch {};
-    JS.putFloat(a, &dec, "confidence", w.confidence.?) catch {};
-    JS.putStr(a, &dec, "rationale", providers.utf8Take(w.rationale, 2000)) catch {};
+    JS.putStr(a, &dec, "base_manifest_sha", r.base_manifest_sha) catch {};
+    JS.putStr(a, &dec, "workspace_kind", r.workspace_kind) catch {};
+    JS.putStr(a, &dec, "patch_sha", winner.patch_sha) catch {};
+    JS.putFloat(a, &dec, "score", winner.score.?) catch {};
+    JS.putFloat(a, &dec, "judge_score", means[best_i]) catch {};
+    JS.putFloat(a, &dec, "objective_penalty", penalties[best_i]) catch {};
+    JS.putFloat(a, &dec, "confidence", winner.confidence.?) catch {};
+    JS.putFloat(a, &dec, "agreement", agreement) catch {};
+    JS.putInt(a, &dec, "judge_count", @intCast(jrs.len)) catch {};
+    JS.putStr(a, &dec, "rationale", providers.utf8Take(winner.rationale, 2000)) catch {};
     JS.putStr(a, &dec, "policy_version", POLICY_VERSION) catch {};
+    JS.put(a, &dec, "policy", policyJ(a, req)) catch {};
+    var score_arr = JS.arr(a);
+    for (r.racers, 0..) |*rc, i| {
+        if (!rc.eligible) continue;
+        var so = JS.obj();
+        JS.putStr(a, &so, "label", rc.label) catch {};
+        JS.putInt(a, &so, "index", @intCast(rc.index)) catch {};
+        JS.putFloat(a, &so, "judge_score", means[i]) catch {};
+        JS.putFloat(a, &so, "objective_penalty", penalties[i]) catch {};
+        JS.putFloat(a, &so, "score", finals[i]) catch {};
+        JS.putFloat(a, &so, "confidence", mean_confs[i]) catch {};
+        JS.putInt(a, &so, "votes", @intCast(votes[i])) catch {};
+        JS.putStr(a, &so, "rationale", providers.utf8Take(rationales[i], 1000)) catch {};
+        score_arr.array.append(so) catch {};
+    }
+    JS.put(a, &dec, "scores", score_arr) catch {};
     const canon = JS.compact(a, dec) catch "";
     const digest = core.sha256Hex(a, canon) catch "";
     JS.putStr(a, &dec, "decision_digest", digest) catch {};
@@ -832,29 +1388,52 @@ const RacerJobCtx = struct {
     }
 };
 
+fn pathInside(child: []const u8, parent: []const u8) bool {
+    if (child.len <= parent.len or !std.mem.startsWith(u8, child, parent)) return false;
+    return child[parent.len] == '/' and parent.len != 0;
+}
+
 pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
     ensureGlobalIo(io);
     if (validRequest(&req)) |m| return .{ .err = a.dupe(u8, m) catch m };
     if (!fsutil.exists(io, req.repo) or !fsutil.isDir(io, req.repo)) return .{ .err = "target repository does not exist" };
-    const root = gitutil.repoRoot(io, a, req.repo) orelse return .{ .err = "target is not a Git repository" };
     const canon_req = fsutil.canonicalize(io, a, req.repo);
-    const canon_root = fsutil.canonicalize(io, a, root);
-    if (!std.mem.eql(u8, canon_req, canon_root)) return .{ .err = "race target must be the repository root" };
-    const base = gitutil.head(io, a, canon_root) orelse return .{ .err = "repository has no HEAD commit" };
-    if (gitutil.isDirty(io, a, canon_root) orelse true) return .{ .err = "target repository is dirty; race requires a clean base" };
+    var workspace_kind: []const u8 = "git";
+    var base: []const u8 = "";
+    var canon_root: []const u8 = canon_req;
+    if (gitutil.repoRoot(io, a, req.repo)) |root| {
+        const cr = fsutil.canonicalize(io, a, root);
+        if (!std.mem.eql(u8, canon_req, cr)) return .{ .err = "race target must be the repository root" };
+        canon_root = cr;
+        base = gitutil.head(io, a, canon_root) orelse return .{ .err = "repository has no HEAD commit" };
+        if (gitutil.isDirty(io, a, canon_root) orelse true) return .{ .err = "target repository is dirty; race requires a clean base" };
+    } else {
+        workspace_kind = "copy";
+        fsutil.makePath(io, racesRoot(io, a));
+    }
     const total_req = req.total_budget orelse blk: {
         const scaled = agents.Budget{ .tokens = req.racer_budget.tokens * @as(i64, @intCast(req.racer_count)) + req.judge_budget.tokens, .cost_usd = req.racer_budget.cost_usd * @as(f64, @floatFromInt(req.racer_count)) + req.judge_budget.cost_usd, .turns = req.racer_budget.turns * @as(i64, @intCast(req.racer_count)) + req.judge_budget.turns, .tools = req.racer_budget.tools * @as(i64, @intCast(req.racer_count)) + req.judge_budget.tools };
         break :blk scaled;
     };
     if (total_req.tokens < req.racer_budget.tokens * @as(i64, @intCast(req.racer_count)) or total_req.cost_usd + 1e-9 < req.racer_budget.cost_usd * @as(f64, @floatFromInt(req.racer_count))) return .{ .err = "total budget is smaller than reserved racer budgets" };
-    // Serialize only worktree setup/cleanup. Racers and validation runs execute outside the
+    // Serialize only workspace setup/cleanup. Racers and validation runs execute outside the
     // target lock so multiple races can run concurrently against one repository.
+    const race_id = std.fmt.allocPrint(a, "race-{s}", .{core.randomHex(io, a, 6) catch "000000"}) catch return .{ .err = "out of memory" };
+    const races_root = fsutil.canonicalize(io, a, racesRoot(io, a));
+    const race_dir = std.fs.path.join(a, &.{ races_root, race_id }) catch return .{ .err = "out of memory" };
+    if (pathInside(race_dir, canon_root)) return .{ .err = "race state directory must not be inside the race target" };
     var target_lock: ?fsutil.FileLock = lockTarget(io, a, canon_root, true) orelse return .{ .err = "another race or apply holds the target repository lock" };
     defer if (target_lock) |*lk| lk.release();
-    const race_id = std.fmt.allocPrint(a, "race-{s}", .{core.randomHex(io, a, 6) catch "000000"}) catch return .{ .err = "out of memory" };
-    const race_dir = std.fs.path.join(a, &.{ racesRoot(io, a), race_id }) catch return .{ .err = "out of memory" };
+    var base_manifest: ?Manifest = null;
+    if (std.mem.eql(u8, workspace_kind, "copy")) {
+        base_manifest = captureManifest(io, a, canon_root) catch |e| return .{ .err = std.fmt.allocPrint(a, "copy workspace rejected: {s}", .{manifestErrorName(e)}) catch "copy workspace rejected" };
+    }
     fsutil.makePath(io, race_dir);
     fsutil.makePath(io, std.fs.path.join(a, &.{ race_dir, "artifacts" }) catch race_dir);
+    if (base_manifest) |*bm| {
+        const mp = std.fs.path.join(a, &.{ race_dir, "base_manifest.json" }) catch "";
+        fsutil.atomicWriteJson(io, a, mp, manifestToJ(a, bm) catch JS.obj(), 0o600) catch {};
+    }
     const r = a.create(Race) catch return .{ .err = "out of memory" };
     var racers = a.alloc(Racer, req.racer_count) catch return .{ .err = "out of memory" };
     for (0..req.racer_count) |i| {
@@ -866,6 +1445,8 @@ pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
         .task = a.dupe(u8, req.task) catch req.task,
         .repo = canon_root,
         .base_sha = base,
+        .workspace_kind = workspace_kind,
+        .base_manifest_sha = if (base_manifest) |bm| bm.sha else "",
         .status = .created,
         .created = core.now(),
         .updated = core.now(),
@@ -879,9 +1460,19 @@ pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
     for (order, 0..) |racer_idx, pos| r.racers[racer_idx].label = labelFor(pos);
     save(io, a, r);
     raceEvent(io, a, race_dir, "race_created", JS.obj());
-    // Create all isolated worktrees first so failure leaves target untouched.
+    // Create all isolated workspaces first so failure leaves target untouched.
     for (r.racers) |*rc| {
-        if (gitutil.worktreeAdd(io, a, canon_root, rc.worktree, base)) |m| {
+        if (std.mem.eql(u8, workspace_kind, "copy")) {
+            if (base_manifest) |*bm| {
+                copyManifestWorkspace(io, a, canon_root, rc.worktree, bm) catch |e| {
+                    r.status = .failed;
+                    r.error_text = std.fmt.allocPrint(a, "copy workspace creation failed: {s}", .{manifestErrorName(e)}) catch "copy workspace creation failed";
+                    cleanupWorktrees(io, a, r);
+                    save(io, a, r);
+                    return .{ .ok = race_id };
+                };
+            }
+        } else if (gitutil.worktreeAdd(io, a, canon_root, rc.worktree, base)) |m| {
             r.status = .failed;
             r.error_text = std.fmt.allocPrint(a, "worktree creation failed: {s}", .{m}) catch "worktree creation failed";
             cleanupWorktrees(io, a, r);
@@ -941,7 +1532,7 @@ pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
     }
     if (r.status == .running) {
         // Freeze results before validation.
-        _ = unfreezeJson(io, a, r, &req, backend);
+        _ = unfreezeJson(io, a, r, &req, backend, if (base_manifest) |*bm| bm else null);
         if (cancelRequested(io, a, r)) {
             r.status = .canceled;
             r.error_text = "canceled";
@@ -974,32 +1565,69 @@ pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
         const packet = buildPacket(a, r, &req);
         const packet_path = std.fs.path.join(a, &.{ race_dir, "judge_packet.json" }) catch "";
         fsutil.writeFile(io, a, packet_path, JS.default(a, packet) catch "", 0o600) catch {};
-        const jr = backend.judge(backend.ctx, &req, race_id, race_dir, packet);
-        const ju = agents.Budget{ .tokens = jr.usage.tokens, .cost_usd = jr.usage.cost_usd, .turns = jr.usage.turns, .tools = jr.usage.tools };
-        r.spent = budgetAdd(r.spent, ju);
+        var jrs: std.ArrayList(JudgeResult) = .empty;
+        var judge_usage = agents.Budget{};
+        for (0..req.judge_count) |ji| {
+            if (cancelRequested(io, a, r)) break;
+            const jr = backend.judge(backend.ctx, &req, race_id, race_dir, packet);
+            const ju = agents.Budget{ .tokens = jr.usage.tokens, .cost_usd = jr.usage.cost_usd, .turns = jr.usage.turns, .tools = jr.usage.tools };
+            judge_usage = budgetAdd(judge_usage, ju);
+            jrs.append(a, jr) catch break;
+            var one = JS.obj();
+            JS.putInt(a, &one, "judge", @intCast(ji)) catch {};
+            JS.putBool(a, &one, "abstain", jr.abstain) catch {};
+            JS.putStr(a, &one, "reason", jr.reason) catch {};
+            var scs = JS.arr(a);
+            for (jr.scores) |s| {
+                var so = JS.obj();
+                JS.putStr(a, &so, "label", s.label) catch {};
+                JS.putFloat(a, &so, "score", s.score) catch {};
+                JS.putFloat(a, &so, "confidence", s.confidence) catch {};
+                JS.putStr(a, &so, "rationale", s.rationale) catch {};
+                scs.array.append(so) catch {};
+            }
+            JS.put(a, &one, "scores", scs) catch {};
+            raceEvent(io, a, race_dir, "judge_finished", one);
+        }
+        r.spent = budgetAdd(r.spent, judge_usage);
+        var jr_j = JS.obj();
+        JS.putInt(a, &jr_j, "judge_count", @intCast(jrs.items.len)) catch {};
+        JS.putStr(a, &jr_j, "policy_version", POLICY_VERSION) catch {};
+        JS.put(a, &jr_j, "policy", policyJ(a, &req)) catch {};
+        JS.put(a, &jr_j, "responses", blk: {
+            var all = JS.arr(a);
+            for (jrs.items) |jr| {
+                var one = JS.obj();
+                JS.putBool(a, &one, "abstain", jr.abstain) catch {};
+                JS.putStr(a, &one, "reason", jr.reason) catch {};
+                var scs = JS.arr(a);
+                for (jr.scores) |s| {
+                    var so = JS.obj();
+                    JS.putStr(a, &so, "label", s.label) catch {};
+                    JS.putFloat(a, &so, "score", s.score) catch {};
+                    JS.putFloat(a, &so, "confidence", s.confidence) catch {};
+                    JS.putStr(a, &so, "rationale", s.rationale) catch {};
+                    scs.array.append(so) catch {};
+                }
+                JS.put(a, &one, "scores", scs) catch {};
+                all.array.append(one) catch {};
+            }
+            break :blk all;
+        }) catch {};
         if (cancelRequested(io, a, r)) {
             r.status = .canceled;
             r.error_text = "canceled during judging";
         } else if (r.spent.tokens > r.total_budget.tokens or r.spent.cost_usd > r.total_budget.cost_usd + 1e-9) {
             r.status = .needs_human;
             r.error_text = "race budget exhausted before selection";
+        } else if (judge_usage.tokens > req.judge_budget.tokens or judge_usage.cost_usd > req.judge_budget.cost_usd + 1e-9 or judge_usage.turns > req.judge_budget.turns or judge_usage.tools > req.judge_budget.tools) {
+            r.status = .needs_human;
+            r.error_text = "judge budget exceeded before selection";
         } else {
-            selectWinner(a, r, jr);
+            selectWinnerMulti(a, r, jrs.items, &req);
         }
-        var jr_j = JS.obj();
-        JS.putBool(a, &jr_j, "abstain", jr.abstain) catch {};
-        JS.putStr(a, &jr_j, "reason", jr.reason) catch {};
-        var scs = JS.arr(a);
-        for (jr.scores) |s| {
-            var so = JS.obj();
-            JS.putStr(a, &so, "label", s.label) catch {};
-            JS.putFloat(a, &so, "score", s.score) catch {};
-            JS.putFloat(a, &so, "confidence", s.confidence) catch {};
-            JS.putStr(a, &so, "rationale", s.rationale) catch {};
-            scs.array.append(so) catch {};
-        }
-        JS.put(a, &jr_j, "scores", scs) catch {};
         fsutil.writeFile(io, a, std.fs.path.join(a, &.{ race_dir, "judge_response.json" }) catch "", JS.default(a, jr_j) catch "", 0o600) catch {};
+        fsutil.writeFile(io, a, std.fs.path.join(a, &.{ race_dir, "judge_responses.json" }) catch "", JS.default(a, jr_j) catch "", 0o600) catch {};
         raceEvent(io, a, race_dir, "judge_finished", jr_j);
     }
     if (r.status == .canceled) raceEvent(io, a, race_dir, "race_canceled", JS.obj());
@@ -1073,9 +1701,7 @@ fn parsePatchPaths(a: Allocator, patch: []const u8) union(enum) { ok: []const []
         if (std.mem.startsWith(u8, line, "--- a/")) raw = line[6..] else if (std.mem.startsWith(u8, line, "+++ b/")) raw = line[6..];
         if (raw) |p| {
             const path = std.mem.trim(u8, p, " \t\r\n");
-            if (path.len == 0 or path.len > 4096 or std.fs.path.isAbsolute(path) or std.mem.indexOfScalar(u8, path, 0) != null) return .{ .err = "patch contains an unsafe path" };
-            var segs = std.mem.splitScalar(u8, path, '/');
-            while (segs.next()) |seg| if (std.mem.eql(u8, seg, "..")) return .{ .err = "patch path escapes the repository" };
+            if (!safeRelativePath(path)) return .{ .err = "patch contains an unsafe path" };
             var dup = false;
             for (paths.items) |x| if (std.mem.eql(u8, x, path)) {
                 dup = true;
@@ -1086,34 +1712,312 @@ fn parsePatchPaths(a: Allocator, patch: []const u8) union(enum) { ok: []const []
     return .{ .ok = paths.toOwnedSlice(a) catch &.{} };
 }
 
-fn rollbackApply(io: Io, a: Allocator, repo: []const u8, safeguard: J, paths: []const []const u8) bool {
-    var ok = true;
+const CopyFile = struct {
+    path: []const u8,
+    mode: u32,
+    sha: []const u8,
+    data: []const u8,
+};
+
+const CopyPatch = struct {
+    base_sha: []const u8,
+    manifest_sha: []const u8,
+    files: []CopyFile,
+    deletes: []const []const u8,
+    paths: []const []const u8,
+};
+
+fn parseCopyPatch(a: Allocator, raw: []const u8) union(enum) { ok: CopyPatch, err: []const u8 } {
+    const v = JS.parse(a, raw) catch return .{ .err = "copy patch is not valid JSON" };
+    if (v != .object) return .{ .err = "copy patch must be an object" };
+    if (!std.mem.eql(u8, JS.string(v, "format") orelse "", "tokencode-copy-patch-v1")) return .{ .err = "unsupported copy patch format" };
+    const base_sha = JS.string(v, "base_manifest_sha") orelse return .{ .err = "copy patch is missing base manifest" };
+    const manifest_sha = JS.string(v, "manifest_sha") orelse "";
+    var files: std.ArrayList(CopyFile) = .empty;
+    var deletes: std.ArrayList([]const u8) = .empty;
+    var paths: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(a);
+    if (JS.get(v, "files")) |fv| {
+        if (fv != .array) return .{ .err = "copy patch files must be an array" };
+        for (fv.array.items) |f| {
+            if (f != .object) return .{ .err = "copy patch file entry must be an object" };
+            const path = JS.string(f, "path") orelse return .{ .err = "copy patch file needs a path" };
+            if (!safeRelativePath(path)) return .{ .err = "copy patch contains an unsafe path" };
+            if (seen.contains(path)) return .{ .err = "copy patch contains duplicate paths" };
+            seen.put(a, path, {}) catch return .{ .err = "out of memory" };
+            if (!std.mem.eql(u8, JS.string(f, "op") orelse "upsert", "upsert")) return .{ .err = "copy patch file op must be upsert" };
+            const mode_i = JS.intField(f, "mode");
+            if (mode_i < 0 or mode_i > 0o777) return .{ .err = "copy patch mode is out of range" };
+            const size_i = JS.intField(f, "size");
+            if (size_i < 0 or size_i > MAX_FALLBACK_FILE_BYTES) return .{ .err = "copy patch file size is out of range" };
+            const sha = JS.string(f, "sha256") orelse return .{ .err = "copy patch file needs sha256" };
+            const b64 = JS.string(f, "data_base64") orelse return .{ .err = "copy patch file needs data_base64" };
+            const dec_len = std.base64.standard.Decoder.calcSizeForSlice(b64) catch return .{ .err = "copy patch has invalid base64" };
+            if (dec_len > MAX_FALLBACK_FILE_BYTES or dec_len != @as(usize, @intCast(size_i))) return .{ .err = "copy patch decoded size mismatch" };
+            const data = a.alloc(u8, dec_len) catch return .{ .err = "out of memory" };
+            std.base64.standard.Decoder.decode(data, b64) catch return .{ .err = "copy patch has invalid base64" };
+            const actual_sha = core.sha256Hex(a, data) catch "";
+            if (!std.mem.eql(u8, sha, actual_sha)) return .{ .err = "copy patch file digest mismatch" };
+            files.append(a, .{ .path = path, .mode = @intCast(mode_i), .sha = sha, .data = data }) catch return .{ .err = "out of memory" };
+            paths.append(a, path) catch return .{ .err = "out of memory" };
+        }
+    }
+    if (JS.get(v, "deletes")) |dv| {
+        if (dv == .array) for (dv.array.items) |x| {
+            const path = JS.strOf(x) orelse return .{ .err = "copy patch delete path must be a string" };
+            if (!safeRelativePath(path)) return .{ .err = "copy patch contains an unsafe delete path" };
+            if (seen.contains(path)) return .{ .err = "copy patch contains duplicate paths" };
+            seen.put(a, path, {}) catch return .{ .err = "out of memory" };
+            deletes.append(a, a.dupe(u8, path) catch path) catch return .{ .err = "out of memory" };
+            paths.append(a, a.dupe(u8, path) catch path) catch return .{ .err = "out of memory" };
+        };
+    }
+    return .{ .ok = .{
+        .base_sha = a.dupe(u8, base_sha) catch base_sha,
+        .manifest_sha = a.dupe(u8, manifest_sha) catch manifest_sha,
+        .files = files.toOwnedSlice(a) catch &.{},
+        .deletes = deletes.toOwnedSlice(a) catch &.{},
+        .paths = paths.toOwnedSlice(a) catch &.{},
+    } };
+}
+
+fn applyCopyPatch(io: Io, a: Allocator, repo: []const u8, cp: *const CopyPatch) union(enum) { ok: void, err: []const u8 } {
+    for (cp.files) |f| {
+        const full = std.fs.path.join(a, &.{ repo, f.path }) catch return .{ .err = "out of memory" };
+        fsutil.writeFile(io, a, full, f.data, f.mode) catch |e| return .{ .err = std.fmt.allocPrint(a, "cannot write {s}: {s}", .{ f.path, @errorName(e) }) catch "copy apply write failed" };
+    }
+    for (cp.deletes) |p| {
+        const full = std.fs.path.join(a, &.{ repo, p }) catch return .{ .err = "out of memory" };
+        fsutil.removeFile(io, full);
+        if (fsutil.exists(io, full)) return .{ .err = std.fmt.allocPrint(a, "cannot delete {s}", .{p}) catch "copy apply delete failed" };
+    }
+    return .{ .ok = {} };
+}
+
+fn verifyCopyPatch(io: Io, a: Allocator, repo: []const u8, cp: *const CopyPatch) union(enum) { ok: void, err: []const u8 } {
+    for (cp.files) |f| {
+        const full = std.fs.path.join(a, &.{ repo, f.path }) catch return .{ .err = "out of memory" };
+        const data = fsutil.readFile(io, a, full, MAX_FALLBACK_FILE_BYTES) orelse return .{ .err = std.fmt.allocPrint(a, "applied file missing or too large: {s}", .{f.path}) catch "verify failed" };
+        const actual = core.sha256Hex(a, data) catch "";
+        if (!std.mem.eql(u8, actual, f.sha)) return .{ .err = std.fmt.allocPrint(a, "applied file digest mismatch: {s}", .{f.path}) catch "verify failed" };
+        const st = Io.Dir.cwd().statFile(io, full, .{}) catch return .{ .err = "applied file stat failed" };
+        if ((@as(u32, @intCast(st.permissions.toMode())) & 0o777) != f.mode) return .{ .err = std.fmt.allocPrint(a, "applied file mode mismatch: {s}", .{f.path}) catch "verify failed" };
+    }
+    for (cp.deletes) |p| {
+        const full = std.fs.path.join(a, &.{ repo, p }) catch return .{ .err = "out of memory" };
+        if (fsutil.exists(io, full)) return .{ .err = std.fmt.allocPrint(a, "deleted file still exists: {s}", .{p}) catch "verify failed" };
+    }
+    return .{ .ok = {} };
+}
+
+const RollbackOutcome = struct {
+    ok: bool,
+    failed_paths: []const []const u8,
+    error_text: []const u8 = "",
+};
+
+fn rollbackApply(io: Io, a: Allocator, repo: []const u8, safeguard: J, paths: []const []const u8, hooks: ?*const ApplyHooks) RollbackOutcome {
+    var failed: std.ArrayList([]const u8) = .empty;
     for (paths) |path| {
-        const full = std.fs.path.join(a, &.{ repo, path }) catch continue;
+        var skip = false;
+        if (hooks) |h| {
+            if (h.fail_rollback_path) |fp| {
+                if (std.mem.eql(u8, fp, path)) skip = true;
+            }
+        }
+        if (skip) {
+            failed.append(a, a.dupe(u8, path) catch path) catch {};
+            continue;
+        }
+        const full = std.fs.path.join(a, &.{ repo, path }) catch {
+            failed.append(a, path) catch {};
+            continue;
+        };
         var existed = false;
         var backup: []const u8 = "";
-        if (JS.get(safeguard, "files")) |fv| if (fv == .array) for (fv.array.items) |x| {
-            if (std.mem.eql(u8, JS.string(x, "path") orelse "", path)) {
-                existed = JS.truthy(JS.get(x, "existed") orelse .null);
-                backup = JS.string(x, "backup") orelse "";
-            }
-        };
+        var mode: u32 = 0;
+        var found = false;
+        if (JS.get(safeguard, "files")) |fv| {
+            if (fv == .array) for (fv.array.items) |x| {
+                if (std.mem.eql(u8, JS.string(x, "path") orelse "", path)) {
+                    existed = JS.truthy(JS.get(x, "existed") orelse .null);
+                    backup = JS.string(x, "backup") orelse "";
+                    mode = @intCast(@max(0, JS.intField(x, "mode")));
+                    found = true;
+                }
+            };
+        }
+        if (!found) {
+            failed.append(a, a.dupe(u8, path) catch path) catch {};
+            continue;
+        }
         if (existed) {
+            if (backup.len == 0) {
+                failed.append(a, a.dupe(u8, path) catch path) catch {};
+                continue;
+            }
             const data = fsutil.readFileNoLimit(io, a, backup) orelse {
-                ok = false;
+                failed.append(a, a.dupe(u8, path) catch path) catch {};
                 continue;
             };
-            fsutil.writeFile(io, a, full, data, null) catch {
-                ok = false;
+            fsutil.writeFile(io, a, full, data, if (mode != 0) mode else null) catch {
+                failed.append(a, a.dupe(u8, path) catch path) catch {};
             };
         } else {
             fsutil.removeFile(io, full);
+            if (fsutil.exists(io, full)) failed.append(a, a.dupe(u8, path) catch path) catch {};
         }
     }
-    return ok;
+    const failed_paths = failed.toOwnedSlice(a) catch &.{};
+    var err_text: []const u8 = "";
+    if (failed_paths.len != 0) {
+        var buf: std.ArrayList(u8) = .empty;
+        for (failed_paths, 0..) |fp, i| {
+            if (i != 0) buf.appendSlice(a, ",") catch {};
+            buf.appendSlice(a, fp) catch {};
+        }
+        err_text = buf.toOwnedSlice(a) catch "rollback failed";
+    }
+    return .{ .ok = failed_paths.len == 0, .failed_paths = failed_paths, .error_text = err_text };
+}
+
+fn applyJournalPath(a: Allocator, dir: []const u8) []const u8 {
+    return std.fs.path.join(a, &.{ dir, "apply_journal.json" }) catch "";
+}
+
+fn writeApplyJournal(io: Io, a: Allocator, r: *Race, phase: []const u8, safeguard: J, paths: []const []const u8, target_head: []const u8) void {
+    var j = JS.obj();
+    JS.putStr(a, &j, "race_id", r.id) catch {};
+    JS.putStr(a, &j, "phase", phase) catch {};
+    JS.putStr(a, &j, "workspace_kind", r.workspace_kind) catch {};
+    JS.putStr(a, &j, "repo", r.repo) catch {};
+    JS.putStr(a, &j, "base_sha", r.base_sha) catch {};
+    JS.putStr(a, &j, "base_manifest_sha", r.base_manifest_sha) catch {};
+    JS.putStr(a, &j, "target_head", target_head) catch {};
+    JS.put(a, &j, "safeguard", safeguard) catch {};
+    var arr = JS.arr(a);
+    for (paths) |p| arr.array.append(JS.str(p)) catch {};
+    JS.put(a, &j, "paths", arr) catch {};
+    fsutil.atomicWriteJson(io, a, applyJournalPath(a, r.dir), j, 0o600) catch {};
+}
+
+fn clearApplyJournal(io: Io, a: Allocator, r: *Race) void {
+    fsutil.removeFile(io, applyJournalPath(a, r.dir));
+}
+
+fn checkpoint(hooks: ApplyHooks, phase: ApplyPhase) enum { ok, fail, crash } {
+    if (hooks.crash_at) |x| if (x == phase) return .crash;
+    if (hooks.fail_at) |x| if (x == phase) return .fail;
+    return .ok;
+}
+
+fn applyRollbackResult(io: Io, a: Allocator, r: *Race, safeguard: J, paths: []const []const u8, hooks: ?*const ApplyHooks, reason: []const u8) OpResult {
+    const out = rollbackApply(io, a, r.repo, safeguard, paths, hooks);
+    var data = JS.obj();
+    JS.putStr(a, &data, "reason", reason) catch {};
+    JS.putBool(a, &data, "ok", out.ok) catch {};
+    JS.putStr(a, &data, "failed", out.error_text) catch {};
+    var fp = JS.arr(a);
+    for (out.failed_paths) |p| fp.array.append(JS.str(p)) catch {};
+    JS.put(a, &data, "failed_paths", fp) catch {};
+    raceEvent(io, a, r.dir, "apply_rollback", data);
+    const msg = if (out.ok)
+        std.fmt.allocPrint(a, "apply failed: {s}; rollback=ok", .{reason}) catch "apply failed; rollback=ok"
+    else
+        std.fmt.allocPrint(a, "apply failed: {s}; rollback=failed ({s})", .{ reason, out.error_text }) catch "apply failed; rollback=failed";
+    r.apply_error = msg;
+    if (out.ok) clearApplyJournal(io, a, r);
+    save(io, a, r);
+    return .{ .err = msg };
+}
+
+fn applyCrashResult(io: Io, a: Allocator, r: *Race, phase: ApplyPhase) OpResult {
+    const msg = std.fmt.allocPrint(a, "injected crash at apply phase {s}; journal retained for recover()", .{phase.name()}) catch "injected apply crash";
+    r.apply_error = msg;
+    save(io, a, r);
+    return .{ .err = msg };
+}
+
+fn createSafeguard(io: Io, a: Allocator, r: *Race, paths: []const []const u8, patch_path: []const u8, target_head: []const u8) union(enum) { ok: J, err: []const u8 } {
+    const safeguard_dir = std.fs.path.join(a, &.{ r.dir, "safeguard" }) catch return .{ .err = "out of memory" };
+    fsutil.makePath(io, safeguard_dir);
+    var backup_entries = JS.arr(a);
+    for (paths) |path| {
+        if (!safeRelativePath(path)) return .{ .err = "unsafe apply path" };
+        const full = std.fs.path.join(a, &.{ r.repo, path }) catch return .{ .err = "out of memory" };
+        if (fsutil.exists(io, full) and fsutil.isDir(io, full)) return .{ .err = std.fmt.allocPrint(a, "apply path is a directory: {s}", .{path}) catch "apply conflict" };
+        const existed = fsutil.exists(io, full);
+        var backup_path: []const u8 = "";
+        var mode: u32 = 0o644;
+        if (existed) {
+            const st = Io.Dir.cwd().statFile(io, full, .{}) catch return .{ .err = "cannot stat target file for safeguard" };
+            if (st.size > 64 * 1024 * 1024) return .{ .err = "target file too large for safeguard" };
+            mode = @intCast(st.permissions.toMode() & 0o777);
+            backup_path = std.fs.path.join(a, &.{ safeguard_dir, path }) catch return .{ .err = "out of memory" };
+            const data = fsutil.readFileNoLimit(io, a, full) orelse return .{ .err = "cannot read target file for safeguard" };
+            fsutil.writeFile(io, a, backup_path, data, 0o600) catch return .{ .err = "cannot write safeguard backup" };
+        }
+        var e = JS.obj();
+        JS.putStr(a, &e, "path", path) catch {};
+        JS.putBool(a, &e, "existed", existed) catch {};
+        JS.putStr(a, &e, "backup", backup_path) catch {};
+        JS.putInt(a, &e, "mode", @intCast(mode)) catch {};
+        backup_entries.array.append(e) catch {};
+    }
+    var safeguard = JS.obj();
+    JS.put(a, &safeguard, "files", backup_entries) catch {};
+    JS.putStr(a, &safeguard, "target_head", target_head) catch {};
+    JS.putStr(a, &safeguard, "patch_path", patch_path) catch {};
+    JS.putStr(a, &safeguard, "workspace_kind", r.workspace_kind) catch {};
+    return .{ .ok = safeguard };
+}
+
+fn recoverApplyJournal(io: Io, a: Allocator, r: *Race, hooks: ?*const ApplyHooks) union(enum) { none, ok: J, err: []const u8 } {
+    const jp = applyJournalPath(a, r.dir);
+    if (!fsutil.exists(io, jp)) return .none;
+    if (r.status == .applied) {
+        clearApplyJournal(io, a, r);
+        return .{ .ok = JS.obj() };
+    }
+    const j = fsutil.readJson(io, a, jp) orelse return .{ .err = "apply journal is corrupt; manual inspection required" };
+    if (j != .object) return .{ .err = "apply journal is invalid" };
+    const repo = JS.string(j, "repo") orelse "";
+    if (!std.mem.eql(u8, repo, r.repo)) return .{ .err = "apply journal target does not match the race target" };
+    const phase = JS.string(j, "phase") orelse "unknown";
+    const safeguard = JS.get(j, "safeguard") orelse return .{ .err = "apply journal is missing safeguard" };
+    if (safeguard != .object) return .{ .err = "apply journal safeguard is invalid" };
+    var paths: std.ArrayList([]const u8) = .empty;
+    if (JS.get(j, "paths")) |pv| if (pv == .array) for (pv.array.items) |x| {
+        const p = JS.strOf(x) orelse return .{ .err = "apply journal path is invalid" };
+        if (!safeRelativePath(p)) return .{ .err = "apply journal contains an unsafe path" };
+        paths.append(a, a.dupe(u8, p) catch p) catch return .{ .err = "out of memory" };
+    };
+    const out = rollbackApply(io, a, r.repo, safeguard, paths.items, hooks);
+    var data = JS.obj();
+    JS.putStr(a, &data, "phase", phase) catch {};
+    JS.putBool(a, &data, "ok", out.ok) catch {};
+    JS.putStr(a, &data, "failed", out.error_text) catch {};
+    var fp = JS.arr(a);
+    for (out.failed_paths) |p| fp.array.append(JS.str(p)) catch {};
+    JS.put(a, &data, "failed_paths", fp) catch {};
+    raceEvent(io, a, r.dir, "apply_recovery", data);
+    if (!out.ok) {
+        r.apply_error = std.fmt.allocPrint(a, "interrupted apply rollback failed for {s}", .{out.error_text}) catch "interrupted apply rollback failed";
+        save(io, a, r);
+        return .{ .err = r.apply_error.? };
+    }
+    clearApplyJournal(io, a, r);
+    r.apply_error = null;
+    save(io, a, r);
+    return .{ .ok = data };
 }
 
 pub fn apply(io: Io, a: Allocator, id: []const u8, authorize: bool) OpResult {
+    return applyWithHooks(io, a, id, authorize, .{});
+}
+
+pub fn applyWithHooks(io: Io, a: Allocator, id: []const u8, authorize: bool, hooks: ApplyHooks) OpResult {
     const dir = std.fs.path.join(a, &.{ racesRoot(io, a), id }) catch return .{ .err = "out of memory" };
     const r = load(io, a, dir) orelse return .{ .err = "race not found" };
     if (r.status == .applied) {
@@ -1132,94 +2036,161 @@ pub fn apply(io: Io, a: Allocator, id: []const u8, authorize: bool) OpResult {
     const patch_raw = fsutil.readFileNoLimit(io, a, winner.patch_path) orelse return .{ .err = "winner patch artifact is missing" };
     const actual_patch_sha = core.sha256Hex(a, patch_raw) catch "";
     if (!std.mem.eql(u8, expected_patch_sha, actual_patch_sha)) return .{ .err = "winner patch digest does not match the decision" };
-    const patch_paths = switch (parsePatchPaths(a, patch_raw)) {
-        .ok => |p| p,
-        .err => |m| return .{ .err = m },
-    };
-    if (patch_paths.len == 0) return .{ .err = "winner patch is empty" };
+    const parsed_patch = JS.parse(a, patch_raw) catch null;
+    const is_copy_patch = parsed_patch != null and parsed_patch.? == .object and std.mem.eql(u8, JS.string(parsed_patch.?, "format") orelse "", "tokencode-copy-patch-v1");
+    var copy_patch: ?CopyPatch = null;
+    var patch_paths: []const []const u8 = &.{};
+    if (is_copy_patch) {
+        const cp = switch (parseCopyPatch(a, patch_raw)) {
+            .ok => |x| x,
+            .err => |m| return .{ .err = m },
+        };
+        if (!std.mem.eql(u8, cp.base_sha, r.base_manifest_sha)) return .{ .err = "copy patch base manifest does not match the race base" };
+        if (cp.paths.len == 0) return .{ .err = "winner patch is empty" };
+        copy_patch = cp;
+        patch_paths = cp.paths;
+    } else {
+        if (std.mem.eql(u8, r.workspace_kind, "copy")) return .{ .err = "copy race requires a copy patch artifact" };
+        patch_paths = switch (parsePatchPaths(a, patch_raw)) {
+            .ok => |p| p,
+            .err => |m| return .{ .err = m },
+        };
+        if (patch_paths.len == 0) return .{ .err = "winner patch is empty" };
+    }
     var target_lock = lockTarget(io, a, r.repo, false) orelse return .{ .err = "another race or apply holds the target repository lock" };
     defer target_lock.release();
-    const cur_head = gitutil.head(io, a, r.repo) orelse return .{ .err = "target repository is unreadable" };
-    if (!std.mem.eql(u8, cur_head, r.base_sha)) {
-        r.apply_error = "target HEAD moved since the race base was pinned";
-        save(io, a, r);
-        return .{ .err = "target HEAD moved since the race base was pinned" };
-    }
-    if (gitutil.isDirty(io, a, r.repo) orelse true) {
-        r.apply_error = "target working tree is dirty; refusing to apply";
-        save(io, a, r);
-        return .{ .err = "target working tree is dirty; refusing to apply" };
-    }
-    // Safeguard backups before any write.
-    const safeguard_dir = std.fs.path.join(a, &.{ r.dir, "safeguard" }) catch return .{ .err = "out of memory" };
-    fsutil.makePath(io, safeguard_dir);
-    var backup_entries = JS.arr(a);
-    for (patch_paths) |path| {
-        const full = std.fs.path.join(a, &.{ r.repo, path }) catch return .{ .err = "out of memory" };
-        const existed = fsutil.exists(io, full) and !fsutil.isDir(io, full);
-        var backup_path: []const u8 = "";
-        if (existed) {
-            backup_path = std.fs.path.join(a, &.{ safeguard_dir, path }) catch return .{ .err = "out of memory" };
-            const data = fsutil.readFileNoLimit(io, a, full) orelse return .{ .err = "cannot read target file for safeguard" };
-            fsutil.writeFile(io, a, backup_path, data, 0o600) catch return .{ .err = "cannot write safeguard backup" };
+    if (fsutil.exists(io, applyJournalPath(a, r.dir))) {
+        switch (recoverApplyJournal(io, a, r, null)) {
+            .none => {},
+            .ok => {},
+            .err => |m| return .{ .err = m },
         }
-        var e = JS.obj();
-        JS.putStr(a, &e, "path", path) catch {};
-        JS.putBool(a, &e, "existed", existed) catch {};
-        JS.putStr(a, &e, "backup", backup_path) catch {};
-        backup_entries.array.append(e) catch {};
     }
-    var safeguard = JS.obj();
-    JS.put(a, &safeguard, "files", backup_entries) catch {};
-    JS.putStr(a, &safeguard, "target_head", cur_head) catch {};
-    JS.putStr(a, &safeguard, "patch_path", winner.patch_path) catch {};
-
-    const patch_abs = std.fs.path.join(a, &.{ r.repo, ".git", "tokencode-race-apply.patch" }) catch "";
-    fsutil.writeFile(io, a, patch_abs, patch_raw, 0o600) catch return .{ .err = "cannot stage apply patch file" };
-    defer fsutil.removeFile(io, patch_abs);
-    switch (gitutil.ok(io, a, r.repo, &.{ "apply", "--check", patch_abs }, 65536)) {
-        .ok => {},
+    var target_head: []const u8 = "";
+    if (is_copy_patch) {
+        const cur = captureManifest(io, a, r.repo) catch |e| {
+            r.apply_error = std.fmt.allocPrint(a, "target workspace is unsafe or unreadable: {s}", .{manifestErrorName(e)}) catch "target unreadable";
+            save(io, a, r);
+            return .{ .err = r.apply_error.? };
+        };
+        if (!std.mem.eql(u8, cur.sha, r.base_manifest_sha)) {
+            r.apply_error = "target workspace changed since the race base was pinned";
+            save(io, a, r);
+            return .{ .err = r.apply_error.? };
+        }
+    } else {
+        target_head = gitutil.head(io, a, r.repo) orelse return .{ .err = "target repository is unreadable" };
+        if (!std.mem.eql(u8, target_head, r.base_sha)) {
+            r.apply_error = "target HEAD moved since the race base was pinned";
+            save(io, a, r);
+            return .{ .err = r.apply_error.? };
+        }
+        if (gitutil.isDirty(io, a, r.repo) orelse true) {
+            r.apply_error = "target working tree is dirty; refusing to apply";
+            save(io, a, r);
+            return .{ .err = r.apply_error.? };
+        }
+    }
+    const safeguard = switch (createSafeguard(io, a, r, patch_paths, winner.patch_path, target_head)) {
+        .ok => |v| v,
         .err => |m| {
             r.apply_error = m;
             save(io, a, r);
-            return .{ .err = "patch does not apply cleanly to the target" };
+            return .{ .err = m };
         },
-    }
-    var apply_ok = true;
-    var apply_err: []const u8 = "";
-    switch (gitutil.ok(io, a, r.repo, &.{ "apply", patch_abs }, 65536)) {
+    };
+    writeApplyJournal(io, a, r, "backup", safeguard, patch_paths, target_head);
+    switch (checkpoint(hooks, .after_backup)) {
         .ok => {},
-        .err => |m| {
-            apply_ok = false;
-            apply_err = m;
-        },
+        .fail => return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, "injected failure after backup"),
+        .crash => return applyCrashResult(io, a, r, .after_backup),
     }
-    if (apply_ok) {
-        // Post-apply verification: changed files exist and reverse-check succeeds.
-        switch (gitutil.ok(io, a, r.repo, &.{ "apply", "--check", "--reverse", patch_abs }, 65536)) {
+    const patch_abs = if (is_copy_patch) "" else (std.fs.path.join(a, &.{ r.repo, ".git", "tokencode-race-apply.patch" }) catch "");
+    defer if (patch_abs.len != 0) fsutil.removeFile(io, patch_abs);
+    if (!is_copy_patch) {
+        fsutil.writeFile(io, a, patch_abs, patch_raw, 0o600) catch |e| {
+            return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, std.fmt.allocPrint(a, "cannot stage patch: {s}", .{@errorName(e)}) catch "stage failed");
+        };
+    }
+    writeApplyJournal(io, a, r, "staged", safeguard, patch_paths, target_head);
+    switch (checkpoint(hooks, .after_stage)) {
+        .ok => {},
+        .fail => return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, "injected failure after staging"),
+        .crash => return applyCrashResult(io, a, r, .after_stage),
+    }
+    if (!is_copy_patch) {
+        var check_err: ?[]const u8 = null;
+        if (hooks.force_conflict) {
+            check_err = "injected apply conflict";
+        } else switch (gitutil.ok(io, a, r.repo, &.{ "apply", "--check", patch_abs }, 65536)) {
             .ok => {},
-            .err => |m| {
-                apply_ok = false;
-                apply_err = m;
-            },
+            .err => |m| check_err = m,
         }
-        for (patch_paths) |path| {
-            const full = std.fs.path.join(a, &.{ r.repo, path }) catch continue;
-            // A deleted file is allowed if it was in the patch; existence is not required here.
-            _ = full;
+        if (check_err) |m| {
+            clearApplyJournal(io, a, r);
+            r.apply_error = m;
+            save(io, a, r);
+            return .{ .err = "patch does not apply cleanly to the target" };
         }
-    }
-    if (!apply_ok) {
-        const rolled = rollbackApply(io, a, r.repo, safeguard, patch_paths);
-        r.apply_error = std.fmt.allocPrint(a, "apply failed: {s}; rollback={s}", .{ apply_err, if (rolled) "ok" else "failed" }) catch "apply failed";
+    } else if (hooks.force_conflict) {
+        clearApplyJournal(io, a, r);
+        r.apply_error = "injected apply conflict";
         save(io, a, r);
-        return .{ .err = r.apply_error.? };
+        return .{ .err = "patch does not apply cleanly to the target" };
+    }
+    writeApplyJournal(io, a, r, "mutating", safeguard, patch_paths, target_head);
+    var apply_err: ?[]const u8 = null;
+    if (is_copy_patch) {
+        switch (applyCopyPatch(io, a, r.repo, &copy_patch.?)) {
+            .ok => {},
+            .err => |m| apply_err = m,
+        }
+    } else switch (gitutil.ok(io, a, r.repo, &.{ "apply", patch_abs }, 65536)) {
+        .ok => {},
+        .err => |m| apply_err = m,
+    }
+    if (apply_err) |m| return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, m);
+    writeApplyJournal(io, a, r, "mutated", safeguard, patch_paths, target_head);
+    switch (checkpoint(hooks, .after_mutate)) {
+        .ok => {},
+        .fail => return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, "injected failure after mutation"),
+        .crash => return applyCrashResult(io, a, r, .after_mutate),
+    }
+    writeApplyJournal(io, a, r, "verifying", safeguard, patch_paths, target_head);
+    switch (checkpoint(hooks, .before_verify)) {
+        .ok => {},
+        .fail => return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, "injected failure before verification"),
+        .crash => return applyCrashResult(io, a, r, .before_verify),
+    }
+    var verify_err: ?[]const u8 = null;
+    if (is_copy_patch) {
+        switch (verifyCopyPatch(io, a, r.repo, &copy_patch.?)) {
+            .ok => {},
+            .err => |m| verify_err = m,
+        }
+    } else switch (gitutil.ok(io, a, r.repo, &.{ "apply", "--check", "--reverse", patch_abs }, 65536)) {
+        .ok => {},
+        .err => |m| verify_err = m,
+    }
+    if (verify_err) |m| return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, m);
+    writeApplyJournal(io, a, r, "verified", safeguard, patch_paths, target_head);
+    switch (checkpoint(hooks, .after_verify)) {
+        .ok => {},
+        .fail => return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, "injected failure after verification"),
+        .crash => return applyCrashResult(io, a, r, .after_verify),
+    }
+    switch (checkpoint(hooks, .before_record)) {
+        .ok => {},
+        .fail => return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, "injected failure before apply record"),
+        .crash => return applyCrashResult(io, a, r, .before_record),
     }
     var ar = JS.obj();
     JS.putStr(a, &ar, "applied_at", core.isoUtc(a, core.now()) catch "") catch {};
     JS.putStr(a, &ar, "winner_label", winner.label) catch {};
     JS.putInt(a, &ar, "winner_index", @intCast(winner.index)) catch {};
     JS.putStr(a, &ar, "patch_sha", winner.patch_sha) catch {};
+    JS.putStr(a, &ar, "workspace_kind", r.workspace_kind) catch {};
+    JS.putStr(a, &ar, "policy_version", JS.string(dec, "policy_version") orelse POLICY_VERSION) catch {};
     JS.putStr(a, &ar, "decision_digest", JS.string(dec, "decision_digest") orelse "") catch {};
     JS.put(a, &ar, "safeguard", safeguard) catch {};
     JS.putStr(a, &ar, "status", "applied") catch {};
@@ -1227,6 +2198,7 @@ pub fn apply(io: Io, a: Allocator, id: []const u8, authorize: bool) OpResult {
     r.status = .applied;
     r.apply_error = null;
     save(io, a, r);
+    clearApplyJournal(io, a, r);
     raceEvent(io, a, r.dir, "race_applied", ar);
     var o = JS.obj();
     JS.put(a, &o, "already_applied", JS.boolean(false)) catch {};
@@ -1254,6 +2226,37 @@ pub fn recover(io: Io, a: Allocator) OpResult {
         if (e.kind != .directory) continue;
         const dir = std.fs.path.join(a, &.{ root, e.name }) catch continue;
         const r = load(io, a, dir) orelse continue;
+        if (fsutil.exists(io, applyJournalPath(a, r.dir))) {
+            var jo = JS.obj();
+            JS.putStr(a, &jo, "id", r.id) catch {};
+            JS.putStr(a, &jo, "kind", "apply_journal") catch {};
+            if (r.status == .applied) {
+                clearApplyJournal(io, a, r);
+                JS.putStr(a, &jo, "result", "stale_journal_cleared") catch {};
+                arr.array.append(jo) catch {};
+            } else if (lockTarget(io, a, r.repo, false)) |lk_val| {
+                var lk = lk_val;
+                defer lk.release();
+                switch (recoverApplyJournal(io, a, r, null)) {
+                    .none => {
+                        JS.putStr(a, &jo, "result", "no_journal") catch {};
+                    },
+                    .ok => |v| {
+                        JS.putStr(a, &jo, "result", "rolled_back") catch {};
+                        JS.put(a, &jo, "details", v) catch {};
+                    },
+                    .err => |m| {
+                        JS.putStr(a, &jo, "result", "rollback_failed") catch {};
+                        JS.putStr(a, &jo, "error", m) catch {};
+                    },
+                }
+                arr.array.append(jo) catch {};
+            } else {
+                JS.putStr(a, &jo, "result", "locked") catch {};
+                JS.putStr(a, &jo, "error", "another race or apply holds the target repository lock") catch {};
+                arr.array.append(jo) catch {};
+            }
+        }
         if (r.status == .running or r.status == .validating or r.status == .judging or r.status == .created) {
             r.status = .interrupted;
             r.error_text = "race was interrupted by a restart; no automatic apply or resume was performed";
@@ -1275,6 +2278,234 @@ pub fn recover(io: Io, a: Allocator) OpResult {
         }
     }
     return .{ .ok = arr };
+}
+
+fn pathBytes(io: Io, path: []const u8) u64 {
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
+    return st.size;
+}
+
+fn treeBytes(io: Io, a: Allocator, path: []const u8, depth: usize) u64 {
+    if (depth > 64) return 0;
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
+    if (st.kind != .directory) return st.size;
+    var dir = Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var total: u64 = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |e| {
+        const child = std.fs.path.join(a, &.{ path, e.name }) catch continue;
+        switch (e.kind) {
+            .directory => total += treeBytes(io, a, child, depth + 1),
+            .file => total += pathBytes(io, child),
+            else => {},
+        }
+    }
+    return total;
+}
+
+fn gcRemove(io: Io, a: Allocator, path: []const u8, kind: []const u8, dry_run: bool, removed: *J, errors: *J) u64 {
+    if (!fsutil.exists(io, path)) return 0;
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return 0;
+    const bytes = if (st.kind == .directory) treeBytes(io, a, path, 0) else st.size;
+    if (!dry_run) {
+        if (st.kind == .directory) fsutil.removeTree(io, path) else fsutil.removeFile(io, path);
+        if (fsutil.exists(io, path)) {
+            var e = JS.obj();
+            JS.putStr(a, &e, "path", path) catch {};
+            JS.putStr(a, &e, "kind", kind) catch {};
+            JS.putStr(a, &e, "error", "still exists after removal") catch {};
+            errors.array.append(e) catch {};
+            return 0;
+        }
+    }
+    var o = JS.obj();
+    JS.putStr(a, &o, "path", path) catch {};
+    JS.putStr(a, &o, "kind", kind) catch {};
+    JS.putInt(a, &o, "bytes", @intCast(bytes)) catch {};
+    removed.array.append(o) catch {};
+    return bytes;
+}
+
+fn gcRaceTransients(io: Io, a: Allocator, r: *Race, dry_run: bool, removed: *J, errors: *J, preserved: *J, protected: []const []const u8) u64 {
+    var freed: u64 = 0;
+    var winner_patch: []const u8 = "";
+    if (r.winner_index) |wi| {
+        if (wi < r.racers.len) {
+            const wp = r.racers[wi].patch_path;
+            if (wp.len != 0 and std.mem.startsWith(u8, wp, r.dir)) winner_patch = wp;
+        }
+    }
+    // Remove only race-owned workspace directories named racer-<index>.
+    for (r.racers) |*rc| {
+        if (rc.worktree_cleaned) continue;
+        if (!raceWorkspaceSafe(r, rc)) continue;
+        if (!fsutil.exists(io, rc.worktree)) {
+            if (!dry_run) rc.worktree_cleaned = true;
+            continue;
+        }
+        freed += gcRemove(io, a, rc.worktree, "racer_workspace", dry_run, removed, errors);
+        if (!dry_run and !fsutil.exists(io, rc.worktree)) rc.worktree_cleaned = true;
+    }
+    // Transient per-race execution/validation state. Never touch unknown paths.
+    const transients = [_]struct { []const u8, []const u8 }{
+        .{ "agents", "agent_state" },
+        .{ "artifacts/validation", "validation_logs" },
+    };
+    for (transients) |t| {
+        const p = std.fs.path.join(a, &.{ r.dir, t[0] }) catch continue;
+        if (fsutil.exists(io, p)) freed += gcRemove(io, a, p, t[1], dry_run, removed, errors);
+    }
+    const jp = std.fs.path.join(a, &.{ r.dir, "judge_packet.json" }) catch "";
+    if (jp.len != 0 and fsutil.exists(io, jp)) freed += gcRemove(io, a, jp, "judge_packet", dry_run, removed, errors);
+    // Prune loser patch artifacts only when a winner is recorded; winner patch and unknown files stay.
+    if (r.winner_index != null) {
+        const art_dir = std.fs.path.join(a, &.{ r.dir, "artifacts" }) catch "";
+        if (art_dir.len != 0) {
+            if (Io.Dir.cwd().openDir(io, art_dir, .{ .iterate = true })) |d0| {
+                var d = d0;
+                defer d.close(io);
+                var it = d.iterate();
+                while (it.next(io) catch null) |e| {
+                    if (e.kind != .file) continue;
+                    if (!std.mem.startsWith(u8, e.name, "racer-") or !std.mem.endsWith(u8, e.name, ".patch")) continue;
+                    const num_text = e.name["racer-".len .. e.name.len - ".patch".len];
+                    const idx = std.fmt.parseInt(usize, num_text, 10) catch continue;
+                    if (idx >= r.racers.len) continue;
+                    const p = std.fs.path.join(a, &.{ art_dir, e.name }) catch continue;
+                    if (std.mem.eql(u8, p, winner_patch)) continue;
+                    freed += gcRemove(io, a, p, "loser_patch", dry_run, removed, errors);
+                }
+            } else |_| {}
+        }
+    }
+    // Preserve audit/evidence explicitly for the report.
+    var files = JS.arr(a);
+    const evidence = [_][]const u8{
+        std.fs.path.join(a, &.{ r.dir, "race.json" }) catch "",
+        std.fs.path.join(a, &.{ r.dir, "events.jsonl" }) catch "",
+        winner_patch,
+        std.fs.path.join(a, &.{ r.dir, "safeguard" }) catch "",
+        std.fs.path.join(a, &.{ r.dir, "decision.json" }) catch "",
+    };
+    _ = protected;
+    for (evidence) |p| {
+        if (p.len == 0 or !fsutil.exists(io, p)) continue;
+        files.array.append(JS.str(p)) catch {};
+    }
+    var po = JS.obj();
+    JS.putStr(a, &po, "id", r.id) catch {};
+    JS.put(a, &po, "files", files) catch {};
+    preserved.array.append(po) catch {};
+    return freed;
+}
+
+pub fn gc(io: Io, a: Allocator, policy: GcPolicy) OpResult {
+    const root = racesRoot(io, a);
+    var removed = JS.arr(a);
+    var errors = JS.arr(a);
+    var unknown = JS.arr(a);
+    var skipped = JS.arr(a);
+    var preserved = JS.arr(a);
+    var pruned_ids = JS.arr(a);
+    var total_freed: u64 = 0;
+    const Known = struct { path: []const u8, r: *Race, size: u64 };
+    var known: std.ArrayList(Known) = .empty;
+    if (Io.Dir.cwd().openDir(io, root, .{ .iterate = true })) |d0| {
+        var d = d0;
+        defer d.close(io);
+        var it = d.iterate();
+        while (it.next(io) catch null) |e| {
+            if (e.kind != .directory) continue;
+            const dir = std.fs.path.join(a, &.{ root, e.name }) catch continue;
+            const r = load(io, a, dir) orelse {
+                var u = JS.obj();
+                JS.putStr(a, &u, "name", a.dupe(u8, e.name) catch e.name) catch {};
+                JS.putStr(a, &u, "path", dir) catch {};
+                JS.putStr(a, &u, "reason", "unknown or unreadable directory; never deleted") catch {};
+                unknown.array.append(u) catch {};
+                continue;
+            };
+            known.append(a, .{ .path = dir, .r = r, .size = treeBytes(io, a, dir, 0) }) catch {};
+        }
+    } else |_| {}
+    // Newest first for keep_latest / retention calculations.
+    std.mem.sort(Known, known.items, {}, struct {
+        fn lt(_: void, x: Known, y: Known) bool {
+            if (x.r.updated != y.r.updated) return x.r.updated > y.r.updated;
+            return std.mem.lessThan(u8, x.r.id, y.r.id);
+        }
+    }.lt);
+    var total_bytes: u64 = 0;
+    for (known.items) |k| total_bytes +|= k.size;
+    const now = core.now();
+    var eligible: std.ArrayList(Known) = .empty;
+    for (known.items, 0..) |k, idx| {
+        const st = k.r.status;
+        const terminal = st == .applied or st == .failed or st == .canceled or st == .needs_human or st == .interrupted;
+        if (!terminal) {
+            var o = JS.obj();
+            JS.putStr(a, &o, "id", k.r.id) catch {};
+            JS.putStr(a, &o, "reason", "active or awaiting explicit apply") catch {};
+            skipped.array.append(o) catch {};
+            continue;
+        }
+        if (idx < policy.keep_latest) {
+            var o = JS.obj();
+            JS.putStr(a, &o, "id", k.r.id) catch {};
+            JS.putStr(a, &o, "reason", "within keep_latest") catch {};
+            skipped.array.append(o) catch {};
+            continue;
+        }
+        eligible.append(a, k) catch {};
+    }
+    // Oldest first for bounded pruning.
+    std.mem.sort(Known, eligible.items, {}, struct {
+        fn lt(_: void, x: Known, y: Known) bool {
+            if (x.r.updated != y.r.updated) return x.r.updated < y.r.updated;
+            return std.mem.lessThan(u8, x.r.id, y.r.id);
+        }
+    }.lt);
+    for (eligible.items) |k| {
+        const age_days = (now - k.r.updated) / 86400.0;
+        if (policy.retain_days > 0 and age_days < policy.retain_days and total_bytes <= policy.max_bytes) {
+            var o = JS.obj();
+            JS.putStr(a, &o, "id", k.r.id) catch {};
+            JS.putStr(a, &o, "reason", "within retention window") catch {};
+            skipped.array.append(o) catch {};
+            continue;
+        }
+        const freed = gcRaceTransients(io, a, k.r, policy.dry_run, &removed, &errors, &preserved, &.{});
+        total_freed += freed;
+        if (policy.dry_run) total_bytes -|= freed else total_bytes -|= freed;
+        pruned_ids.array.append(JS.str(k.r.id)) catch {};
+        if (!policy.dry_run) {
+            var ev = JS.obj();
+            JS.putInt(a, &ev, "bytes_freed", @intCast(freed)) catch {};
+            JS.put(a, &ev, "policy", blk: {
+                var p = JS.obj();
+                JS.putFloat(a, &p, "retain_days", policy.retain_days) catch {};
+                JS.putInt(a, &p, "keep_latest", @intCast(policy.keep_latest)) catch {};
+                JS.putInt(a, &p, "max_bytes", @intCast(policy.max_bytes)) catch {};
+                break :blk p;
+            }) catch {};
+            raceEvent(io, a, k.r.dir, "race_gc", ev);
+            save(io, a, k.r);
+        }
+    }
+    var o = JS.obj();
+    JS.putBool(a, &o, "ok", true) catch {};
+    JS.putBool(a, &o, "dry_run", policy.dry_run) catch {};
+    JS.putInt(a, &o, "races_considered", @intCast(known.items.len)) catch {};
+    JS.put(a, &o, "pruned", pruned_ids) catch {};
+    JS.put(a, &o, "unknown_directories", unknown) catch {};
+    JS.put(a, &o, "skipped", skipped) catch {};
+    JS.put(a, &o, "removed", removed) catch {};
+    JS.put(a, &o, "preserved", preserved) catch {};
+    JS.put(a, &o, "errors", errors) catch {};
+    JS.putInt(a, &o, "bytes_freed", @intCast(total_freed)) catch {};
+    JS.putInt(a, &o, "bytes_remaining", @intCast(total_bytes)) catch {};
+    return .{ .ok = o };
 }
 
 // ---- real backend ------------------------------------------------------------------------------------------ //
@@ -1423,11 +2654,15 @@ fn DefinitionRegistryFallback() agents.DefinitionRegistry {
 const FakeRaceCtx = struct {
     summary: []const u8 = "fake racer",
     write_winner_only: bool = false,
-    judge_mode: enum { score_b, tie, abstain, malformed } = .score_b,
+    judge_mode: enum { score_b, tie, abstain, malformed, disagree, tie_confidence, objective } = .score_b,
     runs: usize = 0,
+    judge_calls: usize = 0,
     active: std.atomic.Value(usize) = .init(0),
     max_active: std.atomic.Value(usize) = .init(0),
     delay_ms: u64 = 0,
+    prefer_index: ?usize = null,
+    answer_mode: ?u32 = null,
+    delete_file: ?[]const u8 = null,
 };
 
 fn fakeRunRacer(ctx: *anyopaque, req: *const Request, race_id: []const u8, race_dir: []const u8, index: usize, worktree: []const u8, budget: agents.Budget) RacerRunResult {
@@ -1444,16 +2679,26 @@ fn fakeRunRacer(ctx: *anyopaque, req: *const Request, race_id: []const u8, race_
         if (fc.max_active.cmpxchgWeak(cur, active, .monotonic, .monotonic)) |old| cur = old else break;
     }
     if (fc.delay_ms > 0) io.sleep(.fromMilliseconds(@intCast(fc.delay_ms)), .awake) catch {};
-    if (index == 0) {
-        // Racer 0 fails validation if task mentions fail0.
+    if (fc.delete_file) |rel| {
+        const del = std.fs.path.join(std.heap.page_allocator, &.{ worktree, rel }) catch return .{ .outcome = .failed, .error_text = "oom" };
+        defer std.heap.page_allocator.free(del);
+        fsutil.removeFile(io, del);
     }
     const content = std.fmt.allocPrint(std.heap.page_allocator, "racer-{d}\n", .{index}) catch "racer\n";
     defer std.heap.page_allocator.free(content);
     const path = std.fs.path.join(std.heap.page_allocator, &.{ worktree, "answer.txt" }) catch return .{ .outcome = .failed, .error_text = "oom" };
     defer std.heap.page_allocator.free(path);
-    fsutil.writeFile(io, std.heap.page_allocator, path, content, null) catch |e| return .{ .outcome = .failed, .error_text = @errorName(e) };
+    fsutil.writeFile(io, std.heap.page_allocator, path, content, fc.answer_mode) catch |e| return .{ .outcome = .failed, .error_text = @errorName(e) };
     _ = fc.write_winner_only;
-    return .{ .outcome = .completed, .summary = std.fmt.allocPrint(std.heap.page_allocator, "{s} {d}", .{ fc.summary, index }) catch "done", .usage = .{ .tokens = 10, .cost_usd = 0.05, .turns = 1, .tools = 2 } };
+    return .{ .outcome = .completed, .summary = std.fmt.allocPrint(std.heap.page_allocator, "{s}-{d}", .{ fc.summary, index }) catch "done", .usage = .{ .tokens = 10, .cost_usd = 0.05, .turns = 1, .tools = 2 } };
+}
+
+fn fakeCandidateMatches(c: J, idx: usize) bool {
+    var buf: [48]u8 = undefined;
+    const needle = std.fmt.bufPrint(&buf, "racer-{d}", .{idx}) catch return false;
+    if (JS.string(c, "summary")) |sum| if (std.mem.indexOf(u8, sum, needle) != null) return true;
+    if (JS.string(c, "patch")) |patch| if (std.mem.indexOf(u8, patch, needle) != null) return true;
+    return false;
 }
 
 fn fakeJudge(ctx: *anyopaque, req: *const Request, race_id: []const u8, race_dir: []const u8, packet: J) JudgeResult {
@@ -1462,6 +2707,8 @@ fn fakeJudge(ctx: *anyopaque, req: *const Request, race_id: []const u8, race_dir
     _ = race_dir;
     const fc: *FakeRaceCtx = @ptrCast(@alignCast(ctx));
     const io = global_io;
+    const call_idx = fc.judge_calls;
+    fc.judge_calls += 1;
     var labels: std.ArrayList([]const u8) = .empty;
     defer labels.deinit(std.heap.page_allocator);
     if (JS.get(packet, "candidates")) |cs| if (cs == .array) for (cs.array.items) |c| {
@@ -1473,25 +2720,45 @@ fn fakeJudge(ctx: *anyopaque, req: *const Request, race_id: []const u8, race_dir
         for (labels.items, 0..) |l, i| bad[i] = .{ .label = l, .score = 999, .confidence = 0.9 };
         return .{ .scores = bad };
     }
-    if (fc.judge_mode == .tie) {
+    if (fc.judge_mode == .tie or fc.judge_mode == .objective) {
         var ties = std.heap.page_allocator.alloc(JudgeScore, labels.items.len) catch return .{ .abstain = true };
         for (labels.items, 0..) |l, i| ties[i] = .{ .label = l, .score = 80, .confidence = 0.9, .rationale = "tie" };
         return .{ .scores = ties };
     }
-    // Prefer the candidate whose patch contains "racer-1" without looking at labels.
-    var chosen_label: []const u8 = "";
-    var max_score: f64 = 10;
-    if (JS.get(packet, "candidates")) |cs| if (cs == .array) for (cs.array.items) |c| {
-        const patch = JS.string(c, "patch") orelse "";
-        const l = JS.string(c, "label") orelse continue;
-        if (std.mem.indexOf(u8, patch, "racer-1") != null) {
-            chosen_label = l;
-            max_score = 95;
-        }
+    const preferred = fc.prefer_index orelse 1;
+    const prefer_label: []const u8 = blk: {
+        if (JS.get(packet, "candidates")) |cs| if (cs == .array) for (cs.array.items) |c| {
+            if (fakeCandidateMatches(c, preferred)) if (JS.string(c, "label")) |l| break :blk l;
+        };
+        break :blk "";
     };
     var scores = std.heap.page_allocator.alloc(JudgeScore, labels.items.len) catch return .{ .abstain = true };
+    if (fc.judge_mode == .tie_confidence) {
+        for (labels.items, 0..) |l, i| {
+            const is_pref = std.mem.eql(u8, l, prefer_label);
+            scores[i] = .{ .label = l, .score = 80, .confidence = if (is_pref) 0.95 else 0.65, .rationale = if (is_pref) "confident" else "less sure" };
+        }
+        return .{ .scores = scores };
+    }
+    if (fc.judge_mode == .disagree) {
+        const alt = (call_idx % 2) == 1;
+        const pick_pref = if (!alt) preferred else (if (preferred == 0) @as(usize, 1) else 0);
+        const alt_label: []const u8 = blk: {
+            if (JS.get(packet, "candidates")) |cs| if (cs == .array) for (cs.array.items) |c| {
+                if (fakeCandidateMatches(c, pick_pref)) if (JS.string(c, "label")) |l| break :blk l;
+            };
+            break :blk prefer_label;
+        };
+        for (labels.items, 0..) |l, i| {
+            const is_alt = std.mem.eql(u8, l, alt_label);
+            const score: f64 = if (!alt) (if (is_alt) 90 else 50) else (if (is_alt) 80 else 70);
+            scores[i] = .{ .label = l, .score = score, .confidence = 0.9, .rationale = "disagree" };
+        }
+        return .{ .scores = scores };
+    }
+    // Default score_b: prefer the candidate whose patch/summary identifies racer-<preferred> without looking at labels.
     for (labels.items, 0..) |l, i| {
-        scores[i] = .{ .label = l, .score = if (std.mem.eql(u8, l, chosen_label)) max_score else 40, .confidence = 0.9, .rationale = "fake judge" };
+        scores[i] = .{ .label = l, .score = if (std.mem.eql(u8, l, prefer_label)) 95 else 40, .confidence = 0.9, .rationale = "fake judge" };
     }
     _ = io;
     return .{ .scores = scores };
@@ -1749,4 +3016,476 @@ test "race concurrent racers, validation checks and shared-repo lock stress" {
         .err => "",
     };
     try std.testing.expect(std.mem.count(u8, wt_out, "worktree ") == 1);
+}
+
+test "race non-Git copy fallback: bounded manifest, modes, deletions, apply and rejections" {
+    global_io = std.testing.io;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_home = env.test_home_override;
+    const home = "/tmp/tokencode-race-copy-home";
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+    fsutil.removeTree(io, home);
+    defer fsutil.removeTree(io, home);
+    const repo = "/tmp/tokencode-race-copy-target";
+    fsutil.removeTree(io, repo);
+    defer fsutil.removeTree(io, repo);
+    fsutil.makePath(io, repo);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ repo, "run.sh" }) catch "", "#!/bin/sh\necho ok\n", 0o755);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ repo, "old.txt" }) catch "", "old\n", null);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ repo, "keep.txt" }) catch "", "keep\n", null);
+    var fc = FakeRaceCtx{ .prefer_index = 1, .delete_file = "old.txt", .answer_mode = 0o755 };
+    const backend = Backend{ .ctx = @ptrCast(&fc), .run_racer = fakeRunRacer, .judge = fakeJudge };
+    const checks = [_]Check{.{ .name = "copy-check", .command = "test -x run.sh && test -f answer.txt && test ! -e old.txt", .required = true, .timeout_s = 5 }};
+    const rid = switch (start(io, a, .{ .task = "copy fallback", .repo = repo, .racer_count = 2, .validation = &checks }, backend)) {
+        .ok => |id| id,
+        .err => |m| {
+            std.debug.print("copy race start error: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    const st = switch (status(io, a, rid)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("awaiting_apply", JS.string(st, "status").?);
+    try std.testing.expectEqualStrings("copy", JS.string(st, "workspace_kind").?);
+    try std.testing.expectEqual(@as(usize, 64), JS.string(st, "base_manifest_sha").?.len);
+    for (JS.get(st, "racers").?.array.items) |rj| {
+        try std.testing.expect(JS.truthy(JS.get(rj, "eligible").?));
+        try std.testing.expect(JS.truthy(JS.get(rj, "worktree_cleaned").?));
+        try std.testing.expect(!fsutil.exists(io, JS.string(rj, "worktree").?));
+    }
+    // Target untouched before explicit apply.
+    try std.testing.expect(fsutil.exists(io, std.fs.path.join(a, &.{ repo, "old.txt" }) catch ""));
+    try std.testing.expect(!fsutil.exists(io, std.fs.path.join(a, &.{ repo, "answer.txt" }) catch ""));
+    const applied = switch (apply(io, a, rid, true)) {
+        .ok => |v| v,
+        .err => |m| {
+            std.debug.print("copy apply error: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqualStrings("applied", JS.string(applied, "status").?);
+    try std.testing.expect(!fsutil.exists(io, std.fs.path.join(a, &.{ repo, "old.txt" }) catch ""));
+    try std.testing.expectEqualStrings("racer-1\n", fsutil.readFileNoLimit(io, a, std.fs.path.join(a, &.{ repo, "answer.txt" }) catch "") orelse "");
+    const ans_st = try Io.Dir.cwd().statFile(io, std.fs.path.join(a, &.{ repo, "answer.txt" }) catch "", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), ans_st.permissions.toMode() & 0o777);
+    const run_st = try Io.Dir.cwd().statFile(io, std.fs.path.join(a, &.{ repo, "run.sh" }) catch "", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), run_st.permissions.toMode() & 0o777);
+    const again = switch (apply(io, a, rid, true)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(JS.truthy(JS.get(again, "already_applied").?));
+
+    // Symlink workspaces are rejected before any race directory is created.
+    const symdir = "/tmp/tokencode-race-copy-symlink";
+    fsutil.removeTree(io, symdir);
+    defer fsutil.removeTree(io, symdir);
+    fsutil.makePath(io, symdir);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ symdir, "real.txt" }) catch "", "x\n", null);
+    try Io.Dir.cwd().symLink(io, "real.txt", std.fs.path.join(a, &.{ symdir, "link.txt" }) catch "", .{});
+    switch (start(io, a, .{ .task = "symlink", .repo = symdir, .racer_count = 2 }, backend)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "symlink") != null),
+    }
+    // Special files (FIFO) are rejected.
+    const fifodir = "/tmp/tokencode-race-copy-fifo";
+    fsutil.removeTree(io, fifodir);
+    defer fsutil.removeTree(io, fifodir);
+    fsutil.makePath(io, fifodir);
+    const fifo_path = std.fs.path.join(a, &.{ fifodir, "pipe" }) catch "";
+    const mk = try std.process.run(a, io, .{
+        .argv = &.{ "mkfifo", fifo_path },
+        .cwd = .{ .path = fifodir },
+        .stdout_limit = .limited(1024),
+        .stderr_limit = .limited(1024),
+    });
+    if (mk.term == .exited and mk.term.exited == 0) {
+        switch (start(io, a, .{ .task = "fifo", .repo = fifodir, .racer_count = 2 }, backend)) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "special file") != null),
+        }
+    }
+    // Oversized files are rejected by the bounded manifest.
+    const hugedir = "/tmp/tokencode-race-copy-huge";
+    fsutil.removeTree(io, hugedir);
+    defer fsutil.removeTree(io, hugedir);
+    fsutil.makePath(io, hugedir);
+    const huge = try std.testing.allocator.alloc(u8, @intCast(MAX_FALLBACK_FILE_BYTES + 1));
+    defer std.testing.allocator.free(huge);
+    @memset(huge, 'x');
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ hugedir, "big.bin" }) catch "", huge, null);
+    switch (start(io, a, .{ .task = "huge", .repo = hugedir, .racer_count = 2 }, backend)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "bounded copy manifest") != null),
+    }
+}
+
+test "race apply failure injection matrix, crash recovery, rollback surfacing and idempotence" {
+    global_io = std.testing.io;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_home = env.test_home_override;
+    const home = "/tmp/tokencode-race-apply-home";
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+    fsutil.removeTree(io, home);
+    defer fsutil.removeTree(io, home);
+    const repo = "/tmp/tokencode-race-apply-repo";
+    fsutil.removeTree(io, repo);
+    defer fsutil.removeTree(io, repo);
+    try std.testing.expect(initGitRepo(io, a, repo));
+    const base_sha = gitutil.head(io, a, repo) orelse return error.TestUnexpectedResult;
+    var fc = FakeRaceCtx{};
+    const backend = Backend{ .ctx = @ptrCast(&fc), .run_racer = fakeRunRacer, .judge = fakeJudge };
+    const rid = switch (start(io, a, .{ .task = "apply matrix", .repo = repo, .racer_count = 2 }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const race_dir = std.fs.path.join(a, &.{ home, "races", rid }) catch "";
+    const journal = std.fs.path.join(a, &.{ race_dir, "apply_journal.json" }) catch "";
+    const answer_path = std.fs.path.join(a, &.{ repo, "answer.txt" }) catch "";
+    // Target moved.
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ repo, "moved.txt" }) catch "", "moved\n", null);
+    _ = gitutil.ok(io, a, repo, &.{ "add", "moved.txt" }, 4096);
+    _ = gitutil.ok(io, a, repo, &.{ "commit", "-q", "-m", "move" }, 65536);
+    switch (apply(io, a, rid, true)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "moved") != null),
+    }
+    _ = gitutil.ok(io, a, repo, &.{ "reset", "--hard", base_sha }, 65536);
+    // Target dirty.
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ repo, "README.md" }) catch "", "dirty\n", null);
+    switch (apply(io, a, rid, true)) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "dirty") != null),
+    }
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ repo, "README.md" }) catch "", "base\n", null);
+    // Conflict.
+    switch (applyWithHooks(io, a, rid, true, .{ .force_conflict = true })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "cleanly") != null),
+    }
+    try std.testing.expect(!fsutil.exists(io, journal));
+    try std.testing.expect(!fsutil.exists(io, answer_path));
+    // Every phase failure triggers a clean rollback and remains retryable.
+    const phases = [_]ApplyPhase{ .after_backup, .after_stage, .after_mutate, .before_verify, .after_verify, .before_record };
+    for (phases) |ph| {
+        switch (applyWithHooks(io, a, rid, true, .{ .fail_at = ph })) {
+            .ok => return error.TestUnexpectedResult,
+            .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "rollback=ok") != null),
+        }
+        try std.testing.expect(!fsutil.exists(io, journal));
+        try std.testing.expect(!fsutil.exists(io, answer_path));
+    }
+    // Rollback failure is surfaced and leaves the journal for explicit recovery.
+    switch (applyWithHooks(io, a, rid, true, .{ .fail_at = .after_mutate, .fail_rollback_path = "answer.txt" })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| {
+            try std.testing.expect(std.mem.indexOf(u8, m, "rollback=failed") != null);
+            try std.testing.expect(std.mem.indexOf(u8, m, "answer.txt") != null);
+        },
+    }
+    try std.testing.expect(fsutil.exists(io, journal));
+    try std.testing.expect(fsutil.exists(io, answer_path));
+    const rec1 = switch (recover(io, a)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    var saw_rollback = false;
+    for (rec1.array.items) |x| {
+        if (std.mem.eql(u8, JS.string(x, "kind") orelse "", "apply_journal") and std.mem.eql(u8, JS.string(x, "result") orelse "", "rolled_back")) saw_rollback = true;
+    }
+    try std.testing.expect(saw_rollback);
+    try std.testing.expect(!fsutil.exists(io, journal));
+    try std.testing.expect(!fsutil.exists(io, answer_path));
+    // Simulated crash after mutation leaves partial target + journal; recover() rolls back.
+    switch (applyWithHooks(io, a, rid, true, .{ .crash_at = .after_mutate })) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "injected crash") != null),
+    }
+    try std.testing.expect(fsutil.exists(io, journal));
+    try std.testing.expect(fsutil.exists(io, answer_path));
+    const rec2 = switch (recover(io, a)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    saw_rollback = false;
+    for (rec2.array.items) |x| {
+        if (std.mem.eql(u8, JS.string(x, "kind") orelse "", "apply_journal") and std.mem.eql(u8, JS.string(x, "result") orelse "", "rolled_back")) saw_rollback = true;
+    }
+    try std.testing.expect(saw_rollback);
+    try std.testing.expect(!fsutil.exists(io, journal));
+    try std.testing.expect(!fsutil.exists(io, answer_path));
+    // Real apply succeeds and reapply is idempotent.
+    _ = switch (apply(io, a, rid, true)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("racer-1\n", fsutil.readFileNoLimit(io, a, answer_path) orelse "");
+    const again = switch (apply(io, a, rid, true)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(JS.truthy(JS.get(again, "already_applied").?));
+}
+
+test "race multi-judge agreement, tie policies, objective weighting and policy digest" {
+    global_io = std.testing.io;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_home = env.test_home_override;
+    const home = "/tmp/tokencode-race-judge-home";
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+    fsutil.removeTree(io, home);
+    defer fsutil.removeTree(io, home);
+    const repo = "/tmp/tokencode-race-judge-repo";
+    fsutil.removeTree(io, repo);
+    defer fsutil.removeTree(io, repo);
+    try std.testing.expect(initGitRepo(io, a, repo));
+    const opt_checks = [_]Check{.{ .name = "prefers-1", .command = "grep -q racer-1 answer.txt", .required = false, .timeout_s = 5 }};
+    var fc = FakeRaceCtx{ .judge_mode = .tie };
+    const backend = Backend{ .ctx = @ptrCast(&fc), .run_racer = fakeRunRacer, .judge = fakeJudge };
+    const rid_tie = switch (start(io, a, .{ .task = "tie default", .repo = repo, .racer_count = 2 }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const st_tie = switch (status(io, a, rid_tie)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("needs_human", JS.string(st_tie, "status").?);
+    // lowest_label deterministic tie policy.
+    fc.judge_mode = .tie;
+    const rid_low = switch (start(io, a, .{ .task = "tie low label", .repo = repo, .racer_count = 2, .tie_policy = .lowest_label }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const st_low = switch (status(io, a, rid_low)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("awaiting_apply", JS.string(st_low, "status").?);
+    try std.testing.expectEqualStrings("A", JS.string(st_low, "winner_label").?);
+    // highest_confidence breaks a score tie deterministically.
+    fc.judge_mode = .tie_confidence;
+    fc.prefer_index = 1;
+    const rid_conf = switch (start(io, a, .{ .task = "tie confidence", .repo = repo, .racer_count = 2, .tie_policy = .highest_confidence }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const st_conf = switch (status(io, a, rid_conf)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("awaiting_apply", JS.string(st_conf, "status").?);
+    try std.testing.expectEqual(@as(i64, 1), JS.intField(st_conf, "winner_index"));
+    // Two judges disagreeing 1-1 fail the agreement threshold.
+    fc.judge_mode = .disagree;
+    fc.judge_calls = 0;
+    const rid_dis = switch (start(io, a, .{ .task = "disagree", .repo = repo, .racer_count = 2, .judge_count = 2 }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const st_dis = switch (status(io, a, rid_dis)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("needs_human", JS.string(st_dis, "status").?);
+    try std.testing.expectEqual(@as(usize, 2), fc.judge_calls);
+    try std.testing.expect(std.mem.indexOf(u8, JS.string(st_dis, "error") orelse "", "agreement") != null);
+    // Three judges with 2-1 agreement pass an explicit threshold; aggregate decides.
+    fc.judge_calls = 0;
+    const rid_agree = switch (start(io, a, .{ .task = "agree", .repo = repo, .racer_count = 2, .judge_count = 3, .judge_agreement = 0.66 }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const st_agree = switch (status(io, a, rid_agree)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("awaiting_apply", JS.string(st_agree, "status").?);
+    try std.testing.expectEqual(@as(usize, 3), fc.judge_calls);
+    try std.testing.expectEqual(@as(i64, 1), JS.intField(st_agree, "winner_index"));
+    // Objective optional-check weighting separates otherwise tied judge scores.
+    fc.judge_mode = .objective;
+    fc.judge_calls = 0;
+    const rid_obj = switch (start(io, a, .{
+        .task = "objective",
+        .repo = repo,
+        .racer_count = 2,
+        .validation = &opt_checks,
+        .objective_weight = 20.0,
+    }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const st_obj = switch (status(io, a, rid_obj)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("awaiting_apply", JS.string(st_obj, "status").?);
+    try std.testing.expectEqual(@as(i64, 1), JS.intField(st_obj, "winner_index"));
+    const dec = JS.get(st_obj, "decision").?;
+    try std.testing.expectEqualStrings("v2", JS.string(dec, "policy_version").?);
+    const dec_policy = JS.get(dec, "policy").?;
+    try std.testing.expectEqual(@as(usize, 5), dec_policy.object.count());
+    try std.testing.expectEqual(@as(f64, 20.0), JS.numberField(dec_policy, "objective_weight").?);
+    try std.testing.expectEqualStrings("v2", JS.string(dec_policy, "policy_version").?);
+    var seen_penalty = false;
+    for (JS.get(dec, "scores").?.array.items) |sc| {
+        if (JS.intField(sc, "index") == 0) {
+            try std.testing.expectEqual(@as(f64, 20.0), JS.numberField(sc, "objective_penalty").?);
+            try std.testing.expectEqual(@as(f64, 60.0), JS.numberField(sc, "score").?);
+            seen_penalty = true;
+        }
+    }
+    try std.testing.expect(seen_penalty);
+    // The decision digest commits to the policy descriptor and scores.
+    const digest = JS.string(dec, "decision_digest").?;
+    var recompute = JS.obj();
+    var it = dec.object.iterator();
+    while (it.next()) |e| {
+        if (std.mem.eql(u8, e.key_ptr.*, "decision_digest") or std.mem.eql(u8, e.key_ptr.*, "selection_status")) continue;
+        try JS.put(a, &recompute, e.key_ptr.*, e.value_ptr.*);
+    }
+    const canon = try JS.compact(a, recompute);
+    const expected_digest = try core.sha256Hex(a, canon);
+    try std.testing.expectEqualStrings(expected_digest, digest);
+}
+
+test "race GC preserves winner/patch/audit evidence and never deletes unknown directories" {
+    global_io = std.testing.io;
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const old_home = env.test_home_override;
+    const home = "/tmp/tokencode-race-gc-home";
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+    fsutil.removeTree(io, home);
+    defer fsutil.removeTree(io, home);
+    const races_root = fsutil.canonicalize(io, a, std.fs.path.join(a, &.{ home, "races" }) catch "");
+    fsutil.makePath(io, races_root);
+    const dir = std.fs.path.join(a, &.{ races_root, "race-known" }) catch "";
+    fsutil.makePath(io, dir);
+    const art = std.fs.path.join(a, &.{ dir, "artifacts" }) catch "";
+    fsutil.makePath(io, std.fs.path.join(a, &.{ art, "validation" }) catch "");
+    fsutil.makePath(io, std.fs.path.join(a, &.{ dir, "agents" }) catch "");
+    fsutil.makePath(io, std.fs.path.join(a, &.{ dir, "safeguard" }) catch "");
+    fsutil.makePath(io, std.fs.path.join(a, &.{ dir, "racer-0" }) catch "");
+    fsutil.makePath(io, std.fs.path.join(a, &.{ dir, "racer-1" }) catch "");
+    const winner_patch = std.fs.path.join(a, &.{ art, "racer-0.patch" }) catch "";
+    const loser_patch = std.fs.path.join(a, &.{ art, "racer-1.patch" }) catch "";
+    const notes = std.fs.path.join(a, &.{ art, "notes.txt" }) catch "";
+    try fsutil.writeFile(io, a, winner_patch, "winner-patch\n", 0o600);
+    try fsutil.writeFile(io, a, loser_patch, "loser-patch\n", 0o600);
+    try fsutil.writeFile(io, a, notes, "unknown file preserved\n", 0o600);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ art, "validation", "log.txt" }) catch "", "log\n", 0o600);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ dir, "agents", "state.json" }) catch "", "{}\n", 0o600);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ dir, "racer-0", "file.txt" }) catch "", "r0\n", 0o600);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ dir, "racer-1", "file.txt" }) catch "", "r1\n", 0o600);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ dir, "safeguard", "backup.txt" }) catch "", "backup\n", 0o600);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ dir, "events.jsonl" }) catch "", "{\"kind\":\"race_applied\"}\n", 0o600);
+    const old_ts = core.now() - 100.0 * 86400.0;
+    var rj = JS.obj();
+    try JS.putStr(a, &rj, "id", "race-known");
+    try JS.putStr(a, &rj, "dir", dir);
+    try JS.putStr(a, &rj, "task", "old");
+    try JS.putStr(a, &rj, "repo", "/tmp/repo");
+    try JS.putStr(a, &rj, "base_sha", "abc");
+    try JS.putStr(a, &rj, "status", "applied");
+    try JS.putFloat(a, &rj, "created", old_ts);
+    try JS.putFloat(a, &rj, "updated", old_ts);
+    try JS.putInt(a, &rj, "winner_index", 0);
+    try JS.putStr(a, &rj, "winner_label", "A");
+    try JS.put(a, &rj, "decision", JS.obj());
+    try JS.put(a, &rj, "apply_record", JS.obj());
+    var rs = JS.arr(a);
+    for (0..2) |i| {
+        var x = JS.obj();
+        try JS.putInt(a, &x, "index", @intCast(i));
+        try JS.putStr(a, &x, "label", if (i == 0) "A" else "B");
+        try JS.putStr(a, &x, "worktree", std.fs.path.join(a, &.{ dir, if (i == 0) "racer-0" else "racer-1" }) catch "");
+        try JS.putStr(a, &x, "patch_path", if (i == 0) winner_patch else loser_patch);
+        try rs.array.append(x);
+    }
+    try JS.put(a, &rj, "racers", rs);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ dir, "race.json" }) catch "", try JS.default(a, rj), 0o600);
+    const unknown_dir = std.fs.path.join(a, &.{ races_root, "unknown-dir" }) catch "";
+    fsutil.makePath(io, unknown_dir);
+    try fsutil.writeFile(io, a, std.fs.path.join(a, &.{ unknown_dir, "precious.txt" }) catch "", "keep\n", 0o600);
+    const policy = GcPolicy{ .retain_days = 1.0, .keep_latest = 0, .max_bytes = 1024 * 1024 * 1024, .dry_run = true };
+    const dry = switch (gc(io, a, policy)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(JS.truthy(JS.get(dry, "dry_run").?));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(dry, "pruned").?.array.items.len);
+    try std.testing.expect(fsutil.exists(io, loser_patch));
+    try std.testing.expect(fsutil.exists(io, std.fs.path.join(a, &.{ unknown_dir, "precious.txt" }) catch ""));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(dry, "unknown_directories").?.array.items.len);
+    var real_policy = policy;
+    real_policy.dry_run = false;
+    const rep = switch (gc(io, a, real_policy)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(JS.intField(rep, "bytes_freed") > 0);
+    try std.testing.expect(fsutil.exists(io, winner_patch));
+    try std.testing.expect(fsutil.exists(io, notes));
+    try std.testing.expect(fsutil.exists(io, std.fs.path.join(a, &.{ dir, "race.json" }) catch ""));
+    try std.testing.expect(fsutil.exists(io, std.fs.path.join(a, &.{ dir, "events.jsonl" }) catch ""));
+    try std.testing.expect(fsutil.exists(io, std.fs.path.join(a, &.{ dir, "safeguard", "backup.txt" }) catch ""));
+    try std.testing.expect(!fsutil.exists(io, loser_patch));
+    try std.testing.expect(!fsutil.exists(io, std.fs.path.join(a, &.{ dir, "racer-0" }) catch ""));
+    try std.testing.expect(!fsutil.exists(io, std.fs.path.join(a, &.{ dir, "racer-1" }) catch ""));
+    try std.testing.expect(!fsutil.exists(io, std.fs.path.join(a, &.{ dir, "agents" }) catch ""));
+    try std.testing.expect(!fsutil.exists(io, std.fs.path.join(a, &.{ art, "validation" }) catch ""));
+    try std.testing.expectEqual(@as(usize, 1), JS.get(rep, "unknown_directories").?.array.items.len);
+    try std.testing.expect(fsutil.exists(io, std.fs.path.join(a, &.{ unknown_dir, "precious.txt" }) catch ""));
+}
+
+test "race request parser validates multi-judge, tie, agreement and objective options" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try JS.parse(a, "{\"task\":\"x\",\"repo\":\".\",\"judge_count\":3,\"tie_policy\":\"highest_confidence\",\"judge_agreement\":0.8,\"objective_weight\":12.5}");
+    const req = switch (parseRequestJ(a, v)) {
+        .ok => |r| r,
+        .err => |m| {
+            std.debug.print("parse request err: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqual(@as(usize, 3), req.judge_count);
+    try std.testing.expectEqual(TiePolicy.highest_confidence, req.tie_policy);
+    try std.testing.expectEqual(@as(f64, 0.8), req.judge_agreement);
+    try std.testing.expectEqual(@as(f64, 12.5), req.objective_weight);
+    for ([_][]const u8{
+        "{\"task\":\"x\",\"judge_count\":0}",
+        "{\"task\":\"x\",\"judge_count\":6}",
+        "{\"task\":\"x\",\"tie_policy\":\"random\"}",
+        "{\"task\":\"x\",\"judge_agreement\":0.4}",
+        "{\"task\":\"x\",\"judge_agreement\":1.1}",
+        "{\"task\":\"x\",\"objective_weight\":-1}",
+        "{\"task\":\"x\",\"objective_weight\":51}",
+    }) |bad| {
+        const j = try JS.parse(a, bad);
+        switch (parseRequestJ(a, j)) {
+            .ok => return error.TestUnexpectedResult,
+            .err => {},
+        }
+    }
 }
