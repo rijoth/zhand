@@ -1505,14 +1505,26 @@ pub const Agent = struct {
         JS.putInt(self.a, &jf, "chars", @intCast(compaction.utf8Len(raw_out))) catch {};
         JS.putStr(self.a, &jf, "output", outfile) catch {};
         JS.putStr(self.a, &jf, "sandbox", if (sb_profile.mode == .unsandboxed) "unsandboxed" else if (sb_profile.network_off) "landlock+no-network" else "landlock") catch {};
+        if (term.cleanup.descendants_seen != 0 or term.cleanup.uncertain) {
+            JS.putInt(self.a, &jf, "descendants_seen", @intCast(term.cleanup.descendants_seen)) catch {};
+            JS.putInt(self.a, &jf, "descendants_killed", @intCast(term.cleanup.descendants_killed)) catch {};
+            JS.putInt(self.a, &jf, "daemonized_descendants", @intCast(term.cleanup.daemonized)) catch {};
+            JS.putBool(self.a, &jf, "cleanup_uncertain", term.cleanup.uncertain) catch {};
+            if (term.cleanup.detail.len != 0) JS.putStr(self.a, &jf, "cleanup_detail", term.cleanup.detail) catch {};
+        }
         self.journal("tool_result", jf);
         var max: usize = 40000;
         if (self.cfg.number("tool_output_max_chars")) |n| max = if (n < 0) 0 else @intFromFloat(n);
         const shown = transcript.truncateMiddle(self.a, raw_out, max, outfile) catch raw_out;
-        const tail = if (killed)
+        const base_tail = if (killed)
             std.fmt.allocPrint(self.a, "[killed after {d}s timeout]", .{timeout}) catch "[killed]"
         else
             std.fmt.allocPrint(self.a, "[exit {d}, {d:.1}s]", .{ rc, dur }) catch "[exit]";
+        var cleanup_buf: [256]u8 = undefined;
+        const tail = if (term.cleanup.descendants_seen != 0 or term.cleanup.uncertain)
+            std.fmt.allocPrint(self.a, "{s}\n[cleanup: {s}]", .{ base_tail, process.cleanupSummary(term.cleanup, &cleanup_buf) }) catch base_tail
+        else
+            base_tail;
         const trimmed = std.mem.trimEnd(u8, shown, "\n");
         if (std.mem.trim(u8, shown, " \t\r\n").len == 0) return .{ .ok = tail };
         return .{ .ok = std.fmt.allocPrint(self.a, "{s}\n{s}", .{ trimmed, tail }) catch tail };

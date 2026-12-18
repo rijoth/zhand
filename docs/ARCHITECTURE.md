@@ -117,8 +117,16 @@ the bounded SSE journal/audit log and rate limiter own c-allocator state (journa
   bounded before exposure; results/resources/images and media budgets are capped; disabled/failed servers report
   bounded health state without blocking healthy tools. Persistent MCP sockets live in 0700 dirs with 0600 socket mode.
 - `bash` remains unsandboxed under the default `legacy_compat` profile; no sandbox claim is made. Opt-in
-  `sandbox_profile` (`workspace_write`, `read_only`, `strict`) uses Linux Landlock filesystems + TCP/socket seccomp
-  denial + rlimits via hidden `_sandbox_exec`, failing closed if unavailable; other platforms fail closed.
+  `sandbox_profile` (`workspace_write`, `read_only`, `strict`, or object fields `temp`, `read_only_paths`, `namespaces`,
+  `pid_namespace`, `cgroup`) uses two-stage `_sandbox_exec`/`_sandbox_child` (+ `_sandbox_init` for PID namespaces):
+  Linux Landlock filesystems + TCP bind/connect rules, seccomp AF_UNIX-only socket allowlist with arch/x32 checks and
+  `io_uring_setup` denial, rlimits, private per-invocation temp leaves under the configured base, mandatory read-only
+  path roots, opt-in unprivileged namespaces and delegated cgroup v2 pids confinement. Missing/invalid roots or
+  unavailable requested isolation fail closed; reports state requested namespaces/cgroup availability, per-invocation
+  temp scope, and exact network scope. AF_UNIX local IPC and inherited FDs are residual gaps, not claimed confinement.
+  Process cleanup uses `PR_SET_CHILD_SUBREAPER` + `/proc` identity snapshots to kill/reap daemonized descendants on
+  normal/timeout/cancel completion and reports descendant counts/cleanup uncertainty; timeout/cancel process-group
+  SIGKILL behavior is unchanged. Other platforms fail closed.
 - Phase 8-10 routes/commands/tools are feature-gated (config keys or `TOKENCODE_*`); API v1 requires `--api-v1`, A2A
   requires `--a2a`, webhooks require `--webhooks` plus a configured HMAC secret. API v1 requires the local loopback
   token/cookie/Bearer with Host/Origin/JSON checks, fixed-window rate limiting, bounded headers/bodies, and writes only

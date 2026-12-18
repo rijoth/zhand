@@ -338,6 +338,246 @@ test "real-kernel sandbox blocks outside writes, TCP connect, and allows workspa
     try std.testing.expect(!std.mem.eql(u8, net_status, "0"));
 }
 
+test "sandbox denies UDP/raw sockets and confines private temp and read-only roots" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    if (!tk.fsutil.exists(io, "/usr/bin/python3")) return error.SkipZigTest;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-sb-roots-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
+    const tbase = try std.fmt.allocPrint(a, "{s}/temp-base", .{root});
+    const ro = try std.fmt.allocPrint(a, "{s}/readonly", .{root});
+    const outside = try std.fmt.allocPrint(a, "{s}/outside.txt", .{root});
+    defer tk.fsutil.removeTree(io, root);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, ws);
+    tk.fsutil.makePath(io, tbase);
+    tk.fsutil.makePath(io, ro);
+    tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ ro, "data.txt" }), "readonly-data\n", 0o644) catch return error.TestUnexpectedResult;
+    const probe = try std.fmt.allocPrint(a,
+        \\import socket, os, errno
+        \\def denied(f, t):
+        \\    try:
+        \\        s = socket.socket(f, t)
+        \\        s.close()
+        \\        return False
+        \\    except OSError as e:
+        \\        return e.errno in (errno.EPERM, errno.EACCES)
+        \\r = dict()
+        \\r['tcp'] = denied(socket.AF_INET, socket.SOCK_STREAM)
+        \\r['udp'] = denied(socket.AF_INET, socket.SOCK_DGRAM)
+        \\r['raw'] = denied(socket.AF_INET, socket.SOCK_RAW)
+        \\r['udp6'] = denied(socket.AF_INET6, socket.SOCK_DGRAM)
+        \\r['packet'] = denied(socket.AF_PACKET, socket.SOCK_RAW)
+        \\r['netlink'] = denied(socket.AF_NETLINK, socket.SOCK_RAW)
+        \\try:
+        \\    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        \\    u.close()
+        \\    r['unix_ok'] = True
+        \\except OSError:
+        \\    r['unix_ok'] = False
+        \\tmp = os.environ['TMPDIR']
+        \\r['tmp_private'] = tmp.startswith('{s}/')
+        \\try:
+        \\    open(tmp + '/scratch', 'w').write('ok')
+        \\    r['temp_write'] = True
+        \\except OSError:
+        \\    r['temp_write'] = False
+        \\for key, path in [('temp_base_write', '{s}/sibling'), ('ro_write', '{s}/newfile'), ('outside_write', '{s}')]:
+        \\    try:
+        \\        open(path, 'w').write('bad')
+        \\        r[key] = False
+        \\    except OSError:
+        \\        r[key] = True
+        \\try:
+        \\    r['ro_read'] = open('{s}/data.txt').read().strip() == 'readonly-data'
+        \\except OSError:
+        \\    r['ro_read'] = False
+        \\print(' '.join('%s=%s' % (k, str(v).lower()) for k, v in sorted(r.items())))
+    , .{ tbase, tbase, ro, outside, ro });
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ ws, "probe.py" }), probe, 0o644);
+    const ro_arg = try std.fmt.allocPrint(a, "ro={s}", .{ro});
+    const r = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", tbase, ro_arg, "--", "/usr/bin/python3", "probe.py" });
+    if (r.rc == 126 and (std.mem.indexOf(u8, r.stderr, "Landlock") != null or std.mem.indexOf(u8, r.stderr, "ABI") != null)) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(i32, 0), r.rc);
+    const expected = [_][]const u8{
+        "tcp=true",        "udp=true",             "raw=true",      "udp6=true",
+        "packet=true",     "netlink=true",         "unix_ok=true",  "tmp_private=true",
+        "temp_write=true", "temp_base_write=true", "ro_write=true", "outside_write=true",
+        "ro_read=true",
+    };
+    for (expected) |tok| {
+        if (std.mem.indexOf(u8, r.stdout, tok) == null) {
+            std.debug.print("missing {s} in sandbox probe output: {s}\nstderr: {s}\n", .{ tok, r.stdout, r.stderr });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(!tk.fsutil.exists(io, outside));
+    try std.testing.expectEqualStrings("readonly-data\n", tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ ro, "data.txt" })) orelse "");
+    // The per-invocation temp leaf is removed; only the configured base remains empty.
+    var tdir = try Io.Dir.cwd().openDir(io, tbase, .{ .iterate = true });
+    defer tdir.close(io);
+    var tit = tdir.iterate();
+    try std.testing.expect((try tit.next(io)) == null);
+
+    // Missing/invalid allowed roots fail closed before running the command.
+    const missing = try std.fmt.allocPrint(a, "{s}/missing", .{root});
+    var bad = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", missing, "--", "/bin/true" });
+    try std.testing.expectEqual(@as(i32, 126), bad.rc);
+    try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "activation failed") != null);
+    const missing_ro = try std.fmt.allocPrint(a, "ro={s}", .{missing});
+    bad = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", tbase, missing_ro, "--", "/bin/true" });
+    try std.testing.expectEqual(@as(i32, 126), bad.rc);
+    try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "read-only root") != null);
+    const base_file = try std.fmt.allocPrint(a, "{s}/not-a-dir", .{root});
+    try tk.fsutil.writeFile(io, a, base_file, "x", 0o644);
+    bad = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", base_file, "--", "/bin/true" });
+    try std.testing.expectEqual(@as(i32, 126), bad.rc);
+    try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "temp base") != null);
+    bad = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", tbase, "ro=relative", "--", "/bin/true" });
+    try std.testing.expectEqual(@as(i32, 126), bad.rc);
+    // Landlock cannot subtract writes from a containing writable workspace; reject honestly.
+    const ro_inside = try std.fmt.allocPrint(a, "ro={s}", .{ws});
+    bad = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", tbase, ro_inside, "--", "/bin/true" });
+    try std.testing.expectEqual(@as(i32, 126), bad.rc);
+    try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "overlaps a writable") != null);
+
+    // Diagnostics expose the configured roots and exact network/cleanup scope, never secrets.
+    const cfg_json = try std.fmt.allocPrint(a, "{{\"sandbox_profile\":{{\"mode\":\"strict\",\"temp\":\"{s}\",\"read_only_paths\":[\"{s}\"]}}}}\n", .{ tbase, ro });
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg_json, null);
+    const diag_out = try runCli(a, io, home, ws, &.{}, &.{ "permissions", "--json", "--tool", "bash" });
+    try std.testing.expectEqual(@as(i32, 0), diag_out.rc);
+    const diag = JS.parseMaybe(a, diag_out.stdout) orelse return error.TestUnexpectedResult;
+    const conf = JS.get(diag, "confinement") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(tbase, JS.string(conf, "temp").?);
+    try std.testing.expectEqualStrings("per_invocation_private_subdir", JS.string(conf, "temp_scope").?);
+    const roots_j = JS.get(conf, "read_only_paths") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), roots_j.array.items.len);
+    try std.testing.expectEqualStrings(ro, JS.string(roots_j.array.items[0], "path").?);
+    const scope = JS.string(conf, "network_scope") orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, scope, "all_non_unix_socket_creation") != null);
+    try std.testing.expectEqualStrings("subreaper_procfs", JS.string(conf, "process_tree_cleanup").?);
+}
+
+test "opt-in unprivileged namespaces isolate user/net/mount/ipc/uts/pid and cgroup reports honestly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-sb-ns-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
+    defer tk.fsutil.removeTree(io, root);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, ws);
+
+    if (!tk.sandbox.namespaceAvailable()) {
+        const bad = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", "-", "ns=1", "cgroup=0", "--", "/bin/true" });
+        try std.testing.expectEqual(@as(i32, 126), bad.rc);
+        try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "namespace") != null);
+        return;
+    }
+    const cmd_ns = "echo uid=$(id -u); for n in user mnt net ipc uts; do printf '%s=' $n; readlink /proc/self/ns/$n; done; echo nsok > ns.txt";
+    const r = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", "-", "ns=1", "cgroup=0", "--", "/bin/bash", "-c", cmd_ns });
+    if (r.rc == 126 and std.mem.indexOf(u8, r.stderr, "activation failed") != null) {
+        // Kernel/sysctl may permit userns while a seccomp/LSM denies unshare.
+        try std.testing.expect(std.mem.indexOf(u8, r.stderr, "namespace") != null or std.mem.indexOf(u8, r.stderr, "mount namespace") != null);
+        return;
+    }
+    try std.testing.expectEqual(@as(i32, 0), r.rc);
+    var lines = std.mem.splitScalar(u8, std.mem.trim(u8, r.stdout, " \t\r\n"), '\n');
+    var saw_uid = false;
+    while (lines.next()) |line| {
+        if (std.mem.eql(u8, line, "uid=0")) {
+            saw_uid = true;
+            continue;
+        }
+        const eq = std.mem.indexOfScalar(u8, line, '=') orelse continue;
+        const name = line[0..eq];
+        const inside = line[eq + 1 ..];
+        if (!std.mem.eql(u8, name, "user") and !std.mem.eql(u8, name, "mnt") and !std.mem.eql(u8, name, "net") and !std.mem.eql(u8, name, "ipc") and !std.mem.eql(u8, name, "uts")) continue;
+        var path_buf: [64]u8 = undefined;
+        const host_path = try std.fmt.bufPrint(&path_buf, "/proc/self/ns/{s}", .{name});
+        var link_buf: [128]u8 = undefined;
+        const n = try Io.Dir.readLinkAbsolute(io, host_path, &link_buf);
+        const host = link_buf[0..n];
+        try std.testing.expect(inside.len > 0 and !std.mem.eql(u8, inside, host));
+    }
+    try std.testing.expect(saw_uid);
+    try std.testing.expectEqualStrings("nsok\n", tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ ws, "ns.txt" })) orelse "");
+
+    const cmd_pid = "echo self=$$; echo init=$(cat /proc/1/comm); echo count=$(ls /proc | grep -cE '^[0-9]+$'); readlink /proc/self/ns/pid";
+    const rp = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", "-", "ns=1", "pidns=1", "cgroup=0", "--", "/bin/bash", "-c", cmd_pid });
+    try std.testing.expectEqual(@as(i32, 0), rp.rc);
+    try std.testing.expect(std.mem.indexOf(u8, rp.stdout, "self=2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rp.stdout, "init=tokencode") != null);
+    var host_buf: [128]u8 = undefined;
+    const hn = try Io.Dir.readLinkAbsolute(io, "/proc/self/ns/pid", &host_buf);
+    const host_pid_ns = host_buf[0..hn];
+    try std.testing.expect(std.mem.indexOf(u8, rp.stdout, host_pid_ns) == null);
+    var plines = std.mem.splitScalar(u8, std.mem.trim(u8, rp.stdout, " \t\r\n"), '\n');
+    var saw_count = false;
+    while (plines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "count=")) {
+            const n = std.fmt.parseInt(usize, line["count=".len..], 10) catch return error.TestUnexpectedResult;
+            try std.testing.expect(n < 32);
+            saw_count = true;
+        }
+    }
+    try std.testing.expect(saw_count);
+
+    // cgroup isolation is enabled only when a delegated v2 cgroup exposes pids; otherwise it
+    // must fail closed and the report must say unavailable rather than claiming confinement.
+    const cg_ok = tk.sandbox.cgroupAvailable();
+    const rc_cg = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", "-", "ns=0", "cgroup=1", "--", "/bin/bash", "-c", "cat /proc/self/cgroup; echo cgok > cg.txt" });
+    if (cg_ok) {
+        try std.testing.expectEqual(@as(i32, 0), rc_cg.rc);
+        try std.testing.expect(std.mem.indexOf(u8, rc_cg.stdout, "tokencode-sb-") != null);
+        try std.testing.expectEqualStrings("cgok\n", tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ ws, "cg.txt" })) orelse "");
+    } else {
+        try std.testing.expectEqual(@as(i32, 126), rc_cg.rc);
+        try std.testing.expect(std.mem.indexOf(u8, rc_cg.stderr, "cgroup") != null);
+    }
+    const cfg_json = try std.fmt.allocPrint(a, "{{\"sandbox_profile\":{{\"mode\":\"strict\",\"temp\":\"{s}\",\"namespaces\":true,\"cgroup\":true}}}}\n", .{ws});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg_json, null);
+    const diag_out = try runCli(a, io, home, ws, &.{}, &.{ "permissions", "--json", "--tool", "bash" });
+    const diag = JS.parseMaybe(a, diag_out.stdout) orelse return error.TestUnexpectedResult;
+    const conf = JS.get(diag, "confinement") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("user,mount,ipc,uts,net", JS.string(conf, "namespaces").?);
+    try std.testing.expectEqualStrings(if (cg_ok) "pids_cgroup_v2" else "unavailable", JS.string(conf, "cgroup").?);
+    try std.testing.expectEqual(cg_ok, JS.truthy(JS.get(conf, "available") orelse .null));
+}
+
+test "sandbox wrapper kills daemonized descendants and keeps timeout-compatible cleanup reporting" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-sb-clean-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
+    const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
+    defer tk.fsutil.removeTree(io, root);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, ws);
+    const pidfile = try std.fs.path.join(a, &.{ ws, "daemon.pid" });
+    const cmd = try std.fmt.allocPrint(a, "/usr/bin/setsid /bin/sh -c 'echo $$ > {s}; exec sleep 60' >/dev/null 2>&1 & sleep 0.2; echo parent-done", .{pidfile});
+    const r = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", "-", "cgroup=0", "--", "/bin/bash", "-c", cmd });
+    if (r.rc == 126 and (std.mem.indexOf(u8, r.stderr, "Landlock") != null or std.mem.indexOf(u8, r.stderr, "ABI") != null)) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(i32, 0), r.rc);
+    try std.testing.expect(std.mem.indexOf(u8, r.stdout, "parent-done") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.stderr, "cleanup uncertain") == null);
+    const raw = tk.fsutil.readFileNoLimit(io, a, pidfile) orelse return error.TestUnexpectedResult;
+    const pid = std.fmt.parseInt(i32, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return error.TestUnexpectedResult;
+    try std.testing.expect(pid > 1);
+    const proc_path = try std.fmt.allocPrint(a, "/proc/{d}", .{pid});
+    try std.testing.expect(!tk.fsutil.exists(io, proc_path));
+}
+
 test "extended typed tools and sandbox run through a fake-model CLI turn" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

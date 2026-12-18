@@ -3,6 +3,7 @@ const tokencode = @import("tokencode");
 
 pub fn main(init: std.process.Init) !void {
     tokencode.env.current = init.minimal.environ;
+    tokencode.process.init();
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
     var argv: std.ArrayList([]const u8) = .empty;
