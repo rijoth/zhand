@@ -14,8 +14,9 @@
   (Git plumbing outside the project repo), `terminals.zig` (POSIX PTY).
 - **Application/runtime**: `agent.zig` (single-agent turn state machine, recovery, compaction orchestration, editable
   transcript adoption, bash tool, usage/cost accounting), `commands.zig` (account/session/trace/stats/mcp/web handlers and
-  the hidden `_turn` worker), `suggestions.zig` (`_oneshot`, title cleanup), `web.zig`/`workbench.zig` (local server and
-  workbench operations).
+  the hidden `_turn` worker), `suggestions.zig` (`_oneshot`, title cleanup, bounded per-turn suggestion slots),
+  `gitflow.zig` (Git worktree/PR/merge-back), `modelicons.zig` (bundled model icon lookup), and
+  `web.zig`/`workbench.zig` (local server, previews, search, connections, trash/workspaces and workbench operations).
 - **Permissions and approvals**: `permissions.zig` parses trusted layered rules (`global` settings ∩ `session` config
   ∩ named-agent overrides ∩ agent/definition layers) with monotone intersection and allow < ask < deny precedence.
   Policy evaluation happens in the agent tool gate before execution; `ask` opens a short-lived file-backed approval

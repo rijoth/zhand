@@ -142,10 +142,10 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
   layout, bracketed paste, Markdown/tool rendering, pickers, image attachments, snapshot/rewind/branch/auth commands and
   `/race` review are implemented, but the front-end remains an inline streaming loop and lesser original visual
   panels/keybindings are not ported.
-- Complete workbench UI parity: the embedded original JS is served and core APIs work, but several advanced panels
-  (full Git worktree/PR helpers, trash/workspace cleanup flows, connection profile editor, model icon generation,
-  PDF preview, CSV preview, project search, shell sharing, rewind previews, suggestion worker slots) return minimal or
-  reduced responses.
+- Workbench advanced panels now include real Git worktree/PR/merge-back helpers, trash/workspace cleanup, connection
+  profile editing and model discovery, model icon lookup/SVG serving, bounded PDF/CSV previews, project/session search,
+  rewind previews and orchestrated suggestion worker slots. Shell sharing/host-terminal integration and a few lesser
+  original visual panels/keybindings remain reduced.
 - Codex/Claude-Code log stats cover the main usage shapes; unusual/legacy formats may differ.
 - Snapshot overlap ambiguity checks across sessions and the legacy per-session `snapshots.git` migration details are
   simplified; the shared store, checkpoints, diffs, undo/restore, and rewind paths are implemented and tested.

@@ -197,3 +197,389 @@ pub fn autoTitle(io: Io, a: Allocator, d: []const u8) ?[]const u8 {
     session.setTitle(io, a, d, title) catch return null;
     return title;
 }
+
+// ---- next-message suggestion worker slot, bounded and opt-in ------------------------------------------------- //
+
+const Compaction = @import("compaction.zig");
+
+pub const Publisher = struct {
+    ctx: *anyopaque,
+    cb: *const fn (ctx: *anyopaque, result: J) void,
+    release: ?*const fn (ctx: *anyopaque) void = null,
+};
+
+const Running = struct { turn: []const u8, stop: *std.atomic.Value(bool) };
+var suggest_mutex: Io.Mutex = .init;
+var running: std.StringHashMapUnmanaged(Running) = .empty;
+
+fn slotPath(a: Allocator, dir: []const u8) []const u8 {
+    return std.fs.path.join(a, &.{ dir, ".state", "suggestion.json" }) catch "";
+}
+
+fn readSlot(io: Io, a: Allocator, dir: []const u8) J {
+    const raw = fsutil.readJson(io, a, slotPath(a, dir)) orelse return JS.obj();
+    return if (raw == .object) raw else JS.obj();
+}
+
+fn writeSlot(io: Io, a: Allocator, dir: []const u8, value: J) bool {
+    const p = slotPath(a, dir);
+    if (p.len == 0) return false;
+    fsutil.atomicWriteJson(io, a, p, value, null) catch return false;
+    return true;
+}
+
+fn resultObj(a: Allocator, turn: []const u8, status: []const u8, text: []const u8) J {
+    var o = JS.obj();
+    JS.putStr(a, &o, "turn", turn) catch {};
+    JS.putStr(a, &o, "status", status) catch {};
+    JS.putStr(a, &o, "text", text) catch {};
+    return o;
+}
+
+fn stopRunningLocked(io: Io, a: Allocator, dir: []const u8, only_turn: ?[]const u8) void {
+    if (running.getPtr(dir)) |r| {
+        if (only_turn == null or std.mem.eql(u8, r.turn, only_turn.?)) r.stop.store(true, .seq_cst);
+    }
+    _ = io;
+    _ = a;
+}
+
+/// Mark a running attempt (or a cached pending attempt from another process) cancelled.
+pub fn cancel(io: Io, a: Allocator, dir: []const u8) void {
+    suggest_mutex.lock(io) catch return;
+    defer suggest_mutex.unlock(io);
+    if (running.getPtr(dir)) |r| r.stop.store(true, .seq_cst);
+    const saved = readSlot(io, a, dir);
+    if (JS.string(saved, "status")) |st| if (std.mem.eql(u8, st, "pending")) {
+        const turn = JS.string(saved, "turn") orelse "";
+        _ = writeSlot(io, a, dir, resultObj(a, turn, "cancelled", ""));
+    };
+}
+
+/// The person dismissed or moved past `turn`; cancellation arriving before the request still covers it.
+pub fn cancelTurn(io: Io, a: Allocator, dir: []const u8, turn: []const u8) void {
+    suggest_mutex.lock(io) catch return;
+    defer suggest_mutex.unlock(io);
+    stopRunningLocked(io, a, dir, null);
+    _ = writeSlot(io, a, dir, resultObj(a, turn, "cancelled", ""));
+}
+
+fn cleanSuggestion(a: Allocator, text_in: []const u8) []const u8 {
+    const trimmed = std.mem.trim(u8, text_in, " \t\r\n");
+    const wrap = "\"\u{201c}\u{201d}\u{300c}\u{300d}";
+    var start: usize = 0;
+    var end: usize = trimmed.len;
+    while (start < end) {
+        const len = std.unicode.utf8ByteSequenceLength(trimmed[start]) catch 1;
+        if (start + len > end) break;
+        if (std.mem.indexOf(u8, wrap, trimmed[start .. start + len]) == null) break;
+        start += len;
+    }
+    while (end > start) {
+        var idx = end - 1;
+        while (idx > start and (trimmed[idx] & 0xc0) == 0x80) idx -= 1;
+        if (std.mem.indexOf(u8, wrap, trimmed[idx..end]) == null) break;
+        end = idx;
+    }
+    const text = std.mem.trim(u8, trimmed[start..end], " \t\r\n");
+    if (Compaction.utf8Len(text) > 160 or std.mem.indexOfScalar(u8, text, '\n') != null) return "";
+    if (std.mem.startsWith(u8, text, "```") or std.mem.startsWith(u8, text, "#") or std.mem.startsWith(u8, text, "- ") or std.mem.startsWith(u8, text, "<")) return "";
+    return a.dupe(u8, text) catch "";
+}
+
+fn utf8Tail(text: []const u8, keep: usize) []const u8 {
+    const n = Compaction.utf8Len(text);
+    if (n <= keep) return text;
+    var skip = n - keep;
+    var i: usize = 0;
+    while (i < text.len and skip > 0) : (skip -= 1) {
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        i += len;
+    }
+    return text[i..];
+}
+
+fn contextText(a: Allocator, entries: J) []const u8 {
+    var recent: std.ArrayList(J) = .empty;
+    defer recent.deinit(a);
+    if (entries == .array) {
+        for (entries.array.items) |e| {
+            const t = JS.string(e, "type") orelse if (JS.string(e, "kind")) |k| k else continue;
+            if (!std.mem.eql(u8, t, "user") and !std.mem.eql(u8, t, "assistant")) continue;
+            const text = JS.string(e, "text") orelse "";
+            var o = JS.obj();
+            JS.putStr(a, &o, "role", t) catch {};
+            JS.putStr(a, &o, "text", utf8Tail(text, 3000)) catch {};
+            recent.append(a, o) catch {};
+        }
+    }
+    if (recent.items.len > 8) {
+        const start = recent.items.len - 8;
+        std.mem.copyForwards(J, recent.items[0 .. recent.items.len - start], recent.items[start..]);
+        recent.shrinkRetainingCapacity(8);
+    }
+    while (recent.items.len > 0) {
+        var arr = JS.arr(a);
+        for (recent.items) |e| arr.array.append(e) catch {};
+        const dumped = JS.unicode(a, arr) catch "";
+        if (Compaction.utf8Len(dumped) <= 10000) return dumped;
+        _ = recent.orderedRemove(0);
+    }
+    return "[]";
+}
+
+const Job = struct {
+    io: Io,
+    dir: []const u8,
+    turn: []const u8,
+    body: []const u8,
+    stop: *std.atomic.Value(bool),
+    publisher: ?Publisher,
+};
+
+const ReaderCtx = struct {
+    io: Io,
+    file: Io.File,
+    data: std.ArrayList(u8) = .empty,
+};
+
+fn readChild(ctx: *ReaderCtx) void {
+    var buf: [8192]u8 = undefined;
+    var r = ctx.file.reader(ctx.io, &buf);
+    var outbuf: [8192]u8 = undefined;
+    while (outbuf.len > 0) {
+        const n = r.interface.readSliceShort(&outbuf) catch break;
+        if (n == 0) break;
+        if (ctx.data.items.len + n <= 2 * 1024 * 1024) ctx.data.appendSlice(std.heap.c_allocator, outbuf[0..n]) catch {};
+    }
+    ctx.file.close(ctx.io);
+}
+
+fn workerMain(job: *Job) void {
+    const ca = std.heap.c_allocator;
+    var arena = std.heap.ArenaAllocator.init(ca);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = job.io;
+
+    var status: []const u8 = "failed";
+    var said: []const u8 = "";
+    var cancelled = false;
+
+    const exe = Io.Dir.cwd().realPathFileAlloc(io, "/proc/self/exe", a) catch null;
+    if (exe) |path| {
+        var child = std.process.spawn(io, .{
+            .argv = &.{ path, "_oneshot" },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .ignore,
+            .pgid = 0,
+        }) catch null;
+        if (child) |*ch| {
+            if (ch.stdin) |stdin_file| {
+                stdin_file.writeStreamingAll(io, job.body) catch {};
+                stdin_file.close(io);
+                ch.stdin = null;
+            }
+            if (ch.stdout) |stdout_file| {
+                ch.stdout = null;
+                var rctx = ReaderCtx{ .io = io, .file = stdout_file };
+                const reader_thread = std.Thread.spawn(.{}, readChild, .{&rctx}) catch null;
+                const pid = ch.id orelse 0;
+                var exited = false;
+                var timed_out = false;
+                const started = core.now();
+                while (pid != 0) {
+                    var st: c_int = 0;
+                    const r = std.c.waitpid(pid, &st, std.posix.W.NOHANG);
+                    if (r == pid) {
+                        exited = true;
+                        break;
+                    }
+                    if (job.stop.load(.seq_cst)) {
+                        std.posix.kill(-pid, .KILL) catch {};
+                        var st2: c_int = 0;
+                        _ = std.c.waitpid(pid, &st2, 0);
+                        cancelled = true;
+                        break;
+                    }
+                    if (core.now() - started > 15.0) {
+                        timed_out = true;
+                        std.posix.kill(-pid, .KILL) catch {};
+                        var st2: c_int = 0;
+                        _ = std.c.waitpid(pid, &st2, 0);
+                        break;
+                    }
+                    io.sleep(.fromMilliseconds(20), .awake) catch {};
+                }
+                ch.id = null;
+                if (reader_thread) |t| t.join();
+                if (exited and !timed_out and !cancelled) {
+                    const parsed = JS.parseMaybe(a, std.mem.trim(u8, rctx.data.items, " \t\r\n"));
+                    if (parsed) |p| {
+                        if (JS.get(p, "error") == null) {
+                            const calls = JS.intField(p, "calls");
+                            const resp_status = JS.string(p, "status") orelse "";
+                            if (calls == 0 and std.mem.eql(u8, resp_status, "completed")) {
+                                said = cleanSuggestion(a, JS.string(p, "text") orelse "");
+                                status = if (said.len != 0) "ready" else "empty";
+                            } else status = "empty";
+                        }
+                    }
+                }
+                rctx.data.deinit(ca);
+            }
+        }
+    }
+
+    if (job.stop.load(.seq_cst)) cancelled = true;
+    if (cancelled) {
+        status = "cancelled";
+        said = "";
+    }
+
+    var result = resultObj(a, job.turn, status, said);
+    var publish = false;
+    {
+        suggest_mutex.lock(io) catch return;
+        defer suggest_mutex.unlock(io);
+        var current = false;
+        if (running.getPtr(job.dir)) |r| {
+            if (r.stop == job.stop and std.mem.eql(u8, r.turn, job.turn)) current = true;
+        }
+        if (current) {
+            // A cancelTurn may already have written cancelled with this turn; never overwrite it with late text.
+            const saved = readSlot(io, a, job.dir);
+            const saved_turn = JS.string(saved, "turn") orelse "";
+            const saved_status = JS.string(saved, "status") orelse "";
+            if (std.mem.eql(u8, saved_turn, job.turn) and std.mem.eql(u8, saved_status, "cancelled")) {
+                result = saved;
+                publish = false;
+            } else {
+                _ = writeSlot(io, a, job.dir, result);
+                publish = true;
+            }
+            if (running.fetchRemove(job.dir)) |kv| ca.free(kv.key);
+        }
+    }
+    if (job.publisher) |pubf| {
+        if (publish) pubf.cb(pubf.ctx, result);
+        if (pubf.release) |rel| rel(pubf.ctx);
+    }
+    ca.free(job.dir);
+    ca.free(job.turn);
+    ca.free(job.body);
+    ca.destroy(job.stop);
+    ca.destroy(job);
+}
+
+/// Request at most one suggestion for `turn`: cached results are returned as-is, an in-flight attempt is shared,
+/// and cancellation/timeout make the attempt terminal. Only an explicit `next_question: true` enables a call.
+pub fn suggest(io: Io, a: Allocator, dir: []const u8, turn: []const u8, cfg: J, entries: J, publisher: ?Publisher) J {
+    if (turn.len == 0) return resultObj(a, turn, "stale", "");
+    suggest_mutex.lock(io) catch return resultObj(a, turn, "failed", "");
+    defer suggest_mutex.unlock(io);
+    var saved = readSlot(io, a, dir);
+    if (std.mem.eql(u8, JS.string(saved, "turn") orelse "", turn)) {
+        const st = JS.string(saved, "status") orelse "";
+        if (std.mem.eql(u8, st, "pending")) {
+            if (running.getPtr(dir)) |r| if (std.mem.eql(u8, r.turn, turn)) return saved;
+            // A restart must not silently retry a possibly billed request.
+            saved = resultObj(a, turn, "cancelled", "");
+            _ = writeSlot(io, a, dir, saved);
+            return saved;
+        }
+        return saved;
+    }
+    if (running.getPtr(dir)) |r| r.stop.store(true, .seq_cst);
+    if (JS.get(cfg, "next_question") == null or JS.get(cfg, "next_question").? != .bool or !JS.get(cfg, "next_question").?.bool) {
+        return resultObj(a, turn, "disabled", "");
+    }
+    var clean_cfg = JS.obj();
+    if (cfg == .object) {
+        var it = cfg.object.iterator();
+        while (it.next()) |e| clean_cfg.object.put(a, e.key_ptr.*, e.value_ptr.*) catch {};
+    }
+    for ([_][]const u8{ "status_line", "progress_updates" }) |k| JS.putBool(a, &clean_cfg, k, false) catch {};
+    JS.putStr(a, &clean_cfg, "reasoning_effort", "low") catch {};
+    JS.putInt(a, &clean_cfg, "max_output_tokens", 512) catch {};
+    JS.put(a, &clean_cfg, "request_extra", JS.obj()) catch {};
+    JS.putBool(a, &clean_cfg, "parallel_tool_calls", true) catch {};
+    JS.putInt(a, &clean_cfg, "stream_idle_timeout_ms", 15000) catch {};
+    var ask = JS.obj();
+    JS.put(a, &ask, "config", clean_cfg) catch {};
+    JS.putStr(a, &ask, "prompt", PROMPT) catch {};
+    JS.putStr(a, &ask, "text", contextText(a, entries)) catch {};
+    JS.putBool(a, &ask, "suggest", true) catch {};
+    const body = JS.compact(a, ask) catch return resultObj(a, turn, "failed", "");
+    const pending = resultObj(a, turn, "pending", "");
+    if (!writeSlot(io, a, dir, pending)) return resultObj(a, turn, "failed", "");
+
+    const ca = std.heap.c_allocator;
+    const dir_copy = ca.dupe(u8, dir) catch return pending;
+    const turn_copy = ca.dupe(u8, turn) catch {
+        ca.free(dir_copy);
+        return pending;
+    };
+    const body_copy = ca.dupe(u8, body) catch {
+        ca.free(dir_copy);
+        ca.free(turn_copy);
+        return pending;
+    };
+    const stop = ca.create(std.atomic.Value(bool)) catch {
+        ca.free(dir_copy);
+        ca.free(turn_copy);
+        ca.free(body_copy);
+        return pending;
+    };
+    stop.* = std.atomic.Value(bool).init(false);
+    const job = ca.create(Job) catch {
+        ca.destroy(stop);
+        ca.free(dir_copy);
+        ca.free(turn_copy);
+        ca.free(body_copy);
+        return pending;
+    };
+    job.* = .{ .io = io, .dir = dir_copy, .turn = turn_copy, .body = body_copy, .stop = stop, .publisher = publisher };
+    if (running.fetchRemove(dir)) |kv| ca.free(kv.key);
+    const key_copy = ca.dupe(u8, dir_copy) catch {
+        ca.destroy(job);
+        ca.destroy(stop);
+        ca.free(dir_copy);
+        ca.free(turn_copy);
+        ca.free(body_copy);
+        return pending;
+    };
+    running.put(ca, key_copy, .{ .turn = turn_copy, .stop = stop }) catch {
+        ca.free(key_copy);
+        ca.destroy(job);
+        ca.destroy(stop);
+        ca.free(dir_copy);
+        ca.free(turn_copy);
+        ca.free(body_copy);
+        return pending;
+    };
+    const th = std.Thread.spawn(.{}, workerMain, .{job}) catch {
+        _ = running.fetchRemove(dir_copy);
+        ca.free(key_copy);
+        ca.destroy(job);
+        ca.destroy(stop);
+        ca.free(dir_copy);
+        ca.free(turn_copy);
+        ca.free(body_copy);
+        return pending;
+    };
+    th.detach();
+    return pending;
+}
+
+test "suggestion cleaning enforces one bounded line" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("Run the tests", cleanSuggestion(a, " \"Run the tests\" "));
+    try std.testing.expectEqualStrings("", cleanSuggestion(a, "line one\nline two"));
+    try std.testing.expectEqualStrings("", cleanSuggestion(a, "- item"));
+    try std.testing.expectEqualStrings("", cleanSuggestion(a, "# heading"));
+    try std.testing.expectEqualStrings("", cleanSuggestion(a, "\u{1f600}" ** 170));
+}

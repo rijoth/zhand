@@ -213,3 +213,462 @@ test "web server auth matrix, static assets, sessions, workbench files, and path
     r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/no/such/path", .{base}), &.{.{ .name = "Cookie", .value = cookie }}, null);
     try std.testing.expectEqual(@as(u16, 404), r.status);
 }
+
+fn getReq(a: std.mem.Allocator, io: Io, url: []const u8, cookie: []const u8) !HttpResult {
+    return httpRequest(a, io, .GET, url, &.{.{ .name = "Cookie", .value = cookie }}, null);
+}
+
+fn postReq(a: std.mem.Allocator, io: Io, url: []const u8, cookie: []const u8, base: []const u8, body: []const u8) !HttpResult {
+    return httpRequest(a, io, .POST, url, &.{
+        .{ .name = "Cookie", .value = cookie },
+        .{ .name = "Content-Type", .value = "application/json" },
+        .{ .name = "Origin", .value = base },
+    }, body);
+}
+
+fn runGitTest(a: std.mem.Allocator, io: Io, cwd: []const u8, args: []const []const u8) ![]const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    defer argv.deinit(a);
+    try argv.append(a, "git");
+    try argv.appendSlice(a, args);
+    const res = try std.process.run(a, io, .{ .argv = argv.items, .cwd = .{ .path = cwd }, .stdout_limit = .limited(65536), .stderr_limit = .limited(65536) });
+    if (res.term != .exited or res.term.exited != 0) return error.GitTestFailed;
+    return res.stdout;
+}
+
+test "workbench advanced panels: git flow, connections, trash/workspaces, previews, search, rewind, suggestions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-web-home-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("tokencode").fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-web-work-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("tokencode").fsutil.removeTree(io, work);
+    @import("tokencode").fsutil.makePath(io, home);
+    @import("tokencode").fsutil.makePath(io, work);
+    _ = try runGitTest(a, io, work, &.{ "init", "-q", "-b", "main" });
+    _ = try runGitTest(a, io, work, &.{ "config", "user.name", "Test" });
+    _ = try runGitTest(a, io, work, &.{ "config", "user.email", "test@example.invalid" });
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), "one\n", null);
+    _ = try runGitTest(a, io, work, &.{ "add", "." });
+    _ = try runGitTest(a, io, work, &.{ "commit", "-qm", "initial" });
+
+    var stdout_file: Io.File = undefined;
+    const started = try startServer(a, io, home, work, &stdout_file);
+    defer {
+        std.posix.kill(-started.child.id.?, .INT) catch {};
+        var status: c_int = 0;
+        _ = std.c.waitpid(started.child.id.?, &status, 0);
+    }
+    const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{started.port});
+    const cookie = try cookieFor(a, started.port, started.token);
+
+    // Create a session in the starting folder.
+    var r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"cwd\":\"{s}\"}}", .{work}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const sid = try a.dupe(u8, JS.string(JS.parseMaybe(a, r.body).?, "id").?);
+    const qsession = try std.fmt.allocPrint(a, "session={s}", .{sid});
+
+    // Git status/diff/stage/commit, worktrees and merge-back.
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git?{s}", .{ base, qsession }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const g0 = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqualStrings("main", JS.string(g0, "branch").?);
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "new.txt" }), "hello\n", null);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git?{s}", .{ base, qsession }), cookie);
+    const g1 = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqual(@as(usize, 1), JS.get(g1, "files").?.array.items.len);
+    try std.testing.expectEqualStrings("?", JS.string(JS.get(g1, "files").?.array.items[0], "index").?);
+    // Traversal in git-diff is rejected.
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git-diff?{s}&path=../outside", .{ base, qsession }), cookie);
+    try std.testing.expectEqual(@as(u16, 400), r.status);
+    // Untracked diff content.
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git-diff?{s}&path=new.txt&untracked=1", .{ base, qsession }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "+hello") != null);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"stage\",\"paths\":[\"new.txt\"]}}", .{sid}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"commit\",\"message\":\"add new\"}}", .{sid}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    // Worktree add, duplicate rejection, remove.
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"worktree-add\",\"branch\":\"fh/task\"}}", .{sid}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const wt_path = try a.dupe(u8, JS.string(JS.parseMaybe(a, r.body).?, "path").?);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"worktree-add\",\"branch\":\"fh/task\"}}", .{sid}));
+    try std.testing.expectEqual(@as(u16, 409), r.status);
+    // Dirty worktree refuses merge-back; commit then merge into main.
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ wt_path, "a.txt" }), "merged\n", null);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"cwd\":\"{s}\",\"action\":\"merge-back\",\"confirm\":true}}", .{ sid, wt_path }));
+    try std.testing.expectEqual(@as(u16, 409), r.status);
+    _ = try runGitTest(a, io, wt_path, &.{ "add", "." });
+    _ = try runGitTest(a, io, wt_path, &.{ "commit", "-qm", "worktree" });
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"cwd\":\"{s}\",\"action\":\"merge-back\",\"confirm\":true}}", .{ sid, wt_path }));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "into") != null);
+    try std.testing.expectEqualStrings("merged\n", @import("tokencode").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), 4096).?);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"worktree-remove\",\"path\":\"{s}\",\"confirm\":true}}", .{ sid, wt_path }));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+
+    // Session creation in a worktree attaches metadata and a lease protects removal.
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"cwd\":\"{s}\",\"worktree\":{{\"branch\":\"fh/wt\",\"base\":\"main\"}}}}", .{work}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const wt_sid = try a.dupe(u8, JS.string(JS.parseMaybe(a, r.body).?, "id").?);
+    const wt_sess_path = try std.fs.path.join(a, &.{ home, "sessions", wt_sid, "session.json" });
+    const wt_info = @import("tokencode").fsutil.readJson(io, a, wt_sess_path).?;
+    const wt2_path = try a.dupe(u8, JS.string(wt_info, "cwd").?);
+    try std.testing.expect(JS.get(wt_info, "worktree") != null);
+    try std.testing.expectEqualStrings(work, JS.string(wt_info, "project").?);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"worktree-remove\",\"path\":\"{s}\",\"confirm\":true}}", .{ sid, wt2_path }));
+    try std.testing.expectEqual(@as(u16, 409), r.status);
+    // Moving the session to Trash releases the active-conversation lease.
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/delete", .{ base, wt_sid }), cookie, base, "{}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"worktree-remove\",\"path\":\"{s}\",\"confirm\":true}}", .{ sid, wt2_path }));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+
+    // Trash listing, restore and purge with exact confirmation.
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/trash", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, wt_sid) != null);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/restore", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{wt_sid}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}", .{ base, wt_sid }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/delete", .{ base, wt_sid }), cookie, base, "{}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/purge", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"confirm\":\"wrong\"}}", .{wt_sid}));
+    try std.testing.expectEqual(@as(u16, 400), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/purge", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\",\"confirm\":\"{s}\"}}", .{ wt_sid, wt_sid }));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+
+    // Workspaces inventory and guarded cleanup.
+    const ws_root = try std.fs.path.join(a, &.{ home, "workspaces", "ws-one" });
+    @import("tokencode").fsutil.makePath(io, ws_root);
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ ws_root, "x.txt" }), "12345", null);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/workspaces", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const ws_data = JS.parseMaybe(a, r.body).?;
+    var saw_ws = false;
+    for (JS.get(ws_data, "items").?.array.items) |w| {
+        if (std.mem.eql(u8, JS.string(w, "id") orelse "", "ws-one")) {
+            saw_ws = true;
+            try std.testing.expectEqual(@as(i64, 5), JS.intField(w, "bytes"));
+        }
+    }
+    try std.testing.expect(saw_ws);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/cleanup", .{base}), cookie, base, "{\"id\":\"ws-one\",\"confirm\":\"no\"}");
+    try std.testing.expectEqual(@as(u16, 400), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/cleanup", .{base}), cookie, base, "{\"id\":\"ws-one\",\"confirm\":\"ws-one\"}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(!@import("tokencode").fsutil.exists(io, ws_root));
+
+    // Advanced settings validation and persistence.
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/advanced", .{base}), cookie, base, "{\"values\":{\"bash_timeout_s\":30,\"unbounded_connection_retries\":false}}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/advanced", .{base}), cookie);
+    const adv = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqual(@as(i64, 30), JS.intField(JS.get(adv, "values").?, "bash_timeout_s"));
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/advanced", .{base}), cookie, base, "{\"values\":{\"api_base\":\"http://public.example/v1\"}}");
+    try std.testing.expectEqual(@as(u16, 400), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/advanced", .{base}), cookie, base, "{\"values\":{\"unknown_key\":1}}");
+    try std.testing.expectEqual(@as(u16, 400), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/endpoint-key", .{base}), cookie, base, "{\"name\":\"lowercase_bad\",\"key\":\"secret\"}");
+    try std.testing.expectEqual(@as(u16, 400), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/endpoint-key", .{base}), cookie, base, "{\"name\":\"CUSTOM_API_KEY\",\"key\":\"secret\"}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, @import("tokencode").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ home, "auth.json" }), 65536).?, "\"CUSTOM_API_KEY\"") != null);
+
+    // Connection profile CRUD and validation.
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connections", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const conns0 = JS.parseMaybe(a, r.body).?;
+    try std.testing.expect(JS.get(conns0, "presets").?.array.items.len >= 10);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection", .{base}), cookie, base, "{\"name\":\"Local\",\"config\":{\"provider\":\"openai-chat\",\"api_base\":\"http://127.0.0.1:9/v1\",\"auth\":\"none\",\"model\":\"local-model\"},\"key\":null,\"default\":true}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const conn_created = JS.parseMaybe(a, r.body).?;
+    const conn_id = try a.dupe(u8, JS.string(conn_created, "id").?);
+    try std.testing.expect(conn_id.len == 12);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connections", .{base}), cookie);
+    const conns1 = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqualStrings(conn_id, JS.string(conns1, "active").?);
+    var found_conn = false;
+    for (JS.get(conns1, "items").?.array.items) |it| {
+        if (std.mem.eql(u8, JS.string(it, "id") orelse "", conn_id)) {
+            found_conn = true;
+            try std.testing.expectEqualStrings("none", JS.string(JS.get(it, "credential").?, "source").?);
+        }
+    }
+    try std.testing.expect(found_conn);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"operation\":\"delete\",\"id\":\"{s}\",\"confirm\":true}}", .{conn_id}));
+    try std.testing.expectEqual(@as(u16, 409), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection-models", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{conn_id}));
+    try std.testing.expectEqual(@as(u16, 502), r.status);
+
+    // File previews: CSV, PDF, traversal rejection, and no-inline types.
+    const csv = "\xef\xbb\xbfname,note\nAlice,\"a,b\"\nBob,\"say \"\"hi\"\"\"\n";
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "data.csv" }), csv, null);
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "doc.pdf" }), "%PDF-1.4\nbody\n", null);
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "fake.pdf" }), "not a pdf", null);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/file?{s}&path=data.csv", .{ base, qsession }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const csvj = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqualStrings("csv", JS.string(csvj, "kind").?);
+    try std.testing.expectEqual(@as(usize, 3), JS.get(csvj, "rows").?.array.items.len);
+    try std.testing.expectEqualStrings("a,b", JS.get(csvj, "rows").?.array.items[1].array.items[1].string);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/csv?{s}&path=data.csv", .{ base, qsession }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.endsWith(u8, JS.string(JS.parseMaybe(a, r.body).?, "path").?, "data.csv"));
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/file-preview?path=data.csv", .{ base, sid }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const sp = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqualStrings("csv", JS.string(sp, "kind").?);
+    try std.testing.expect(JS.get(sp, "can_open").?.bool);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/file-preview?path=../../etc/passwd", .{ base, sid }), cookie);
+    try std.testing.expectEqual(@as(u16, 404), r.status);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/pdf?path=doc.pdf", .{ base, sid }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqualStrings("application/pdf", try contentHeader(a, r.headers));
+    try std.testing.expect(std.mem.startsWith(u8, r.body, "%PDF-"));
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/pdf?path=fake.pdf", .{ base, sid }), cookie);
+    try std.testing.expectEqual(@as(u16, 415), r.status);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/file-info?path=a.txt", .{ base, sid }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(JS.get(JS.parseMaybe(a, r.body).?, "can_open").?.bool);
+
+    // Model icons: lookup, SVG, and slug/path safety.
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/model-icons", .{base}), cookie, base, "{\"models\":[\"claude-opus-4-5\",\"gpt-6.1-codex\",\"unknown-x\"]}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const icons = JS.get(JS.parseMaybe(a, r.body).?, "icons").?;
+    try std.testing.expectEqualStrings("claude-color", JS.string(icons, "claude-opus-4-5").?);
+    try std.testing.expectEqualStrings("openai", JS.string(icons, "gpt-6.1-codex").?);
+    try std.testing.expectEqualStrings("", JS.string(icons, "unknown-x").?);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/model-icons/claude-color.svg", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.startsWith(u8, r.body, "<svg"));
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/model-icons/Claude-color.svg", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 404), r.status);
+
+    // Project search, file mentions, and search highlighting.
+    const journal_dir = try std.fs.path.join(a, &.{ home, "sessions", sid, "log" });
+    @import("tokencode").fsutil.makePath(io, journal_dir);
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ journal_dir, "journal.jsonl" }), "{\"kind\":\"user\",\"text\":\"find the needle phrase\"}\n", null);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/search?q=needle", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, sid) != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "needle") != null);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/files?cwd={s}&q=data.csv", .{ base, work }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\"data.csv\"") != null);
+
+    // Rewind preview and both-file/conversation rewind.
+    const sd = try std.fmt.allocPrint(a, "{s}/sessions/{s}", .{ home, sid });
+    const old_home = @import("tokencode").env.test_home_override;
+    @import("tokencode").env.test_home_override = home;
+    var snaps = @import("tokencode").snapshots.Snapshots.create(io, a, sd, work);
+    const cid = snaps.checkpoint("change a") orelse return error.TestUnexpectedResult;
+    const endid = switch (snaps.commit("after")) {
+        .ok => |c| c,
+        .err => return error.TestUnexpectedResult,
+    };
+    snaps.finish(cid, endid);
+    @import("tokencode").env.test_home_override = old_home;
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), "changed\n", null);
+    var msgs = JS.arr(a);
+    var rec = JS.obj();
+    JS.putInt(a, &rec, "items", 0) catch {};
+    JS.putStr(a, &rec, "commit", cid) catch {};
+    JS.putStr(a, &rec, "text", "please change a") catch {};
+    msgs.array.append(rec) catch {};
+    if (@import("tokencode").fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ sd, "messages.json" }), msgs)) |_| {} else |_| {}
+    var tr = JS.arr(a);
+    var um = JS.obj();
+    JS.putStr(a, &um, "role", "user") catch {};
+    var parts = JS.arr(a);
+    var p0 = JS.obj();
+    JS.putStr(a, &p0, "type", "input_text") catch {};
+    JS.putStr(a, &p0, "text", "please change a") catch {};
+    parts.array.append(p0) catch {};
+    JS.put(a, &um, "content", parts) catch {};
+    tr.array.append(um) catch {};
+    var tdoc = JS.obj();
+    JS.put(a, &tdoc, "items", tr) catch {};
+    if (@import("tokencode").fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ sd, "transcript.json" }), tdoc)) |_| {} else |_| {}
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ sd, "log", "journal.jsonl" }), "{\"kind\":\"user\",\"text\":\"please change a\"}\n", null);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/rewind-preview?n=0", .{ base, sid }), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const rp = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqual(@as(usize, 1), JS.get(rp, "files").?.array.items.len);
+    try std.testing.expectEqualStrings("a.txt", JS.string(JS.get(rp, "files").?.array.items[0], "path").?);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/rewind", .{ base, sid }), cookie, base, "{\"n\":0,\"what\":\"both\"}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(JS.get(JS.parseMaybe(a, r.body).?, "conversation").?.bool);
+    try std.testing.expectEqualStrings("merged\n", @import("tokencode").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), 4096).?);
+
+    // Suggestion route is opt-in, stale-safe, and caches/cancels by turn.
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/config", .{ base, sid }), cookie, base, "{\"key\":\"next_question\",\"value\":true}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const marker_path = try std.fs.path.join(a, &.{ sd, ".state", "workbench.json" });
+    try @import("tokencode").fsutil.writeFile(io, a, marker_path, "{\"outcome\":\"replied\",\"turn_id\":\"turn-1\",\"time\":1,\"summary\":\"\"}\n", null);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}", .{ base, sid }), cookie);
+    const stj = JS.get(JS.parseMaybe(a, r.body).?, "state").?;
+    try std.testing.expectEqualStrings("turn-1", JS.string(stj, "suggestion_turn").?);
+    try std.testing.expect(JS.get(stj, "next_question").?.bool);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/suggestion", .{ base, sid }), cookie, base, "{\"turn\":\"wrong\"}");
+    try std.testing.expectEqualStrings("stale", JS.string(JS.parseMaybe(a, r.body).?, "status").?);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/suggestion", .{ base, sid }), cookie, base, "{\"turn\":\"turn-1\"}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expectEqualStrings("pending", JS.string(JS.parseMaybe(a, r.body).?, "status").?);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/suggestion", .{ base, sid }), cookie, base, "{\"turn\":\"turn-1\",\"cancel\":true}");
+    try std.testing.expectEqualStrings("cancelled", JS.string(JS.parseMaybe(a, r.body).?, "status").?);
+
+    // Bootstrap serves escaped saved UI state.
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/state", .{base}), cookie, base, "{\"changes\":{\"freehand.drafts\":\"{\\\"a\\\":\\\"<script>\\\"}\"},\"client\":\"c1\",\"seq\":1}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/bootstrap.js", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "\\u003cscript>") != null);
+}
+
+fn contentHeader(a: std.mem.Allocator, headers: []const u8) ![]const u8 {
+    _ = a;
+    var it = std.mem.splitSequence(u8, headers, "\r\n");
+    while (it.next()) |line| {
+        if (std.ascii.startsWithIgnoreCase(line, "content-type:")) return std.mem.trim(u8, line["content-type:".len..], " \t");
+    }
+    return "";
+}
+
+const FakeReply = struct { content_type: []const u8, body: []const u8 };
+
+const FakeHttp = struct {
+    io: Io,
+    replies: []const FakeReply,
+    srv: Io.net.Server,
+
+    fn run(ctx: *FakeHttp) void {
+        for (ctx.replies) |reply| {
+            const stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(ctx.io, &rbuf);
+            var head: [8192]u8 = undefined;
+            var n: usize = 0;
+            while (n < head.len) {
+                const b = r.interface.takeByte() catch break;
+                head[n] = b;
+                n += 1;
+                if (n >= 4 and std.mem.eql(u8, head[n - 4 .. n], "\r\n\r\n")) break;
+            }
+            var content_length: usize = 0;
+            var lines = std.mem.splitSequence(u8, head[0..n], "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                    content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            var tmp: [4096]u8 = undefined;
+            var left = content_length;
+            while (left > 0) {
+                const want = @min(left, tmp.len);
+                const got = r.interface.readSliceShort(tmp[0..want]) catch break;
+                if (got == 0) break;
+                left -= got;
+            }
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(ctx.io, &wbuf);
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ reply.content_type, reply.body.len }) catch continue;
+            w.interface.writeAll(reply.body) catch continue;
+            w.interface.flush() catch {};
+        }
+    }
+};
+
+test "suggestion worker returns a ready cached prediction and connection-models discovers ids" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = @import("tokencode").core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-web-home2-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-web-work2-{s}", .{rnd});
+    defer @import("tokencode").fsutil.removeTree(io, home);
+    defer @import("tokencode").fsutil.removeTree(io, work);
+    @import("tokencode").fsutil.makePath(io, home);
+    @import("tokencode").fsutil.makePath(io, work);
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "auth.json" }), "{\"active\":null,\"accounts\":{},\"api_keys\":{\"OPENAI_API_KEY\":\"test-key\"}}\n", null);
+
+    // Fake provider: one SSE response for the suggestion's /responses call.
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    const sse =
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Run the tests\"}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Run the tests\"}]}}\n\n" ++
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"fake-model\",\"usage\":{\"input_tokens\":7,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":3,\"output_tokens_details\":{\"reasoning_tokens\":0}},\"output\":[]}}\n\n";
+    const replies = [_]FakeReply{.{ .content_type = "text/event-stream", .body = sse }};
+    var fake = FakeHttp{ .io = io, .replies = &replies, .srv = srv };
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeHttp.run, .{&fake});
+
+    var stdout_file: Io.File = undefined;
+    const started = try startServer(a, io, home, work, &stdout_file);
+    defer {
+        std.posix.kill(-started.child.id.?, .INT) catch {};
+        var status: c_int = 0;
+        _ = std.c.waitpid(started.child.id.?, &status, 0);
+    }
+    const base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{started.port});
+    const cookie = try cookieFor(a, started.port, started.token);
+    var r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"cwd\":\"{s}\"}}", .{work}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const sid = try a.dupe(u8, JS.string(JS.parseMaybe(a, r.body).?, "id").?);
+    const sd = try std.fmt.allocPrint(a, "{s}/sessions/{s}", .{ home, sid });
+    const cfg_path = try std.fs.path.join(a, &.{ sd, "config.json" });
+    var cfg = @import("tokencode").fsutil.readJson(io, a, cfg_path).?;
+    try JS.putStr(a, &cfg, "model", "fake-model");
+    try JS.putStr(a, &cfg, "provider", "openai-responses");
+    try JS.putStr(a, &cfg, "api_base", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port}));
+    try JS.putStr(a, &cfg, "api_key_env", "OPENAI_API_KEY");
+    try JS.putStr(a, &cfg, "auth", "api_key");
+    try JS.putBool(a, &cfg, "next_question", true);
+    try JS.putBool(a, &cfg, "stream", true);
+    if (@import("tokencode").fsutil.writeJson(io, a, cfg_path, cfg)) |_| {} else |_| {}
+    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ sd, ".state", "workbench.json" }), "{\"outcome\":\"replied\",\"turn_id\":\"turn-ready\",\"time\":1,\"summary\":\"\"}\n", null);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/suggestion", .{ base, sid }), cookie, base, "{\"turn\":\"turn-ready\"}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    var last = JS.parseMaybe(a, r.body).?;
+    var tries: usize = 0;
+    while (tries < 100) : (tries += 1) {
+        const st = JS.string(last, "status") orelse "";
+        if (!std.mem.eql(u8, st, "pending")) break;
+        io.sleep(.fromMilliseconds(50), .awake) catch {};
+        r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/suggestion", .{ base, sid }), cookie, base, "{\"turn\":\"turn-ready\"}");
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        last = JS.parseMaybe(a, r.body).?;
+    }
+    try std.testing.expectEqualStrings("ready", JS.string(last, "status").?);
+    try std.testing.expectEqualStrings("Run the tests", JS.string(last, "text").?);
+    try group.await(io);
+
+    // Fake provider for connection-models discovery.
+    var addr2 = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv2 = try addr2.listen(io, .{});
+    defer srv2.deinit(io);
+    const port2 = srv2.socket.address.getPort();
+    const models_json = "{\"data\":[{\"id\":\"m-one\"},{\"id\":\"m-two\"}]}";
+    const replies2 = [_]FakeReply{.{ .content_type = "application/json", .body = models_json }};
+    var fake2 = FakeHttp{ .io = io, .replies = &replies2, .srv = srv2 };
+    var group2: Io.Group = .init;
+    try group2.concurrent(io, FakeHttp.run, .{&fake2});
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"name\":\"Fake\",\"config\":{{\"provider\":\"openai-chat\",\"api_base\":\"http://127.0.0.1:{d}/v1\",\"auth\":\"none\",\"model\":\"m-one\"}},\"key\":null,\"default\":false}}", .{port2}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const cid = try a.dupe(u8, JS.string(JS.parseMaybe(a, r.body).?, "id").?);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection-models", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{cid}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const got = JS.parseMaybe(a, r.body).?;
+    try std.testing.expectEqual(@as(usize, 2), JS.get(got, "models").?.array.items.len);
+    try std.testing.expectEqualStrings("m-one", JS.get(got, "models").?.array.items[0].string);
+    try group2.await(io);
+}

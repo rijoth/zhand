@@ -37,6 +37,8 @@ pub const connections = @import("connections.zig");
 pub const markdown = @import("markdown.zig");
 pub const snapshots = @import("snapshots.zig");
 pub const workbench = @import("workbench.zig");
+pub const modelicons = @import("modelicons.zig");
+pub const gitflow = @import("gitflow.zig");
 pub const terminals = @import("terminals.zig");
 pub const web = @import("web.zig");
 pub const web_journal = @import("web_journal.zig");
@@ -76,6 +78,8 @@ test {
     _ = session;
     _ = snapshots;
     _ = workbench;
+    _ = modelicons;
+    _ = gitflow;
     _ = terminals;
     _ = agent;
     _ = tui;

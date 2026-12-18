@@ -41,7 +41,7 @@ in this session.
 | Auth store, API keys, ChatGPT OAuth PKCE, refresh/lock, logout | Done | Store/API key/refresh/lock code; loopback login implemented; not live-tested against OpenAI |
 | Models listing/catalog sync/models.json cache | Done | Implemented with fake-server-compatible HTTP; CLI `models` path wired |
 | MCP stdio/HTTP CLI, result extraction, daemon | Done | CLI fake-server verification; bounded descriptors/results/resources/images, HTTP session-expiry reconnect, health/backoff reporting, daemon socket 0600 in 0700 dir, persistence/stop/restart; context note unit test |
-| Connections/profiles | Partial | Service presets/identity/default provider save implemented; full connection editor UI reduced |
+| Connections/profiles | Done | Service presets/identity/default provider, profile CRUD/activation/deletion, validation, API key storage, advanced settings and model discovery via `/api/workbench/connections*`; tested with fake loopback model server |
 
 ## Interfaces, web, workbench, platform
 
@@ -53,12 +53,12 @@ in this session.
 | Account/sessions/trace/stats/skills subcommands | Done | Manual smoke for sessions/export/trace/stats/skills; parser tables shared |
 | Inline TUI | Done (core) | Phase 10D parity: raw-mode editor with bounded history (↑↓/Ctrl-P/Ctrl-N), incremental Ctrl-R search, UTF-8/cell-width CJK layout, horizontal scrolling, bracketed paste with bounded normalization; safe streaming Markdown renderer + folded/sanitized tool previews (`src/tui_render.zig`); session/model/effort pickers; PNG/JPEG/GIF/WebP path/data-URL attachments bounded by `image_max_bytes` (max 8, provider-specific conversion via `providers.user`, 0600 session copies); `/diff`, `/undo`, Esc-Esc conversation+file rewind, `/branch`, hidden-key `/login`/`/logout` plus ChatGPT OAuth delegation, and `/race` picker/review with explicit non-default apply. Existing filtered `/` menu and inline streaming/Ctrl-C behavior retained; unit + PTY tests in `src/tui_input.zig`, `src/tui_render.zig`, `src/tui.zig`, `tests/conformance.zig` (full-screen/canvas layout remains out of scope). |
 | Web server auth/security/static/CSP | Done | `tests/web.zig` auth matrix, cookies/bearer/Host/Origin/Content-Type/CSP, traversal tests |
-| Web sessions/messages/SSE/title/flags/config/delete/export/context | Done (core) | Live manual flow + web tests; turn worker via `_turn` process; advanced suggestion/rewind preview reduced |
-| Web workbench files/search/git/terminal | Partial | File CRUD/search, Git status/diff/stage/commit/push, PTY terminals tested; many advanced panels reduced |
-| Snapshots/undo/restore/rewind | Done (core) | Real-Git unit test checkpoint/diff/changes/undo; web changes/undo/restore wired; cross-session ambiguity checks simplified |
-| Git flow/worktrees | Partial | Status/diff/git commit/stage/discard/push helpers implemented; worktree/PR/merge-back helpers reduced (race uses its own Git worktree adapter) |
-| Model icons page/API | Partial | Static icons asset served; per-model icon generation endpoint returns empty map |
-| Suggestions/title one-shot | Partial | `_oneshot` worker and title cleanup implemented; next-message slot orchestration simplified |
+| Web sessions/messages/SSE/title/flags/config/delete/export/context | Done | Live flow + web tests; turn worker via `_turn`; validated session config, rewind preview/rewind, suggestion turn markers/SSE events |
+| Web workbench files/search/git/terminal | Done (advanced panels) | File CRUD/search, full Git status/log/branches/remotes/stashes/worktrees/PR/merge-back, trash/workspace cleanup, connection editor, skills/scripts, model icons, PDF/CSV previews, project/session search, rewind previews and suggestion slots; PTY terminals; shell-sharing remains reduced |
+| Snapshots/undo/restore/rewind | Done (core) | Real-Git unit test checkpoint/diff/changes/undo; web changes/undo/restore/rewind preview+execute; cross-session ambiguity checks simplified |
+| Git flow/worktrees | Done | `src/gitflow.zig` quick actions, branch validation, newWorktree, gh/compare-PR and conflict-aborting merge-back; workbench routes with path/lease/busy checks; real-repository unit + web tests |
+| Model icons page/API | Done | `src/modelicons.zig` bundled index/SVG lookup by model family/maker; validated slug endpoint, cache/CSP and POST batch mapping; unit tests |
+| Suggestions/title one-shot | Done | Bounded `_oneshot`; per-turn single-flight suggestion slots, cancel/cache/timeout, opt-in next-question, SSE events and session state markers; fake-provider web test |
 | macOS/Android wrappers | Deferred | Original wrappers remain in `Orig/`; not rebuilt or packaged |
 | Windows support | Deferred | Unix-first target per design |
 

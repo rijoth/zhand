@@ -458,6 +458,35 @@ pub const Snapshots = struct {
         return .{ .ok = .{ .entry = last, .changes = changes } };
     }
 
+    /// A preview of the files a rewind would restore to `commit_id`, without changing files or checkpoints.
+    pub fn previewRestoreTo(self: *Snapshots, commit_id: []const u8) union(enum) { ok: J, err: []const u8 } {
+        const lock_g = self.enter();
+        defer self.leave(lock_g);
+        const entries = self.readEntries();
+        var at: usize = entries.array.items.len;
+        for (entries.array.items, 0..) |e, i| {
+            if (std.mem.eql(u8, JS.string(e, "commit") orelse "", commit_id)) {
+                at = i;
+                break;
+            }
+        }
+        if (at >= entries.array.items.len) return .{ .err = try_err(self.a, "No such checkpoint.") };
+        for (entries.array.items[at..]) |e| {
+            if (JS.get(e, "end") == null or JS.get(e, "end").? == .null) {
+                return .{ .err = try_err(self.a, "These checkpoints have no recorded turn end. Use Git to restore reviewed files.") };
+            }
+        }
+        const changes = switch (self.changesSince(commit_id)) {
+            .ok => |c| c,
+            .err => |m| return .{ .err = m },
+        };
+        _ = changes;
+        switch (self.diff(commit_id, null, 0, "")) {
+            .ok => |d| return .{ .ok = d.files },
+            .err => |m| return .{ .err = m },
+        }
+    }
+
     pub fn restoreTo(self: *Snapshots, commit_id: []const u8, require_end: bool) ChangesResult {
         const lock_g = self.enter();
         defer self.leave(lock_g);

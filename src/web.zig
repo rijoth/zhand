@@ -27,6 +27,13 @@ const workflow_mod = @import("workflow.zig");
 const permissions = @import("permissions.zig");
 const web_journal = @import("web_journal.zig");
 const providers = @import("providers.zig");
+const modelicons = @import("modelicons.zig");
+const suggestions_mod = @import("suggestions.zig");
+const gitutil = @import("gitutil.zig");
+const gitflow = @import("gitflow.zig");
+const auth_mod = @import("auth.zig");
+const connections_mod = @import("connections.zig");
+const builtin = @import("builtin");
 
 pub const VERSION = "0.1.1";
 const PAGE_CSP = "default-src 'self'; img-src 'self' data: blob: https://www.google.com https://*.gstatic.com; frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'";
@@ -139,6 +146,12 @@ const Hub = struct {
         return self.turns.contains(sid);
     }
 
+    fn anyBusy(self: *Hub) bool {
+        self.mutex.lock(self.io) catch return false;
+        defer self.mutex.unlock(self.io);
+        return self.turns.count() != 0;
+    }
+
     fn interrupt(self: *Hub, sid: []const u8) bool {
         self.mutex.lock(self.io) catch return false;
         defer self.mutex.unlock(self.io);
@@ -213,7 +226,9 @@ fn queryToObj(a: Allocator, query: []const u8) J {
     while (it.next()) |pair| {
         if (pair.len == 0) continue;
         const eq = std.mem.indexOfScalar(u8, pair, '=') orelse continue;
-        JS.putStr(a, &o, pair[0..eq], pair[eq + 1 ..]) catch {};
+        const k = urlDecodeQuery(a, pair[0..eq]);
+        const v = urlDecodeQuery(a, pair[eq + 1 ..]);
+        JS.putStr(a, &o, k, v) catch {};
     }
     return o;
 }
@@ -582,8 +597,14 @@ fn stateFor(hub: *Hub, a: Allocator, dir: []const u8) J {
     JS.put(a, &out, "reasoning_effort", JS.get(cfg.v, "reasoning_effort") orelse .null) catch {};
     JS.put(a, &out, "compaction", JS.get(cfg.v, "compaction") orelse .null) catch {};
     JS.putBool(a, &out, "progress_updates", if (JS.get(cfg.v, "progress_updates")) |v| (v == .bool and v.bool) else false) catch {};
-    JS.putBool(a, &out, "next_question", false) catch {};
-    JS.putNull(a, &out, "suggestion_turn") catch {};
+    const nq = if (JS.get(cfg.v, "next_question")) |v| (v == .bool and v.bool) else false;
+    JS.putBool(a, &out, "next_question", nq) catch {};
+    const marker = fsutil.readJson(io, a, std.fs.path.join(a, &.{ dir, ".state", "workbench.json" }) catch "") orelse JS.obj();
+    const outcome = JS.string(marker, "outcome") orelse "";
+    const sturn = JS.string(marker, "turn_id") orelse "";
+    if (!hub.busy(id) and sturn.len != 0 and (std.mem.eql(u8, outcome, "replied") or std.mem.eql(u8, outcome, "done"))) {
+        JS.putStr(a, &out, "suggestion_turn", sturn) catch {};
+    } else JS.putNull(a, &out, "suggestion_turn") catch {};
     JS.putStr(a, &out, "provider", cfg.text("provider") orelse "openai-responses") catch {};
     JS.put(a, &out, "account", JS.obj()) catch {};
     const last_ctx = JS.intField(meta, "last_context_tokens");
@@ -647,6 +668,51 @@ fn overview(hub: *Hub, a: Allocator, cwd_q: []const u8) J {
     JS.putInt(a, &proj, "count", @intCast(project_sessions.array.items.len)) catch {};
     JS.putInt(a, &proj, "archived", 0) catch {};
     projects.array.append(proj) catch {};
+    const settings_j = settings.loadSettings(io, a);
+    var seen_projects: std.ArrayList([]const u8) = .empty;
+    defer seen_projects.deinit(a);
+    seen_projects.append(a, fsutil.canonicalize(io, a, cwd)) catch {};
+    var candidates: std.ArrayList([]const u8) = .empty;
+    defer candidates.deinit(a);
+    var hidden: J = JS.getPath(settings_j, &.{ "web_projects", "hidden" }) orelse JS.arr(a);
+    if (hidden != .array) hidden = JS.arr(a);
+    if (JS.getPath(settings_j, &.{ "web_projects", "added" })) |added| if (added == .array) {
+        for (added.array.items) |p| if (p == .string) candidates.append(a, p.string) catch {};
+    };
+    for (dirs) |d| {
+        const s = (session.info(io, a, d) catch null) orelse continue;
+        if (!s.interactive()) continue;
+        if (s.cwd()) |sc| if (sc.len != 0) candidates.append(a, sc) catch {};
+    }
+    for (candidates.items) |raw| {
+        const path = fsutil.canonicalize(io, a, raw);
+        var skip = false;
+        for (seen_projects.items) |seen| if (std.mem.eql(u8, seen, path)) {
+            skip = true;
+            break;
+        };
+        if (skip) continue;
+        for (hidden.array.items) |h| if (h == .string and std.mem.eql(u8, h.string, path)) {
+            skip = true;
+            break;
+        };
+        if (skip) continue;
+        seen_projects.append(a, path) catch {};
+        var sess_arr = JS.arr(a);
+        for (dirs) |d| {
+            const si = (session.info(io, a, d) catch null) orelse continue;
+            if (!si.interactive()) continue;
+            if (si.cwd()) |sc| if (std.mem.eql(u8, fsutil.canonicalize(io, a, sc), path)) sess_arr.array.append(rowFor(hub, a, si)) catch {};
+        }
+        var ep = JS.obj();
+        JS.putStr(a, &ep, "path", path) catch {};
+        JS.putStr(a, &ep, "name", std.fs.path.basename(path)) catch {};
+        JS.putBool(a, &ep, "missing", !fsutil.isDir(io, path)) catch {};
+        JS.put(a, &ep, "sessions", sess_arr) catch {};
+        JS.putInt(a, &ep, "count", @intCast(sess_arr.array.items.len)) catch {};
+        JS.putInt(a, &ep, "archived", 0) catch {};
+        projects.array.append(ep) catch {};
+    }
     var no_proj = JS.obj();
     JS.putNull(a, &no_proj, "path") catch {};
     JS.putStr(a, &no_proj, "name", "No project") catch {};
@@ -654,7 +720,6 @@ fn overview(hub: *Hub, a: Allocator, cwd_q: []const u8) J {
     JS.put(a, &no_proj, "sessions", no_project_sessions) catch {};
     JS.putInt(a, &no_proj, "count", @intCast(no_project_sessions.array.items.len)) catch {};
     JS.putInt(a, &no_proj, "archived", 0) catch {};
-    const settings_j = settings.loadSettings(io, a);
     var out = JS.obj();
     JS.putStr(a, &out, "version", VERSION) catch {};
     var modes = JS.arr(a);
@@ -665,11 +730,18 @@ fn overview(hub: *Hub, a: Allocator, cwd_q: []const u8) J {
     JS.put(a, &out, "no_project", no_proj) catch {};
     JS.putStr(a, &out, "home", env.getOr("HOME", "/root")) catch {};
     JS.put(a, &out, "sessions", rows_here) catch {};
-    const cfg = config.Config.defaults(a) catch config.Config{ .v = JS.obj(), .a = a };
-    JS.put(a, &out, "model", JS.get(cfg.v, "model") orelse JS.str("gpt-6-astra")) catch {};
-    JS.putStr(a, &out, "reasoning_effort", "high") catch {};
+    var cfg = config.Config.defaults(a) catch config.Config{ .v = JS.obj(), .a = a };
+    if (settings.newConfig(io, a, cwd, true, JS.obj())) |fresh_res| {
+        switch (fresh_res) {
+            .ok => |fv| cfg = config.Config.fromJson(a, fv) catch cfg,
+            .err => {},
+        }
+    } else |_| {}
+    JS.put(a, &out, "model", JS.get(cfg.v, "model") orelse JS.str(settings.DEFAULT_MODEL)) catch {};
+    JS.put(a, &out, "reasoning_effort", JS.get(cfg.v, "reasoning_effort") orelse JS.str("high")) catch {};
+    JS.put(a, &out, "connections", JS.arr(a)) catch {};
     JS.put(a, &out, "projects", projects) catch {};
-    JS.putInt(a, &out, "projects_total", 1) catch {};
+    JS.putInt(a, &out, "projects_total", @intCast(projects.array.items.len)) catch {};
     JS.put(a, &out, "pinned", JS.arr(a)) catch {};
     if (settings.trust(io, a, cwd)) |t| JS.putBool(a, &out, "trust", t) catch {} else JS.putNull(a, &out, "trust") catch {};
     JS.putStr(a, &out, "project", settings.projectKey(io, a, cwd)) catch {};
@@ -816,6 +888,8 @@ fn runTurnProcess(hub: *Hub, sid: []const u8, dir: []const u8, text: []const u8,
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
+    clearWorkbenchMarker(io, a, dir);
+    suggestions_mod.cancel(io, a, dir);
     const exe = Io.Dir.cwd().realPathFileAlloc(io, "/proc/self/exe", a) catch return;
     const rnd = core.randomHex(io, a, 6) catch "000000";
     const err_path = std.fmt.allocPrint(a, "/tmp/tokencode-web-turn-{s}", .{rnd}) catch return;
@@ -883,6 +957,19 @@ fn runTurnProcess(hub: *Hub, sid: []const u8, dir: []const u8, text: []const u8,
     const outcome = JS.string(end_obj, "outcome") orelse "error";
     const status = JS.string(end_obj, "status") orelse (if (std.mem.eql(u8, outcome, "cancelled")) "interrupted" else "error");
     const summary = JS.string(end_obj, "summary") orelse "";
+    {
+        const state_dir = std.fs.path.join(a, &.{ dir, ".state" }) catch "";
+        if (state_dir.len != 0) fsutil.makePath(io, state_dir);
+        var marker = JS.obj();
+        JS.putStr(a, &marker, "outcome", status) catch {};
+        JS.putFloat(a, &marker, "time", core.now()) catch {};
+        if (std.mem.eql(u8, status, "replied") or std.mem.eql(u8, status, "done")) {
+            const tid = core.randomHex(io, a, 12) catch "";
+            JS.putStr(a, &marker, "turn_id", tid) catch {};
+        } else JS.putNull(a, &marker, "turn_id") catch {};
+        JS.putStr(a, &marker, "summary", providers.utf8Take(summary, 300)) catch {};
+        fsutil.atomicWriteJson(io, a, std.fs.path.join(a, &.{ dir, ".state", "workbench.json" }) catch "", marker, null) catch {};
+    }
     if (snaps) |sp| {
         if (commit_id) |cid| {
             switch (sp.commit("after")) {
@@ -1398,6 +1485,8 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
                 _ = respondJson(&stream, io, a, errResp(a, 400, "The message is empty."));
                 return;
             }
+            clearWorkbenchMarker(io, a, dir);
+            suggestions_mod.cancel(io, a, dir);
             const asked_count = countAsked(io, a, dir);
             var ue = JS.obj();
             JS.putStr(a, &ue, "type", "user") catch {};
@@ -2305,6 +2394,551 @@ fn healthJ(hub: *Hub, a: Allocator) J {
     return res;
 }
 
+// ---- links, previews, search, rewind and suggestions --------------------------------------------------------- //
+
+fn sessionWorkdir(io: Io, a: Allocator, dir: []const u8, fallback: []const u8) []const u8 {
+    if (fsutil.readJson(io, a, std.fs.path.join(a, &.{ dir, "config.json" }) catch "")) |cfg| {
+        if (JS.string(cfg, "workdir")) |w| if (w.len != 0) return w;
+    }
+    if (session.info(io, a, dir) catch null) |si| {
+        if (si.cwd()) |c| if (c.len != 0) return c;
+    }
+    return fallback;
+}
+
+fn expandUser(a: Allocator, raw: []const u8) []const u8 {
+    if (std.mem.eql(u8, raw, "~")) return a.dupe(u8, env.getOr("HOME", "/root")) catch raw;
+    if (std.mem.startsWith(u8, raw, "~/")) {
+        return std.fs.path.join(a, &.{ env.getOr("HOME", "/root"), raw[2..] }) catch raw;
+    }
+    return raw;
+}
+
+fn hasUrlScheme(raw: []const u8) bool {
+    if (raw.len == 0 or !std.ascii.isAlphabetic(raw[0])) return false;
+    for (raw[1..], 1..) |c, i| {
+        if (c == ':') return true;
+        if (c == '/' or c == '?' or c == '#') return false;
+        if (!(std.ascii.isAlphanumeric(c) or c == '+' or c == '-' or c == '.')) return false;
+        _ = i;
+    }
+    return false;
+}
+
+fn rootsContain(io: Io, a: Allocator, workdir: []const u8, dir: []const u8, path: []const u8) bool {
+    const tmp = env.getOr("TMPDIR", "/tmp");
+    for ([_][]const u8{ workdir, dir, tmp, "/tmp" }) |r| {
+        if (r.len == 0) continue;
+        const rr = fsutil.canonicalize(io, a, r);
+        if (std.mem.eql(u8, path, rr) or (path.len > rr.len and std.mem.startsWith(u8, path, rr) and path[rr.len] == '/')) return true;
+    }
+    return false;
+}
+
+fn linkedFile(io: Io, a: Allocator, workdir: []const u8, dir: []const u8, raw_in: []const u8) ?[]const u8 {
+    var raw = std.mem.trim(u8, raw_in, " \t\r\n");
+    if (raw.len == 0) return null;
+    if (std.mem.startsWith(u8, raw, "file://")) {
+        raw = raw["file://".len..];
+        if (std.mem.startsWith(u8, raw, "localhost/")) raw = raw["localhost".len..];
+        if (raw.len == 0 or raw[0] != '/') return null;
+    } else if (hasUrlScheme(raw)) return null;
+    if (std.mem.startsWith(u8, raw, "//") or std.mem.startsWith(u8, raw, "\\")) return null;
+    for (raw) |c| if (c < 0x20) return null;
+    const expanded = expandUser(a, raw);
+    const joined = if (std.fs.path.isAbsolute(expanded)) expanded else (std.fs.path.join(a, &.{ workdir, expanded }) catch return null);
+    if (!fsutil.exists(io, joined)) return null;
+    const path = fsutil.canonicalize(io, a, joined);
+    if (!rootsContain(io, a, workdir, dir, path)) return null;
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch return null;
+    if (st.kind != .file) return null;
+    return path;
+}
+
+fn hasSuffix(list: []const []const u8, ext: []const u8) bool {
+    for (list) |x| if (std.mem.eql(u8, x, ext)) return true;
+    return false;
+}
+
+fn linkedFileInfo(io: Io, a: Allocator, path: []const u8) J {
+    const base = std.fs.path.basename(path);
+    const dot = std.mem.lastIndexOfScalar(u8, base, '.') orelse 0;
+    const ext = if (dot > 0) std.ascii.allocLowerString(a, base[dot..]) catch "" else "";
+    const preview_files = [_][]const u8{ ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".tif", ".tiff", ".bmp", ".heic" };
+    const open_files = [_][]const u8{ ".txt", ".md", ".csv", ".tsv", ".json", ".log", ".rtf", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".svg" };
+    const st = Io.Dir.cwd().statFile(io, path, .{}) catch null;
+    const executable = if (st) |s| (s.permissions.toMode() & 0o111) != 0 else false;
+    const can_open = !executable and (hasSuffix(&preview_files, ext) or hasSuffix(&open_files, ext));
+    const can_preview = can_open and builtin.os.tag == .macos and hasSuffix(&preview_files, ext);
+    var o = JS.obj();
+    JS.putStr(a, &o, "path", path) catch {};
+    JS.putStr(a, &o, "name", base) catch {};
+    JS.putBool(a, &o, "can_open", can_open) catch {};
+    JS.putBool(a, &o, "can_preview", can_preview) catch {};
+    JS.putStr(a, &o, "reveal_label", if (builtin.os.tag == .macos) "Show in Finder" else "Show in folder") catch {};
+    return o;
+}
+
+fn previewWithInfo(io: Io, a: Allocator, path: []const u8) Resp {
+    const info = linkedFileInfo(io, a, path);
+    const res = workbench.previewFilePath(io, a, path);
+    switch (res) {
+        .ok => |v| {
+            var merged = v;
+            if (merged == .object) {
+                var it = info.object.iterator();
+                while (it.next()) |e| merged.object.put(a, e.key_ptr.*, e.value_ptr.*) catch {};
+            }
+            return jsonResp(a, merged);
+        },
+        .err => |f| {
+            var o = JS.obj();
+            JS.putStr(a, &o, "error", f.message) catch {};
+            JS.putStr(a, &o, "code", "error") catch {};
+            JS.put(a, &o, "file", info) catch {};
+            return .{ .status = f.status, .body = JS.default(a, o) catch "{}" };
+        },
+    }
+}
+
+fn containsIgnore(a: Allocator, hay: []const u8, needle_lower: []const u8) ?usize {
+    if (needle_lower.len == 0) return null;
+    const lower = std.ascii.allocLowerString(a, hay) catch return null;
+    return std.mem.indexOf(u8, lower, needle_lower);
+}
+
+fn itemUserText(a: Allocator, item: J) []const u8 {
+    if (!std.mem.eql(u8, JS.string(item, "role") orelse "", "user")) return "";
+    const content = JS.get(item, "content") orelse return "";
+    if (content == .string) return content.string;
+    if (content != .array) return "";
+    var out: std.ArrayList(u8) = .empty;
+    for (content.array.items) |part| {
+        const typ = JS.string(part, "type") orelse continue;
+        if (!std.mem.eql(u8, typ, "input_text") and !std.mem.eql(u8, typ, "text") and !std.mem.eql(u8, typ, "output_text")) continue;
+        if (JS.string(part, "text")) |t| out.appendSlice(a, t) catch {};
+    }
+    return out.toOwnedSlice(a) catch "";
+}
+
+fn historyUserAt(a: Allocator, history: J, target: i64) ?[]const u8 {
+    _ = a;
+    if (history != .array) return null;
+    var ord: i64 = 0;
+    for (history.array.items) |e| {
+        if (!std.mem.eql(u8, JS.string(e, "type") orelse "", "user")) continue;
+        if (JS.truthy(JS.get(e, "queued") orelse .null)) continue;
+        if (ord == target) return JS.string(e, "text") orelse "";
+        ord += 1;
+    }
+    return null;
+}
+
+fn historyUserCount(history: J) i64 {
+    if (history != .array) return 0;
+    var n: i64 = 0;
+    for (history.array.items) |e| {
+        if (std.mem.eql(u8, JS.string(e, "type") orelse "", "user") and !JS.truthy(JS.get(e, "queued") orelse .null)) n += 1;
+    }
+    return n;
+}
+
+fn transcriptCut(hub: *Hub, a: Allocator, dir: []const u8, text: []const u8, record: J, text_before_n: i64) ?usize {
+    const doc = fsutil.readJson(hub.io, a, std.fs.path.join(a, &.{ dir, "transcript.json" }) catch "") orelse return null;
+    const items = JS.get(doc, "items") orelse return null;
+    if (items != .array) return null;
+    const snippet = @import("compaction.zig").utf8Take(std.mem.trim(u8, text, " \t\r\n"), 200);
+    if (snippet.len == 0) return null;
+    var matches: std.ArrayList(usize) = .empty;
+    defer matches.deinit(a);
+    for (items.array.items, 0..) |it, i| {
+        if (std.mem.indexOf(u8, itemUserText(a, it), snippet) != null) matches.append(a, i) catch {};
+    }
+    if (matches.items.len == 0) return null;
+    if (JS.get(record, "items")) |rv| {
+        const at: usize = @intCast(@max(JS.intOf(rv), 0));
+        for (matches.items) |i| if (i >= at and i <= at + 2) return at;
+    }
+    _ = text_before_n;
+    return matches.items[0];
+}
+
+fn rewindPreviewResp(hub: *Hub, a: Allocator, sid: []const u8, dir: []const u8, n: i64) Resp {
+    const io = hub.io;
+    if (hub.busy(sid)) return errResp(a, 409, "This waits until the model is done.");
+    const history = historyFor(io, a, dir);
+    const shown = historyUserCount(history);
+    if (n < 0 or n >= shown) return errResp(a, 400, "There is no such message to go back to.");
+    const records_raw = fsutil.readJson(io, a, std.fs.path.join(a, &.{ dir, "messages.json" }) catch "") orelse JS.arr(a);
+    const records: J = if (records_raw == .array) records_raw else JS.arr(a);
+    const at = n - (shown - @as(i64, @intCast(records.array.items.len)));
+    var commit: ?[]const u8 = null;
+    if (at >= 0 and at < @as(i64, @intCast(records.array.items.len))) {
+        const rec = records.array.items[@intCast(at)];
+        if (JS.string(rec, "commit")) |c| if (c.len != 0) {
+            commit = c;
+        };
+    }
+    const cfg = sessionConfig(io, a, dir) catch config.Config{ .v = JS.obj(), .a = a };
+    const workdir = cfg.text("workdir") orelse sessionWorkdir(io, a, dir, hub.cwd);
+    var snaps = snapshots_mod.Snapshots.create(io, a, dir, workdir);
+    var out = JS.obj();
+    var files = JS.arr(a);
+    if (snaps.disabled != null or commit == null) {
+        JS.put(a, &out, "files", files) catch {};
+        JS.putStr(a, &out, "off", snaps.disabled orelse "No saved file checkpoint for this message.") catch {};
+        return jsonResp(a, out);
+    }
+    switch (snaps.previewRestoreTo(commit.?)) {
+        .ok => |f| files = f,
+        .err => |m| JS.putStr(a, &out, "off", m) catch {},
+    }
+    JS.put(a, &out, "files", files) catch {};
+    return jsonResp(a, out);
+}
+
+fn fileObjects(a: Allocator, changes: []const snapshots_mod.Change) J {
+    var arr = JS.arr(a);
+    for (changes) |c| {
+        var o = JS.obj();
+        JS.putStr(a, &o, "status", c.status) catch {};
+        JS.putStr(a, &o, "path", c.path) catch {};
+        arr.array.append(o) catch {};
+    }
+    return arr;
+}
+
+fn clearWorkbenchMarker(io: Io, a: Allocator, dir: []const u8) void {
+    const p = std.fs.path.join(a, &.{ dir, ".state", "workbench.json" }) catch return;
+    var marker = fsutil.readJson(io, a, p) orelse JS.obj();
+    if (marker != .object) return;
+    _ = marker.object.orderedRemove("turn_id");
+    fsutil.atomicWriteJson(io, a, p, marker, null) catch {};
+}
+
+fn rewindAction(hub: *Hub, a: Allocator, sid: []const u8, dir: []const u8, data: J) Resp {
+    const io = hub.io;
+    if (hub.busy(sid)) return errResp(a, 409, "This waits until the model is done.");
+    const n_val = JS.get(data, "n") orelse .null;
+    const n: i64 = switch (n_val) {
+        .integer => |x| x,
+        .string => |x| std.fmt.parseInt(i64, std.mem.trim(u8, x, " \t"), 10) catch return errResp(a, 400, "There is no such message to go back to."),
+        else => -1,
+    };
+    const what = JS.string(data, "what") orelse "";
+    if (!std.mem.eql(u8, what, "conversation") and !std.mem.eql(u8, what, "code") and !std.mem.eql(u8, what, "both")) return errResp(a, 400, "There is no such message to go back to.");
+    const history = historyFor(io, a, dir);
+    const shown = historyUserCount(history);
+    if (n < 0 or n >= shown) return errResp(a, 400, "There is no such message to go back to.");
+    const text = historyUserAt(a, history, n) orelse "";
+    const records_raw = fsutil.readJson(io, a, std.fs.path.join(a, &.{ dir, "messages.json" }) catch "") orelse JS.arr(a);
+    const records: J = if (records_raw == .array) records_raw else JS.arr(a);
+    const offset = shown - @as(i64, @intCast(records.array.items.len));
+    const ri = n - offset;
+    var record: J = JS.obj();
+    var commit: ?[]const u8 = null;
+    if (ri >= 0 and ri < @as(i64, @intCast(records.array.items.len))) {
+        record = records.array.items[@intCast(ri)];
+        if (JS.string(record, "commit")) |c| if (c.len != 0) {
+            commit = c;
+        };
+    }
+    const code = std.mem.eql(u8, what, "code") or std.mem.eql(u8, what, "both");
+    const talk = std.mem.eql(u8, what, "conversation") or std.mem.eql(u8, what, "both");
+    const cfg = sessionConfig(io, a, dir) catch config.Config{ .v = JS.obj(), .a = a };
+    const workdir = cfg.text("workdir") orelse sessionWorkdir(io, a, dir, hub.cwd);
+    var snaps = snapshots_mod.Snapshots.create(io, a, dir, workdir);
+    var cut: ?usize = null;
+    var restored: []const snapshots_mod.Change = &.{};
+    if (talk) {
+        cut = transcriptCut(hub, a, dir, text, record, n);
+        if (cut == null) return errResp(a, 400, "A context edit took this message out of the transcript; only the files can go back.");
+    }
+    if (code and !talk and commit != null and snaps.disabled == null) {
+        switch (snaps.changesSince(commit.?)) {
+            .ok => |cs| if (cs.len == 0) return errResp(a, 400, "The files have not changed since this message."),
+            .err => |m| return errResp(a, 400, m),
+        }
+    }
+    if (code and commit != null and snaps.disabled == null) {
+        switch (snaps.restoreTo(commit.?, true)) {
+            .ok => |c| restored = c,
+            .err => |m| return errResp(a, 400, m),
+        }
+    } else if (code) {
+        return errResp(a, 400, "No saved file checkpoint for this message.");
+    }
+    if (talk) {
+        const doc = fsutil.readJson(io, a, std.fs.path.join(a, &.{ dir, "transcript.json" }) catch "") orelse JS.obj();
+        var next_items = JS.arr(a);
+        if (JS.get(doc, "items")) |its| if (its == .array) {
+            for (its.array.items[0..cut.?]) |it| next_items.array.append(it) catch {};
+        };
+        var new_doc = JS.obj();
+        JS.put(a, &new_doc, "items", next_items) catch {};
+        _ = fsutil.writeJson(io, a, std.fs.path.join(a, &.{ dir, "transcript.json" }) catch "", new_doc) catch return errResp(a, 500, "Could not save the conversation.");
+        const meta = sessionMeta(io, a, dir);
+        var jf = JS.obj();
+        JS.putFloat(a, &jf, "ts", core.now()) catch {};
+        JS.put(a, &jf, "turn", JS.get(meta, "turn") orelse JS.int(0)) catch {};
+        JS.putStr(a, &jf, "kind", "rewind") catch {};
+        JS.putInt(a, &jf, "users", n) catch {};
+        fsutil.appendLine(io, a, std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" }) catch "", JS.default(a, jf) catch "{}");
+        var keep = JS.arr(a);
+        const keep_n: usize = if (ri > 0) @min(@as(usize, @intCast(ri)), records.array.items.len) else 0;
+        for (records.array.items[0..keep_n]) |r| keep.array.append(r) catch {};
+        if (fsutil.writeJson(io, a, std.fs.path.join(a, &.{ dir, "messages.json" }) catch "", keep)) |_| {} else |_| {}
+        clearWorkbenchMarker(io, a, dir);
+        suggestions_mod.cancel(io, a, dir);
+    }
+    var out = JS.obj();
+    JS.putBool(a, &out, "conversation", talk) catch {};
+    JS.putStr(a, &out, "text", if (talk) text else "") catch {};
+    JS.put(a, &out, "pictures", JS.arr(a)) catch {};
+    JS.put(a, &out, "files", fileObjects(a, restored)) catch {};
+    JS.put(a, &out, "state", stateFor(hub, a, dir)) catch {};
+    JS.put(a, &out, "history", historyFor(io, a, dir)) catch {};
+    return jsonResp(a, out);
+}
+
+const SuggestionPubCtx = struct { hub: *Hub, sid: []const u8 };
+
+fn publishSuggestionEvent(ctx: *anyopaque, result: J) void {
+    const pc: *SuggestionPubCtx = @ptrCast(@alignCast(ctx));
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const ta = arena.allocator();
+    var ev = JS.obj();
+    JS.putStr(ta, &ev, "type", "suggestion") catch return;
+    if (result == .object) {
+        var it = result.object.iterator();
+        while (it.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "type")) continue;
+            JS.put(ta, &ev, e.key_ptr.*, e.value_ptr.*) catch return;
+        }
+    }
+    pc.hub.addEvent(pc.sid, JS.default(ta, ev) catch "{}");
+}
+
+fn releaseSuggestionCtx(ctx: *anyopaque) void {
+    const pc: *SuggestionPubCtx = @ptrCast(@alignCast(ctx));
+    std.heap.c_allocator.free(pc.sid);
+    std.heap.c_allocator.destroy(pc);
+}
+
+fn handleSuggestion(hub: *Hub, a: Allocator, sid: []const u8, dir: []const u8, data: J) Resp {
+    const io = hub.io;
+    const turn = JS.string(data, "turn") orelse "";
+    const marker = fsutil.readJson(io, a, std.fs.path.join(a, &.{ dir, ".state", "workbench.json" }) catch "") orelse JS.obj();
+    const outcome = JS.string(marker, "outcome") orelse "";
+    const current = if (!hub.busy(sid) and (std.mem.eql(u8, outcome, "replied") or std.mem.eql(u8, outcome, "done"))) (JS.string(marker, "turn_id") orelse "") else "";
+    if (turn.len == 0 or !std.mem.eql(u8, turn, current)) {
+        var o = JS.obj();
+        JS.putStr(a, &o, "turn", turn) catch {};
+        JS.putStr(a, &o, "status", "stale") catch {};
+        JS.putStr(a, &o, "text", "") catch {};
+        return jsonResp(a, o);
+    }
+    if (JS.truthy(JS.get(data, "cancel") orelse .null)) {
+        suggestions_mod.cancelTurn(io, a, dir, turn);
+        var o = JS.obj();
+        JS.putStr(a, &o, "turn", turn) catch {};
+        JS.putStr(a, &o, "status", "cancelled") catch {};
+        JS.putStr(a, &o, "text", "") catch {};
+        return jsonResp(a, o);
+    }
+    const cfg = sessionConfig(io, a, dir) catch config.Config{ .v = JS.obj(), .a = a };
+    if (hub.busy(sid) or !(JS.get(cfg.v, "next_question") != null and JS.get(cfg.v, "next_question").? == .bool and JS.get(cfg.v, "next_question").?.bool)) {
+        var o = JS.obj();
+        JS.putStr(a, &o, "turn", turn) catch {};
+        JS.putStr(a, &o, "status", "disabled") catch {};
+        JS.putStr(a, &o, "text", "") catch {};
+        return jsonResp(a, o);
+    }
+    const ca = std.heap.c_allocator;
+    const pc = ca.create(SuggestionPubCtx) catch return errResp(a, 500, "out of memory");
+    pc.* = .{ .hub = hub, .sid = ca.dupe(u8, sid) catch {
+        ca.destroy(pc);
+        return errResp(a, 500, "out of memory");
+    } };
+    const pub_ctx = suggestions_mod.Publisher{ .ctx = @ptrCast(pc), .cb = publishSuggestionEvent, .release = releaseSuggestionCtx };
+    const result = suggestions_mod.suggest(io, a, dir, turn, cfg.v, historyFor(io, a, dir), pub_ctx);
+    const st = JS.string(result, "status") orelse "";
+    if (!std.mem.eql(u8, st, "pending")) releaseSuggestionCtx(@ptrCast(pc));
+    return jsonResp(a, result);
+}
+
+fn sessionSearch(hub: *Hub, a: Allocator, q: []const u8) J {
+    const io = hub.io;
+    const needle = std.ascii.allocLowerString(a, std.mem.trim(u8, q, " \t\r\n")) catch "";
+    var hits = JS.arr(a);
+    if (needle.len == 0) return hits;
+    const dirs = session.sessionDirs(io, a) catch &.{};
+    for (dirs) |d| {
+        const si = (session.info(io, a, d) catch null) orelse continue;
+        if (!si.interactive() or si.cwd() == null) continue;
+        const title_low = std.ascii.allocLowerString(a, si.title) catch "";
+        var matched = std.mem.indexOf(u8, title_low, needle) != null;
+        if (!matched) {
+            if (std.mem.indexOf(u8, std.ascii.allocLowerString(a, si.cwd() orelse "") catch "", needle) != null) matched = true;
+        }
+        var line: []const u8 = "";
+        if (!matched) {
+            const jp = std.fs.path.join(a, &.{ si.path, "log", "journal.jsonl" }) catch "";
+            if (fsutil.readFile(io, a, jp, 8_000_000)) |raw| {
+                if (containsIgnore(a, raw, needle) != null) {
+                    const entries = export_mod.timeline(io, a, si.path);
+                    outer: for (entries) |e| {
+                        const wanted: []const u8 = switch (e) {
+                            .user => |u| u.text,
+                            .assistant => |t| t,
+                            else => continue,
+                        };
+                        var lines = std.mem.splitScalar(u8, wanted, '\n');
+                        while (lines.next()) |l| {
+                            if (containsIgnore(a, l, needle)) |at| {
+                                const start = if (at > 40) at - 40 else 0;
+                                const end = @min(l.len, at + 80);
+                                line = std.fmt.allocPrint(a, "{s}{s}", .{ if (at > 40) "…" else "", @import("compaction.zig").utf8Take(l[start..], 120) }) catch "";
+                                _ = end;
+                                break :outer;
+                            }
+                        }
+                    }
+                    if (line.len == 0) continue;
+                } else continue;
+            } else continue;
+        }
+        var row = rowFor(hub, a, si);
+        if (row != .object) row = JS.obj();
+        JS.putStr(a, &row, "line", line) catch {};
+        hits.array.append(row) catch {};
+        if (hits.array.items.len >= 40) break;
+    }
+    return hits;
+}
+
+fn foundProjects(hub: *Hub, a: Allocator, q: []const u8) J {
+    const needle = std.ascii.allocLowerString(a, std.mem.trim(u8, q, " \t\r\n")) catch "";
+    var out = JS.arr(a);
+    if (needle.len == 0) return out;
+    const dirs = session.sessionDirs(hub.io, a) catch &.{};
+    const settings_j = settings.loadSettings(hub.io, a);
+    var hidden: J = JS.getPath(settings_j, &.{ "web_projects", "hidden" }) orelse JS.arr(a);
+    if (hidden != .array) hidden = JS.arr(a);
+    var candidates: std.ArrayList([]const u8) = .empty;
+    defer candidates.deinit(a);
+    candidates.append(a, hub.cwd) catch {};
+    if (JS.getPath(settings_j, &.{ "web_projects", "added" })) |added| if (added == .array) {
+        for (added.array.items) |p| if (p == .string) candidates.append(a, p.string) catch {};
+    };
+    for (dirs) |d| {
+        const si = (session.info(hub.io, a, d) catch null) orelse continue;
+        if (!si.interactive()) continue;
+        if (si.cwd()) |c| if (c.len != 0) candidates.append(a, c) catch {};
+    }
+    var seen: std.ArrayList([]const u8) = .empty;
+    defer seen.deinit(a);
+    for (candidates.items) |raw| {
+        const canonical = fsutil.canonicalize(hub.io, a, raw);
+        var dup = false;
+        for (seen.items) |p| if (std.mem.eql(u8, p, canonical)) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        seen.append(a, canonical) catch {};
+        if (!fsutil.isDir(hub.io, canonical)) continue;
+        for (hidden.array.items) |h| if (h == .string and std.mem.eql(u8, h.string, canonical)) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        const name = std.fs.path.basename(canonical);
+        if (std.mem.indexOf(u8, std.ascii.allocLowerString(a, name) catch "", needle) == null) continue;
+        var count: i64 = 0;
+        for (dirs) |d2| {
+            const other = (session.info(hub.io, a, d2) catch null) orelse continue;
+            if (!other.interactive()) continue;
+            const oc = other.cwd() orelse continue;
+            if (std.mem.eql(u8, fsutil.canonicalize(hub.io, a, oc), canonical)) count += 1;
+        }
+        var o = JS.obj();
+        JS.putStr(a, &o, "path", canonical) catch {};
+        JS.putStr(a, &o, "name", name) catch {};
+        JS.putInt(a, &o, "count", count) catch {};
+        out.array.append(o) catch {};
+        if (out.array.items.len >= 10) break;
+    }
+    return out;
+}
+const FileHit = struct { path: []const u8, base: []const u8 };
+
+fn projectFiles(hub: *Hub, a: Allocator, cwd: []const u8, q: []const u8) J {
+    const io = hub.io;
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(a);
+    if (fsutil.isDir(io, cwd)) {
+        switch (gitutil.ok(io, a, cwd, &.{ "-c", "core.fsmonitor=false", "ls-files", "--cached", "--others", "--exclude-standard" }, 1_000_000)) {
+            .ok => |raw| {
+                var it = std.mem.splitScalar(u8, raw, '\n');
+                while (it.next()) |line| if (line.len != 0 and names.items.len < 5000) names.append(a, line) catch {};
+            },
+            .err => {
+                var stack: std.ArrayList([]const u8) = .empty;
+                defer stack.deinit(a);
+                stack.append(a, cwd) catch {};
+                while (stack.items.len > 0 and names.items.len < 5000) {
+                    const dir = stack.pop().?;
+                    var d0 = Io.Dir.cwd().openDir(io, dir, .{ .iterate = true }) catch continue;
+                    defer d0.close(io);
+                    var it = d0.iterate();
+                    while (it.next(io) catch null) |entry| {
+                        if (entry.name.len == 0) continue;
+                        if (entry.kind == .directory) {
+                            if (entry.name[0] == '.' or std.mem.eql(u8, entry.name, "node_modules") or std.mem.eql(u8, entry.name, "__pycache__")) continue;
+                            if (stack.items.len < 1000) stack.append(a, std.fs.path.join(a, &.{ dir, entry.name }) catch continue) catch {};
+                        } else if (entry.kind == .file) {
+                            const full = std.fs.path.join(a, &.{ dir, entry.name }) catch continue;
+                            const rel = relPath(a, cwd, full);
+                            if (rel.len != 0) names.append(a, rel) catch {};
+                        }
+                    }
+                }
+            },
+        }
+    }
+    const needle = std.ascii.allocLowerString(a, std.mem.trim(u8, q, " \t")) catch "";
+    var hits: std.ArrayList(FileHit) = .empty;
+    defer hits.deinit(a);
+    for (names.items) |n| {
+        if (containsIgnore(a, n, needle) == null) continue;
+        hits.append(a, .{ .path = n, .base = std.ascii.allocLowerString(a, std.fs.path.basename(n)) catch "" }) catch {};
+    }
+    std.mem.sort(FileHit, hits.items, needle, struct {
+        fn less(ctx: []const u8, x: FileHit, y: FileHit) bool {
+            const xb = std.mem.indexOf(u8, x.base, ctx) != null;
+            const yb = std.mem.indexOf(u8, y.base, ctx) != null;
+            if (xb != yb) return xb;
+            const xs = std.mem.startsWith(u8, x.base, ctx);
+            const ys = std.mem.startsWith(u8, y.base, ctx);
+            if (xs != ys) return xs;
+            if (x.path.len != y.path.len) return x.path.len < y.path.len;
+            return std.mem.lessThan(u8, x.path, y.path);
+        }
+    }.less);
+    var out = JS.arr(a);
+    for (hits.items[0..@min(hits.items.len, 30)]) |h| out.array.append(JS.str(h.path)) catch {};
+    return out;
+}
+
+fn relPath(a: Allocator, base: []const u8, full: []const u8) []const u8 {
+    _ = a;
+    if (std.mem.eql(u8, full, base)) return "";
+    if (std.mem.startsWith(u8, full, base) and full.len > base.len and full[base.len] == '/') return full[base.len + 1 ..];
+    return "";
+}
+
 fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []const u8) Resp {
     const io = hub.io;
     const query = queryToObj(a, req.query);
@@ -2326,7 +2960,7 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
         var o = JS.obj();
         JS.putStr(a, &o, "build", "") catch {};
         JS.putStr(a, &o, "version", VERSION) catch {};
-        JS.putBool(a, &o, "busy", false) catch {};
+        JS.putBool(a, &o, "busy", hub.anyBusy()) catch {};
         JS.putInt(a, &o, "pid", @intCast(std.c.getpid())) catch {};
         return jsonResp(a, o);
     }
@@ -2335,34 +2969,16 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "files")) {
         const cwd = JS.string(query, "cwd") orelse hub.cwd;
-        var items = JS.arr(a);
-        const d0 = Io.Dir.cwd().openDir(io, cwd, .{ .iterate = true }) catch {
-            var o = JS.obj();
-            JS.put(a, &o, "files", items) catch {};
-            return jsonResp(a, o);
-        };
-        var d = d0;
-        defer d.close(io);
-        var it = d.iterate();
-        while (it.next(io) catch null) |entry| {
-            if (items.array.items.len >= 2000) break;
-            if (std.mem.eql(u8, entry.name, ".git")) continue;
-            var o = JS.obj();
-            JS.putStr(a, &o, "name", entry.name) catch {};
-            JS.putBool(a, &o, "directory", entry.kind == .directory) catch {};
-            items.array.append(o) catch {};
-        }
         var o = JS.obj();
-        JS.put(a, &o, "files", items) catch {};
+        JS.put(a, &o, "files", projectFiles(hub, a, cwd, JS.string(query, "q") orelse "")) catch {};
         return jsonResp(a, o);
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "models")) {
-        var models = JS.arr(a);
-        for ([_][]const u8{ "gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "claude-opus-5-5", "claude-sonnet-5" }) |m| models.array.append(JS.str(m)) catch {};
-        var o = JS.obj();
-        JS.put(a, &o, "models", models) catch {};
-        JS.putStr(a, &o, "current", "gpt-6-astra") catch {};
-        return jsonResp(a, o);
+        const cwd = JS.string(query, "cwd") orelse hub.cwd;
+        switch (workbench.modelsFor(io, a, cwd, null)) {
+            .ok => |v| return jsonResp(a, v),
+            .err => |f| return errResp(a, f.status, f.message),
+        }
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "commands")) {
         var cmds = JS.arr(a);
@@ -2383,10 +2999,51 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
         JS.put(a, &o, "theme", JS.get(settings_j, "web_theme") orelse JS.str("system")) catch {};
         JS.put(a, &o, "show_thinking", JS.get(settings_j, "show_thinking") orelse JS.str("full")) catch {};
         JS.put(a, &o, "progress_updates", JS.get(settings_j, "progress_updates") orelse JS.boolean(false)) catch {};
+        JS.put(a, &o, "next_question", JS.get(settings_j, "next_question") orelse JS.boolean(false)) catch {};
         JS.putBool(a, &o, "ready", true) catch {};
         JS.put(a, &o, "connections", JS.arr(a)) catch {};
         JS.put(a, &o, "active_connection", JS.get(settings_j, "active_connection") orelse .null) catch {};
         JS.putStr(a, &o, "path", settings.settingsPath(a) catch "") catch {};
+        var values = JS.obj();
+        for ([_][]const u8{ "web_theme", "show_thinking", "notify", "progress_updates", "next_question" }) |k| JS.put(a, &values, k, JS.get(settings_j, k) orelse .null) catch {};
+        JS.put(a, &o, "values", values) catch {};
+        var creds = JS.arr(a);
+        const store = auth_mod.Store.init(io, a) catch auth_mod.Store{ .io = io, .a = a, .root = "", .path = "" };
+        const signed = if (store.root.len != 0) auth_mod.Store.hasLogin(io, a) else false;
+        var row = JS.obj();
+        JS.putStr(a, &row, "id", "chatgpt") catch {};
+        JS.putStr(a, &row, "label", "ChatGPT") catch {};
+        JS.putStr(a, &row, "name", "ChatGPT") catch {};
+        JS.putBool(a, &row, "present", signed) catch {};
+        JS.putStr(a, &row, "source", if (signed) "sign-in" else "") catch {};
+        JS.putStr(a, &row, "detail", "") catch {};
+        JS.putBool(a, &row, "primary", true) catch {};
+        creds.array.append(row) catch {};
+        for (connections_mod.SERVICES) |spec| {
+            const env_present = if (env.get(spec.api_key_env)) |v| v.len != 0 else false;
+            const saved = if (!env_present and store.root.len != 0) store.apiKey(spec.api_key_env) != null else false;
+            var cr = JS.obj();
+            JS.putStr(a, &cr, "id", spec.name) catch {};
+            JS.putStr(a, &cr, "label", std.fmt.allocPrint(a, "{s} API key", .{spec.label}) catch spec.label) catch {};
+            JS.putStr(a, &cr, "name", spec.label) catch {};
+            JS.putBool(a, &cr, "present", env_present or saved) catch {};
+            JS.putStr(a, &cr, "source", if (env_present) "environment" else if (saved) "saved" else "") catch {};
+            JS.putStr(a, &cr, "detail", spec.api_key_env) catch {};
+            JS.putStr(a, &cr, "provider", spec.provider) catch {};
+            JS.putBool(a, &cr, "primary", std.mem.eql(u8, spec.name, "openai") or std.mem.eql(u8, spec.name, "anthropic")) catch {};
+            creds.array.append(cr) catch {};
+        }
+        JS.put(a, &o, "credentials", creds) catch {};
+        var base_cfg = JS.obj();
+        JS.put(a, &base_cfg, "provider", JS.get(settings_j, "provider") orelse JS.str("openai-responses")) catch {};
+        JS.put(a, &base_cfg, "api_base", JS.get(settings_j, "api_base") orelse .null) catch {};
+        JS.put(a, &base_cfg, "api_key_env", JS.get(settings_j, "api_key_env") orelse .null) catch {};
+        JS.put(a, &base_cfg, "auth", JS.get(settings_j, "auth") orelse JS.str("auto")) catch {};
+        JS.put(a, &o, "connection_credential", workbench.credentialFor(a, io, base_cfg)) catch {};
+        const active = JS.string(settings_j, "active_connection") orelse "";
+        if (active.len != 0) {
+            if (JS.getPath(settings_j, &.{ "connections", active, "name" })) |cn| JS.put(a, &o, "connection_name", cn) catch {};
+        }
         return jsonResp(a, o);
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "mcp")) {
@@ -2407,18 +3064,36 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
         return jsonResp(a, JS.obj());
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "archived")) {
+        const project = if (std.mem.eql(u8, JS.string(query, "no_project") orelse "", "1")) null else (JS.string(query, "path") orelse "");
+        var hits = JS.arr(a);
+        const dirs = session.sessionDirs(io, a) catch &.{};
+        for (dirs) |d| {
+            const si = (session.info(io, a, d) catch null) orelse continue;
+            if (!si.interactive() or !JS.truthy(JS.get(si.data, "archived") orelse .null)) continue;
+            const si_project = JS.string(si.data, "project");
+            const p: ?[]const u8 = if (si_project) |x| (if (x.len != 0) x else null) else si.cwd();
+            if (project) |want| {
+                if (p == null or !std.mem.eql(u8, p.?, want)) continue;
+            } else if (p != null) continue;
+            hits.array.append(rowFor(hub, a, si)) catch {};
+        }
         var o = JS.obj();
-        JS.put(a, &o, "hits", JS.arr(a)) catch {};
+        JS.put(a, &o, "hits", hits) catch {};
         return jsonResp(a, o);
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "search")) {
+        const q = JS.string(query, "q") orelse "";
+        const text = @import("compaction.zig").utf8Take(q, 200);
         var o = JS.obj();
-        JS.put(a, &o, "hits", JS.arr(a)) catch {};
-        JS.put(a, &o, "projects", JS.arr(a)) catch {};
+        JS.put(a, &o, "hits", sessionSearch(hub, a, text)) catch {};
+        JS.put(a, &o, "projects", foundProjects(hub, a, text)) catch {};
         return jsonResp(a, o);
     }
     if (parts.len == 3 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "workbench") and std.mem.eql(u8, parts[2], "bootstrap.js")) {
-        return .{ .status = 200, .content_type = "text/javascript; charset=utf-8", .body = "window.freehandSavedState={};" };
+        const state = JS.default(a, workbench.stateRead(io, a)) catch "{}";
+        const safe = std.mem.replaceOwned(u8, a, state, "<", "\\u003c") catch state;
+        const body = std.fmt.allocPrint(a, "window.freehandSavedState={s};", .{safe}) catch "window.freehandSavedState={};";
+        return .{ .status = 200, .content_type = "text/javascript; charset=utf-8", .body = body, .cache_control = "no-store" };
     }
     if (parts.len >= 3 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "workbench")) {
         const action = parts[2];
@@ -2433,9 +3108,9 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
             };
             return jsonResp(a, hub.terminals.readAll(owner, id, after));
         }
-        const cwd = JS.string(query, "cwd") orelse hub.cwd;
         var sdir: ?[]const u8 = null;
         if (JS.string(query, "session")) |sid| sdir = sessionDir(hub, a, sid);
+        const cwd = JS.string(query, "cwd") orelse (if (sdir) |sd| sessionWorkdir(io, a, sd, hub.cwd) else hub.cwd);
         switch (workbench.getAction(io, a, cwd, sdir, action, query)) {
             .ok => |v| return jsonResp(a, v),
             .err => |f| return errResp(a, f.status, f.message),
@@ -2451,6 +3126,51 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
             return jsonResp(a, o);
         }
         const which = parts[3];
+        const workdir = sessionWorkdir(io, a, dir, hub.cwd);
+        if ((std.mem.eql(u8, which, "images") or std.mem.eql(u8, which, "queued-images")) and parts.len == 5) {
+            const name = parts[4];
+            const okname = name.len >= 8 and std.mem.eql(u8, name[4..5], ".") and
+                (std.mem.eql(u8, name[5..], "png") or std.mem.eql(u8, name[5..], "jpg") or std.mem.eql(u8, name[5..], "gif") or std.mem.eql(u8, name[5..], "webp"));
+            var good = okname;
+            if (good) for (name[0..4]) |c| if (!std.ascii.isDigit(c)) {
+                good = false;
+            };
+            if (!good) return errResp(a, 404, "No such image.");
+            var folder = std.fs.path.join(a, &.{ dir, "images" }) catch return errResp(a, 500, "out of memory");
+            if (std.mem.eql(u8, which, "queued-images")) folder = std.fs.path.join(a, &.{ dir, ".state", "queue", "images" }) catch folder;
+            const p = std.fs.path.join(a, &.{ folder, name }) catch return errResp(a, 500, "out of memory");
+            const data = fsutil.readFile(io, a, p, 20_000_000) orelse return errResp(a, 404, "No such image.");
+            const ct = if (std.mem.eql(u8, name[5..], "png")) "image/png" else if (std.mem.eql(u8, name[5..], "jpg")) "image/jpeg" else if (std.mem.eql(u8, name[5..], "gif")) "image/gif" else "image/webp";
+            return .{ .status = 200, .body = data, .content_type = ct, .cache_control = "private, max-age=86400" };
+        }
+        if (std.mem.eql(u8, which, "file") and parts.len == 4) {
+            const path = linkedFile(io, a, workdir, dir, JS.string(query, "path") orelse "") orelse return errResp(a, 404, "This file is outside the session's working, session and temporary directories.");
+            const data = fsutil.readFile(io, a, path, 20_000_000) orelse return errResp(a, 413, "The image is too large to show.");
+            const kind = export_mod.imageMime(data);
+            if (kind.len == 0) return errResp(a, 404, "That is not an image.");
+            return .{ .status = 200, .body = data, .content_type = kind, .cache_control = "private, max-age=86400" };
+        }
+        if (std.mem.eql(u8, which, "rewind-preview") and parts.len == 4) {
+            const n = std.fmt.parseInt(i64, std.mem.trim(u8, JS.string(query, "n") orelse "-1", " \t"), 10) catch -1;
+            return rewindPreviewResp(hub, a, sid, dir, n);
+        }
+        if (std.mem.eql(u8, which, "download") and parts.len == 4) {
+            const path = linkedFile(io, a, workdir, dir, JS.string(query, "path") orelse "") orelse return errResp(a, 404, "This file is outside the session's working, session and temporary directories.");
+            const st = Io.Dir.cwd().statFile(io, path, .{}) catch return errResp(a, 404, "This file could not be found or read.");
+            if (st.size > 100_000_000) return errResp(a, 413, "This file is too large to download here.");
+            const body = fsutil.readFile(io, a, path, 100_000_000) orelse return errResp(a, 404, "This file could not be found or read.");
+            return .{ .status = 200, .body = body, .content_type = "application/octet-stream", .content_disposition = "attachment; filename=\"download\"", .csp = "sandbox; default-src 'none'; frame-ancestors 'none'" };
+        }
+        if (std.mem.eql(u8, which, "pdf") and parts.len == 4) {
+            const path = linkedFile(io, a, workdir, dir, JS.string(query, "path") orelse "") orelse return errResp(a, 404, "This file is outside the session's working, session and temporary directories.");
+            const base = std.fs.path.basename(path);
+            if (!std.ascii.endsWithIgnoreCase(base, ".pdf")) return errResp(a, 415, "Not a PDF.");
+            const st = Io.Dir.cwd().statFile(io, path, .{}) catch return errResp(a, 404, "This file could not be found or read.");
+            if (st.size > 30_000_000) return errResp(a, 413, "PDF is too large.");
+            const body = fsutil.readFile(io, a, path, 30_000_000) orelse return errResp(a, 404, "This file could not be found or read.");
+            if (body.len < 5 or !std.mem.eql(u8, body[0..5], "%PDF-")) return errResp(a, 415, "Not a PDF.");
+            return .{ .status = 200, .body = body, .content_type = "application/pdf", .content_disposition = "inline", .csp = "sandbox; frame-ancestors 'self'" };
+        }
         if (std.mem.eql(u8, which, "context")) {
             var o = JS.obj();
             const cfg = sessionConfig(io, a, dir) catch config.Config{ .v = JS.obj(), .a = a };
@@ -2468,15 +3188,34 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
         }
         if (std.mem.eql(u8, which, "changes")) {
             const cfg = sessionConfig(io, a, dir) catch config.Config{ .v = JS.obj(), .a = a };
-            const workdir = cfg.text("workdir") orelse hub.cwd;
-            var snaps = snapshots_mod.Snapshots.create(io, a, dir, workdir);
+            const wd = cfg.text("workdir") orelse workdir;
+            var snaps = snapshots_mod.Snapshots.create(io, a, dir, wd);
+            for ([_][]const u8{ "commit", "to" }) |k| if (JS.string(query, k)) |h| if (h.len != 0) {
+                var good = h.len >= 7 and h.len <= 64;
+                if (good) for (h) |c| if (!std.ascii.isHex(c)) {
+                    good = false;
+                };
+                if (!good) return errResp(a, 400, "That is not a checkpoint.");
+            };
+            var o = JS.obj();
+            JS.putStr(a, &o, "label", "") catch {};
+            if (snaps.disabled) |off| {
+                JS.putStr(a, &o, "off", off) catch {};
+                JS.put(a, &o, "files", JS.arr(a)) catch {};
+                JS.putStr(a, &o, "patch", "") catch {};
+                return jsonResp(a, o);
+            }
             const entries = snaps.readEntries();
             var commit_id: []const u8 = JS.string(query, "commit") orelse "";
+            var label: []const u8 = "";
             if (commit_id.len == 0) {
-                if (entries.array.items.len > 0) commit_id = JS.string(entries.array.items[entries.array.items.len - 1], "commit") orelse "";
+                if (entries.array.items.len > 0) {
+                    const last = entries.array.items[entries.array.items.len - 1];
+                    commit_id = JS.string(last, "commit") orelse "";
+                    label = JS.string(last, "label") orelse "";
+                }
             }
             if (commit_id.len == 0) {
-                var o = JS.obj();
                 JS.putStr(a, &o, "commit", "") catch {};
                 JS.put(a, &o, "files", JS.arr(a)) catch {};
                 JS.putStr(a, &o, "patch", "") catch {};
@@ -2486,24 +3225,24 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
             const to_opt = JS.string(query, "to");
             switch (snaps.diff(commit_id, to_opt, 400000, "")) {
                 .ok => |d| {
-                    var o = JS.obj();
                     JS.putStr(a, &o, "commit", commit_id) catch {};
                     JS.putStr(a, &o, "to", d.to) catch {};
                     JS.put(a, &o, "files", d.files) catch {};
                     JS.putStr(a, &o, "patch", d.patch) catch {};
                     JS.putBool(a, &o, "cut", d.cut) catch {};
+                    JS.putStr(a, &o, "label", label) catch {};
                     return jsonResp(a, o);
                 },
                 .err => |m| return errResp(a, 500, m),
             }
         }
-        if (std.mem.eql(u8, which, "file-info") or std.mem.eql(u8, which, "file-preview")) {
-            const info = session.info(io, a, dir) catch null;
-            const cwd = if (info) |s| (s.cwd() orelse hub.cwd) else hub.cwd;
-            switch (workbench.readFilePreview(io, a, cwd, JS.string(query, "path") orelse "")) {
-                .ok => |v| return jsonResp(a, v),
-                .err => |f| return errResp(a, f.status, f.message),
-            }
+        if (std.mem.eql(u8, which, "file-info")) {
+            const path = linkedFile(io, a, workdir, dir, JS.string(query, "path") orelse "") orelse return errResp(a, 404, "This file is outside the session's working, session and temporary directories.");
+            return jsonResp(a, linkedFileInfo(io, a, path));
+        }
+        if (std.mem.eql(u8, which, "file-preview")) {
+            const path = linkedFile(io, a, workdir, dir, JS.string(query, "path") orelse "") orelse return errResp(a, 404, "This file is outside the session's working, session and temporary directories.");
+            return previewWithInfo(io, a, path);
         }
         if (std.mem.eql(u8, which, "models")) {
             const models = JS.arr(a);
@@ -2513,6 +3252,11 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
             JS.put(a, &o, "current", JS.get(cfg.v, "model") orelse .null) catch {};
             return jsonResp(a, o);
         }
+    }
+    if (parts.len == 3 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "model-icons") and std.mem.endsWith(u8, parts[2], ".svg")) {
+        const slug = parts[2][0 .. parts[2].len - 4];
+        const body = modelicons.svg(io, a, slug) orelse return errResp(a, 404, "No such icon.");
+        return .{ .status = 200, .body = body, .content_type = "image/svg+xml", .cache_control = "max-age=604800", .csp = "sandbox; default-src 'none'; style-src 'unsafe-inline'" };
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "model-icons")) {
         var o = JS.obj();
@@ -2554,13 +3298,22 @@ fn handlePost(hub: *Hub, a: Allocator, req: *const Request, parts: []const []con
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "settings")) {
         const key = JS.string(data, "key") orelse return errResp(a, 400, "Unknown setting.");
-        const allowed_keys = [_][]const u8{ "web_theme", "show_thinking", "progress_updates", "next_question" };
+        const allowed_keys = [_][]const u8{ "web_theme", "show_thinking", "notify", "progress_updates", "next_question" };
         var ok_key = false;
         for (allowed_keys) |k| if (std.mem.eql(u8, k, key)) {
             ok_key = true;
         };
         if (!ok_key) return errResp(a, 400, "That setting cannot be set here.");
         const value = JS.get(data, "value") orelse .null;
+        const allowed_value = if (value == .null) true else if (std.mem.eql(u8, key, "progress_updates") or std.mem.eql(u8, key, "next_question"))
+            value == .bool
+        else if (std.mem.eql(u8, key, "web_theme"))
+            value == .string and (std.mem.eql(u8, value.string, "system") or std.mem.eql(u8, value.string, "light") or std.mem.eql(u8, value.string, "dark"))
+        else if (std.mem.eql(u8, key, "show_thinking"))
+            value == .string and (std.mem.eql(u8, value.string, "titles") or std.mem.eql(u8, value.string, "full") or std.mem.eql(u8, value.string, "off"))
+        else
+            value == .string and (std.mem.eql(u8, value.string, "bell") or std.mem.eql(u8, value.string, "system") or std.mem.eql(u8, value.string, "off"));
+        if (!allowed_value) return errResp(a, 400, "That setting cannot be set to that here.");
         if (value == .null) {
             var lock_g = (settings.lock(io, a) catch return errResp(a, 500, "Could not lock settings.")) orelse return errResp(a, 500, "Settings are locked.");
             defer lock_g.release();
@@ -2576,10 +3329,33 @@ fn handlePost(hub: *Hub, a: Allocator, req: *const Request, parts: []const []con
         return handleGet(hub, a, &Request{ .method = "GET", .target = "/api/settings", .path = "/api/settings", .query = "", .head = "", .body = "" }, parts);
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "sessions")) {
-        const cwd = JS.string(data, "cwd") orelse hub.cwd;
+        var cwd = JS.string(data, "cwd") orelse hub.cwd;
+        var wt_branch: ?[]const u8 = null;
+        var wt_base: []const u8 = "";
+        var wt_source: []const u8 = "";
+        if (JS.get(data, "worktree")) |wt| if (wt != .null) {
+            if (wt != .object) return errResp(a, 400, "Invalid worktree.");
+            wt_source = cwd;
+            wt_branch = JS.string(wt, "branch") orelse "";
+            wt_base = JS.string(wt, "base") orelse "";
+            switch (gitflow.newWorktree(io, a, cwd, wt_branch.?, wt_base)) {
+                .ok => |v| cwd = JS.string(v, "path") orelse cwd,
+                .err => |e| return errResp(a, e.status, e.message),
+            }
+        };
         const created = session.create(io, a, cwd, true, JS.obj(), true) catch |e| session.CreateResult{ .err = @errorName(e) };
         switch (created) {
             .ok => |d| {
+                if (wt_branch) |br| {
+                    const sp = std.fs.path.join(a, &.{ d, "session.json" }) catch "";
+                    var info = fsutil.readJson(io, a, sp) orelse JS.obj();
+                    JS.putStr(a, &info, "project", wt_source) catch {};
+                    var w = JS.obj();
+                    JS.putStr(a, &w, "branch", br) catch {};
+                    JS.putStr(a, &w, "base", wt_base) catch {};
+                    JS.put(a, &info, "worktree", w) catch {};
+                    if (fsutil.writeJson(io, a, sp, info)) |_| {} else |_| {}
+                }
                 var o = JS.obj();
                 JS.putStr(a, &o, "id", std.fs.path.basename(d)) catch {};
                 return jsonResp(a, o);
@@ -2598,9 +3374,9 @@ fn handlePost(hub: *Hub, a: Allocator, req: *const Request, parts: []const []con
     if (parts.len == 3 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "workbench")) {
         const action = parts[2];
         if (std.mem.eql(u8, action, "bootstrap.js")) return errResp(a, 404, "Not found.");
-        const cwd = JS.string(data, "cwd") orelse hub.cwd;
         var sdir: ?[]const u8 = null;
         if (JS.string(data, "session")) |sid| sdir = sessionDir(hub, a, sid);
+        const cwd = JS.string(data, "cwd") orelse (if (sdir) |sd| sessionWorkdir(io, a, sd, hub.cwd) else hub.cwd);
         if (std.mem.eql(u8, action, "terminal")) {
             const owner = JS.string(data, "session") orelse return errResp(a, 400, "No session for the terminal.");
             const op = JS.string(data, "action") orelse "";
@@ -2628,12 +3404,49 @@ fn handlePost(hub: *Hub, a: Allocator, req: *const Request, parts: []const []con
         }
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "model-icons")) {
+        var names: std.ArrayList([]const u8) = .empty;
+        defer names.deinit(a);
+        if (JS.get(data, "models")) |ms| if (ms == .array) {
+            for (ms.array.items) |m| {
+                if (names.items.len >= 1000) break;
+                if (m == .string and m.string.len != 0) names.append(a, providers.utf8Take(m.string, 200)) catch {};
+            }
+        };
         var o = JS.obj();
-        JS.put(a, &o, "icons", JS.obj()) catch {};
+        JS.put(a, &o, "icons", modelicons.iconsFor(io, a, names.items)) catch {};
         return jsonResp(a, o);
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "projects")) {
-        return jsonResp(a, JS.obj());
+        const raw = JS.string(data, "path") orelse return errResp(a, 400, "Which folder?");
+        if (!fsutil.isDir(io, raw)) return errResp(a, 404, "That folder is not a directory.");
+        const path = fsutil.canonicalize(io, a, raw);
+        const remove = JS.truthy(JS.get(data, "remove") orelse .null);
+        var lock_g = (settings.lock(io, a) catch return errResp(a, 500, "Could not lock settings.")) orelse return errResp(a, 500, "Settings are locked.");
+        defer lock_g.release();
+        var cur = switch (settings.readSettings(io, a) catch return errResp(a, 500, "Could not read settings.")) {
+            .ok => |v| v,
+            .err => |m| return errResp(a, 400, m),
+        };
+        var saved: J = JS.get(cur, "web_projects") orelse JS.obj();
+        if (saved != .object) saved = JS.obj();
+        var added = JS.arr(a);
+        var hidden = JS.arr(a);
+        if (JS.get(saved, "added")) |arr| if (arr == .array) for (arr.array.items) |p| {
+            if (p != .string or std.mem.eql(u8, p.string, path)) continue;
+            added.array.append(p) catch {};
+        };
+        if (JS.get(saved, "hidden")) |arr| if (arr == .array) for (arr.array.items) |p| {
+            if (p != .string or std.mem.eql(u8, p.string, path)) continue;
+            hidden.array.append(p) catch {};
+        };
+        if (remove) hidden.array.append(JS.str(path)) catch {} else added.array.append(JS.str(path)) catch {};
+        JS.put(a, &saved, "added", added) catch {};
+        JS.put(a, &saved, "hidden", hidden) catch {};
+        JS.put(a, &cur, "web_projects", saved) catch {};
+        settings.writeSettings(io, a, cur) catch return errResp(a, 500, "Could not save project list.");
+        var o = JS.obj();
+        JS.putStr(a, &o, "path", path) catch {};
+        return jsonResp(a, o);
     }
     if (parts.len == 2 and std.mem.eql(u8, parts[0], "api") and std.mem.eql(u8, parts[1], "mcp")) {
         var o = JS.obj();
@@ -2688,6 +3501,7 @@ fn sessionPost(hub: *Hub, a: Allocator, sid: []const u8, dir: []const u8, action
         return jsonResp(a, o);
     }
     if (std.mem.eql(u8, action, "delete")) {
+        suggestions_mod.cancel(io, a, dir);
         const home = env.freehandHome(a) catch return errResp(a, 500, "out of memory");
         const target = std.fs.path.join(a, &.{ home, "trash", sid }) catch return errResp(a, 500, "out of memory");
         fsutil.makePath(io, std.fs.path.dirname(target) orelse home);
@@ -2701,15 +3515,53 @@ fn sessionPost(hub: *Hub, a: Allocator, sid: []const u8, dir: []const u8, action
     }
     if (std.mem.eql(u8, action, "config")) {
         const key = JS.string(data, "key") orelse return errResp(a, 400, "Unknown setting.");
+        const value = JS.get(data, "value") orelse .null;
+        var key_ok = false;
+        for ([_][]const u8{ "model", "reasoning_effort", "progress_updates", "next_question", "compaction" }) |k| if (std.mem.eql(u8, k, key)) {
+            key_ok = true;
+        };
+        if (!key_ok) return errResp(a, 400, "That setting cannot be set here.");
+        if (std.mem.eql(u8, key, "progress_updates") or std.mem.eql(u8, key, "next_question")) {
+            if (value != .bool) return errResp(a, 400, "This setting must be true or false.");
+        } else if (std.mem.eql(u8, key, "reasoning_effort")) {
+            const ev = JS.strOf(value) orelse return errResp(a, 400, "The effort is one of low, medium, high, xhigh, max.");
+            if (!std.mem.eql(u8, ev, "low") and !std.mem.eql(u8, ev, "medium") and !std.mem.eql(u8, ev, "high") and !std.mem.eql(u8, ev, "xhigh") and !std.mem.eql(u8, ev, "max")) return errResp(a, 400, "The effort is one of low, medium, high, xhigh, max.");
+        } else if (std.mem.eql(u8, key, "model")) {
+            if (value != .string or value.string.len == 0) return errResp(a, 400, "Choose a model.");
+        } else if (std.mem.eql(u8, key, "compaction")) {
+            if (@import("compaction.zig").validate(value)) |msg| return errResp(a, 400, msg);
+        }
         const cfg_path = std.fs.path.join(a, &.{ dir, "config.json" }) catch return errResp(a, 500, "out of memory");
         var cfg = fsutil.readJson(io, a, cfg_path) orelse JS.obj();
-        const value = JS.get(data, "value") orelse .null;
         if (value == .null) {
             _ = cfg.object.orderedRemove(key);
         } else {
             JS.put(a, &cfg, key, value) catch {};
         }
         _ = fsutil.writeJson(io, a, cfg_path, cfg) catch return errResp(a, 500, "Could not save config.");
+        suggestions_mod.cancel(io, a, dir);
+        if (value == .null or std.mem.eql(u8, key, "next_question") or std.mem.eql(u8, key, "progress_updates") or std.mem.eql(u8, key, "compaction")) {
+            if (value == .null) {
+                var lock_g = (settings.lock(io, a) catch return errResp(a, 500, "Could not lock settings.")) orelse return errResp(a, 500, "Settings are locked.");
+                defer lock_g.release();
+                var cur = switch (settings.readSettings(io, a) catch return errResp(a, 500, "Could not read settings.")) {
+                    .ok => |v| v,
+                    .err => |m| return errResp(a, 400, m),
+                };
+                _ = cur.object.orderedRemove(key);
+                settings.writeSettings(io, a, cur) catch return errResp(a, 500, "Could not write settings.");
+            } else {
+                if (settings.saveSetting(io, a, key, value) catch |e| @as(?[]const u8, @errorName(e))) |msg| return errResp(a, 400, msg);
+            }
+        } else if (std.mem.eql(u8, key, "model") or std.mem.eql(u8, key, "reasoning_effort")) {
+            // Keep the default for new conversations in step only when this session uses the active connection.
+            const cur_settings = settings.loadSettings(io, a);
+            const active = JS.string(cur_settings, "active_connection") orelse "";
+            const cid = JS.string(cfg, "connection_id") orelse "";
+            if (active.len == 0 or std.mem.eql(u8, active, cid) or std.mem.eql(u8, cid, "current")) {
+                if (settings.saveSetting(io, a, key, value) catch |e| @as(?[]const u8, @errorName(e))) |msg| return errResp(a, 400, msg);
+            }
+        }
         var o = JS.obj();
         JS.put(a, &o, "state", stateFor(hub, a, dir)) catch {};
         return jsonResp(a, o);
@@ -2730,7 +3582,8 @@ fn sessionPost(hub: *Hub, a: Allocator, sid: []const u8, dir: []const u8, action
             .err => |m| return errResp(a, 500, m),
         }
     }
-    if (std.mem.eql(u8, action, "undo") or std.mem.eql(u8, action, "rewind") or std.mem.eql(u8, action, "revert-files")) {
+    if (std.mem.eql(u8, action, "rewind")) return rewindAction(hub, a, sid, dir, data);
+    if (std.mem.eql(u8, action, "undo") or std.mem.eql(u8, action, "revert-files")) {
         const cfg = sessionConfig(io, a, dir) catch config.Config{ .v = JS.obj(), .a = a };
         const workdir = cfg.text("workdir") orelse hub.cwd;
         var snaps = snapshots_mod.Snapshots.create(io, a, dir, workdir);
@@ -2774,6 +3627,8 @@ fn sessionPost(hub: *Hub, a: Allocator, sid: []const u8, dir: []const u8, action
                 }
             }
         }
+        clearWorkbenchMarker(io, a, dir);
+        suggestions_mod.cancel(io, a, dir);
         JS.put(a, &o, "state", stateFor(hub, a, dir)) catch {};
         return jsonResp(a, o);
     }
@@ -2785,12 +3640,7 @@ fn sessionPost(hub: *Hub, a: Allocator, sid: []const u8, dir: []const u8, action
         JS.putStr(a, &o, "context", session.contextBlock(io, a, cwd, trusted) catch "") catch {};
         return jsonResp(a, o);
     }
-    if (std.mem.eql(u8, action, "suggestion")) {
-        var o = JS.obj();
-        JS.putStr(a, &o, "status", "disabled") catch {};
-        JS.putStr(a, &o, "text", "") catch {};
-        return jsonResp(a, o);
-    }
+    if (std.mem.eql(u8, action, "suggestion")) return handleSuggestion(hub, a, sid, dir, data);
     if (std.mem.eql(u8, action, "shell")) {
         var o = JS.obj();
         JS.putBool(a, &o, "ok", true) catch {};
@@ -2878,6 +3728,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
     }
     core.installSigint();
     // Keep the cwd/token alive for the server's lifetime (main's arena normally outlives this).
+    workbench.started_at = core.now();
     var hub = Hub{ .io = io, .cwd = cwd, .token = token, .port = actual_port };
     hub.terminals = .{ .io = io, .a = a };
     const boot_settings = settings.loadSettings(io, a);
