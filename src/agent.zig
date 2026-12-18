@@ -2248,6 +2248,74 @@ pub const Agent = struct {
         }
     }
 
+    fn userMessageText(self: *const Agent, content: J) ![]const u8 {
+        switch (content) {
+            .string => |s| return self.a.dupe(u8, s),
+            .array => |parts| {
+                var out: std.ArrayList(u8) = .empty;
+                defer out.deinit(self.a);
+                var has_person_part = false;
+                for (parts.items) |p| {
+                    if (p != .object) continue;
+                    const t = JS.string(p, "type") orelse continue;
+                    if (std.mem.eql(u8, t, "tool_result") or std.mem.eql(u8, t, "tool") or std.mem.eql(u8, t, "input_text") == false and std.mem.eql(u8, t, "text") == false and std.mem.eql(u8, t, "output_text") == false and std.mem.eql(u8, t, "input_image") == false and std.mem.eql(u8, t, "image") == false) continue;
+                    has_person_part = true;
+                    if (std.mem.eql(u8, t, "input_text") or std.mem.eql(u8, t, "text") or std.mem.eql(u8, t, "output_text")) {
+                        if (JS.string(p, "text")) |txt| try out.appendSlice(self.a, txt);
+                    }
+                }
+                if (!has_person_part) return error.NotUserMessage;
+                return try out.toOwnedSlice(self.a);
+            },
+            else => return error.NotUserMessage,
+        }
+    }
+
+    /// Rewinds the conversation to just before the most recent person message, dropping the whole
+    /// turn (assistant/tool items) after it. Returns that message's text so the TUI can put it back
+    /// in the editor. Files are handled separately by snapshots.
+    pub fn rewindLastUser(self: *Agent) ?[]const u8 {
+        _ = self.sync();
+        self.loadTranscriptIfEdited("before rewind");
+        if (self.items != .array) return null;
+        var idx: usize = self.items.array.items.len;
+        var found: ?usize = null;
+        var found_text: ?[]const u8 = null;
+        while (idx > 0) {
+            idx -= 1;
+            const it = self.items.array.items[idx];
+            if (!std.mem.eql(u8, JS.string(it, "role") orelse "", "user")) continue;
+            var extracted: ?[]const u8 = null;
+            if (it == .object) {
+                if (JS.get(it, "content")) |content| {
+                    extracted = self.userMessageText(content) catch null;
+                }
+            }
+            if (extracted == null) continue;
+            found = idx;
+            found_text = extracted;
+            break;
+        }
+        const cut_index = found orelse return null;
+        const before_len = self.items.array.items.len;
+        var kept = JS.arr(self.a);
+        for (self.items.array.items[0..cut_index]) |it| kept.array.append(it) catch return null;
+        self.items = kept;
+        self.context_est = null;
+        JS.putInt(self.a, &self.meta, "last_context_tokens", 0) catch {};
+        self.edited_pending = false;
+        self.notes.clearRetainingCapacity();
+        self.summary_buf.clearRetainingCapacity();
+        self.saveTranscript(true);
+        self.saveMeta();
+        var jf = JS.obj();
+        JS.putInt(self.a, &jf, "items_before", @intCast(before_len)) catch {};
+        JS.putInt(self.a, &jf, "items_after", @intCast(cut_index)) catch {};
+        JS.putInt(self.a, &jf, "users_remaining", @intCast(self.items.array.items.len)) catch {};
+        self.journal("rewind", jf);
+        return found_text;
+    }
+
     pub fn crashed(self: *Agent, reason: []const u8) void {
         self.log(std.fmt.allocPrint(self.a, "crash:\n{s}", .{reason}) catch "crash");
         JS.putStr(self.a, &self.meta, "status", "error") catch {};
@@ -2417,4 +2485,45 @@ test "parallel_read batches pure reads with bounded concurrency, ordered commit 
     try std.testing.expect(!ag.parallelReadCallEligible(calls[0]));
     const asked = ag.runParallelBatch(&calls, 0, 64);
     try std.testing.expect(asked == .none);
+}
+
+test "agent rewindLastUser drops the last person turn, skips tool_result user items and rewinds again" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = "/tmp/tokencode-agent-rewind-home";
+    const root = "/tmp/tokencode-agent-rewind-session";
+    const old_home = env.test_home_override;
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+    defer fsutil.removeTree(io, home);
+    defer fsutil.removeTree(io, root);
+    fsutil.makePath(io, home);
+    fsutil.makePath(io, root);
+    var ag = try Agent.init(io, a, root);
+    _ = ag.start();
+    ag.items.array.append(providers.userText(ag.a, ag.provider, "first message") catch return error.TestUnexpectedResult) catch return error.TestUnexpectedResult;
+    ag.items.array.append(JS.obj()) catch return error.TestUnexpectedResult;
+    ag.items.array.append(providers.userText(ag.a, ag.provider, "second message") catch return error.TestUnexpectedResult) catch return error.TestUnexpectedResult;
+    var tool_result_msg = JS.obj();
+    try JS.putStr(a, &tool_result_msg, "role", "user");
+    var tr_part = JS.obj();
+    try JS.putStr(a, &tr_part, "type", "tool_result");
+    var tr_content = JS.arr(a);
+    try tr_content.array.append(tr_part);
+    try JS.put(a, &tool_result_msg, "content", tr_content);
+    ag.items.array.append(tool_result_msg) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 4), ag.items.array.items.len);
+
+    try std.testing.expectEqualStrings("second message", ag.rewindLastUser().?);
+    try std.testing.expectEqual(@as(usize, 2), ag.items.array.items.len);
+    const saved = fsutil.readJson(io, a, try std.fs.path.join(a, &.{ root, "transcript.json" })) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 2), JS.get(saved, "items").?.array.items.len);
+    const journal = fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ root, "log", "journal.jsonl" })) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, journal, "rewind") != null);
+
+    try std.testing.expectEqualStrings("first message", ag.rewindLastUser().?);
+    try std.testing.expectEqual(@as(usize, 0), ag.items.array.items.len);
+    try std.testing.expect(ag.rewindLastUser() == null);
 }

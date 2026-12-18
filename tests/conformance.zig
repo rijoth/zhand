@@ -53,7 +53,72 @@ const FakeServer = struct {
 };
 
 fn replySse(a: std.mem.Allocator, text: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"{s}\"}}\n\ndata: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"{s}\"}}]}}}}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"model\":\"fake-model\",\"usage\":{{\"input_tokens\":7,\"input_tokens_details\":{{\"cached_tokens\":2}},\"output_tokens\":3,\"output_tokens_details\":{{\"reasoning_tokens\":0}}}},\"output\":[]}}}}\n\n", .{ text, text });
+    var delta = JS.obj();
+    try JS.putStr(a, &delta, "type", "response.output_text.delta");
+    try JS.putStr(a, &delta, "delta", text);
+    var part = JS.obj();
+    try JS.putStr(a, &part, "type", "output_text");
+    try JS.putStr(a, &part, "text", text);
+    var content = JS.arr(a);
+    try content.array.append(part);
+    var msg = JS.obj();
+    try JS.putStr(a, &msg, "type", "message");
+    try JS.putStr(a, &msg, "id", "m1");
+    try JS.putStr(a, &msg, "role", "assistant");
+    try JS.put(a, &msg, "content", content);
+    var item_done = JS.obj();
+    try JS.putStr(a, &item_done, "type", "response.output_item.done");
+    try JS.putInt(a, &item_done, "output_index", 0);
+    try JS.put(a, &item_done, "item", msg);
+    var done = JS.obj();
+    try JS.putStr(a, &done, "type", "response.completed");
+    var response = JS.obj();
+    try JS.putStr(a, &response, "status", "completed");
+    try JS.putStr(a, &response, "model", "fake-model");
+    var usage = JS.obj();
+    try JS.putInt(a, &usage, "input_tokens", 7);
+    var det = JS.obj();
+    try JS.putInt(a, &det, "cached_tokens", 2);
+    try JS.put(a, &usage, "input_tokens_details", det);
+    try JS.putInt(a, &usage, "output_tokens", 3);
+    var odet = JS.obj();
+    try JS.putInt(a, &odet, "reasoning_tokens", 0);
+    try JS.put(a, &usage, "output_tokens_details", odet);
+    try JS.put(a, &response, "usage", usage);
+    try JS.put(a, &response, "output", JS.arr(a));
+    try JS.put(a, &done, "response", response);
+    return std.fmt.allocPrint(a, "data: {s}\n\ndata: {s}\n\ndata: {s}\n\n", .{ JS.compact(a, delta) catch "", JS.compact(a, item_done) catch "", JS.compact(a, done) catch "" });
+}
+
+fn callSse(a: std.mem.Allocator, name: []const u8, args_json: []const u8, call_id: []const u8) ![]u8 {
+    var item = JS.obj();
+    try JS.putStr(a, &item, "type", "function_call");
+    try JS.putStr(a, &item, "id", "fc1");
+    try JS.putStr(a, &item, "call_id", call_id);
+    try JS.putStr(a, &item, "name", name);
+    try JS.putStr(a, &item, "arguments", args_json);
+    var ev = JS.obj();
+    try JS.putStr(a, &ev, "type", "response.output_item.done");
+    try JS.putInt(a, &ev, "output_index", 0);
+    try JS.put(a, &ev, "item", item);
+    var done = JS.obj();
+    try JS.putStr(a, &done, "type", "response.completed");
+    var resp = JS.obj();
+    try JS.putStr(a, &resp, "status", "completed");
+    try JS.putStr(a, &resp, "model", "fake-model");
+    var usage = JS.obj();
+    try JS.putInt(a, &usage, "input_tokens", 12);
+    var det = JS.obj();
+    try JS.putInt(a, &det, "cached_tokens", 0);
+    try JS.put(a, &usage, "input_tokens_details", det);
+    try JS.putInt(a, &usage, "output_tokens", 5);
+    var odet = JS.obj();
+    try JS.putInt(a, &odet, "reasoning_tokens", 0);
+    try JS.put(a, &usage, "output_tokens_details", odet);
+    try JS.put(a, &resp, "usage", usage);
+    try JS.put(a, &resp, "output", JS.arr(a));
+    try JS.put(a, &done, "response", resp);
+    return std.fmt.allocPrint(a, "data: {s}\n\ndata: {s}\n\n", .{ JS.compact(a, ev) catch "{}", JS.compact(a, done) catch "{}" });
 }
 
 const c = std.c;
@@ -119,6 +184,69 @@ fn ptyWaitExit(pid: c.pid_t, fd: c_int, buf: *std.ArrayList(u8), a: std.mem.Allo
         waited += 20;
     }
     return error.TestUnexpectedResult;
+}
+
+const PtyProc = struct {
+    master: c_int,
+    pid: c.pid_t,
+    reaped: bool = false,
+
+    fn cleanup(self: *PtyProc) void {
+        if (self.master >= 0) {
+            _ = c.close(self.master);
+            self.master = -1;
+        }
+        if (!self.reaped) {
+            std.posix.kill(self.pid, .KILL) catch {};
+            var st: c_int = 0;
+            _ = c.waitpid(self.pid, &st, 0);
+            self.reaped = true;
+        }
+    }
+};
+
+/// Spawns the tokencode binary on a fresh PTY with a 100-column terminal.
+fn spawnPtyTui(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_args: []const []const u8) !PtyProc {
+    var master: c_int = 0;
+    var slave: c_int = 0;
+    if (openpty(&master, &slave, null, null, null) != 0) return error.SkipZigTest;
+    var ws = winsize_c{ .ws_row = 24, .ws_col = 100, .ws_xpixel = 0, .ws_ypixel = 0 };
+    _ = c.ioctl(slave, TIOCSWINSZ, &ws);
+
+    const exe_z = try a.dupeZ(u8, exe_path);
+    const cwd_z = try a.dupeZ(u8, work);
+    var argv_list: std.ArrayList(?[*:0]const u8) = .empty;
+    try argv_list.append(a, exe_z.ptr);
+    for (extra_args) |arg| try argv_list.append(a, (try a.dupeZ(u8, arg)).ptr);
+    try argv_list.append(a, null);
+    var env_map = try std.process.Environ.createMap(std.testing.environ, a);
+    try env_map.put("HOME", home);
+    try env_map.put("FREEHAND_HOME", home);
+    try env_map.put("TERM", "xterm-256color");
+    var envp_list: std.ArrayList(?[*:0]const u8) = .empty;
+    for (env_map.keys(), env_map.values()) |k, v| {
+        const line = try a.dupeZ(u8, try std.fmt.allocPrint(a, "{s}={s}", .{ k, v }));
+        try envp_list.append(a, line.ptr);
+    }
+    try envp_list.append(a, null);
+    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(envp_list.items.ptr);
+
+    const pid = c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        _ = c.close(master);
+        _ = c.setsid();
+        _ = c.dup2(slave, 0);
+        _ = c.dup2(slave, 1);
+        _ = c.dup2(slave, 2);
+        if (slave > 2) _ = c.close(slave);
+        _ = c.ioctl(0, TIOCSCTTY, @as(c_int, 0));
+        _ = c.chdir(cwd_z.ptr);
+        _ = c.execve(exe_z.ptr, @ptrCast(argv_list.items.ptr), envp);
+        c._exit(127);
+    }
+    _ = c.close(slave);
+    return .{ .master = master, .pid = pid };
 }
 
 const RunOut = struct { rc: u8, stdout: []const u8, stderr: []const u8 };
@@ -355,5 +483,270 @@ test "interactive TUI shows, filters and completes the slash command menu" {
     ptySend(master, "/quit\r");
     const code = try ptyWaitExit(pid, master, &buf, a, 5000);
     reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "interactive TUI history, Ctrl-R, bracketed paste, CJK, images, secret login and branch" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("tokencode");
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui2-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui2-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    const png = "\x89PNG\r\n\x1a\n" ++ "conformance-image";
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "shot.png" }), png, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // History: submit /status, recall it with Up, clear, then Ctrl-R incremental search.
+    mark = buf.items.len;
+    ptySend(pty.master, "/status\r");
+    try ptyExpect(pty.master, &buf, a, "[harness] turn 0", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[A");
+    try ptyExpect(pty.master, &buf, a, "› /status", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x03\x12stat");
+    try ptyExpect(pty.master, &buf, a, "(reverse-i-search)`stat", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "/status", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "[harness] turn 0", mark, 5000);
+
+    // Bracketed pasted newlines are normalized and do not submit the line.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[200~alpha\r\nbeta\x1b[201~");
+    try ptyExpect(pty.master, &buf, a, "› alpha beta", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "[harness]") == null);
+
+    // UTF-8/CJK editing and backspace by codepoint.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x03汉字");
+    try ptyExpect(pty.master, &buf, a, "› 汉字", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x7f");
+    try ptyExpect(pty.master, &buf, a, "› 汉", mark, 3000);
+    ptySend(pty.master, "\x03");
+
+    // Image attachment from a pasted/attached path and inline errors.
+    mark = buf.items.len;
+    ptySend(pty.master, "/attach shot.png\r");
+    try ptyExpect(pty.master, &buf, a, "attached shot.png", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "[1 image]", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/attach nope.png\r");
+    try ptyExpect(pty.master, &buf, a, "attach: cannot open image file", mark, 3000);
+
+    // In-session hidden API-key login/logout (the secret never reaches the terminal output).
+    mark = buf.items.len;
+    ptySend(pty.master, "/login --key-env TESTKEY\r");
+    try ptyExpect(pty.master, &buf, a, "API key for TESTKEY", mark, 3000);
+    ptySend(pty.master, "secret-value-123\r");
+    try ptyExpect(pty.master, &buf, a, "Saved TESTKEY", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "secret-value-123") == null);
+    const auth_path = try std.fs.path.join(a, &.{ home, "auth.json" });
+    const auth_json = tk.fsutil.readJson(io, a, auth_path) orelse return error.TestUnexpectedResult;
+    const key_val = JS.getPath(auth_json, &.{ "api_keys", "TESTKEY" }) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(key_val == .string and std.mem.eql(u8, key_val.string, "secret-value-123"));
+    mark = buf.items.len;
+    ptySend(pty.master, "/logout --key-env TESTKEY\r");
+    try ptyExpect(pty.master, &buf, a, "Removed the saved TESTKEY API key.", mark, 3000);
+    const auth_after = tk.fsutil.readJson(io, a, auth_path) orelse std.json.Value{ .object = .empty };
+    if (JS.getPath(auth_after, &.{ "api_keys", "TESTKEY" })) |removed| {
+        try std.testing.expect(removed == .null);
+    }
+
+    // Effort and model pickers open with the current choice selected and apply Enter.
+    mark = buf.items.len;
+    ptySend(pty.master, "/effort \r");
+    try ptyExpect(pty.master, &buf, a, "Choose reasoning effort", mark, 3000);
+    ptySend(pty.master, "\x1b[B\r");
+    try ptyExpect(pty.master, &buf, a, "effort: xhigh", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/model \r");
+    try ptyExpect(pty.master, &buf, a, "Choose a model", mark, 3000);
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "model: ", mark, 3000);
+
+    // Session picker opens and Esc cancels; /branch creates and switches to a forked session.
+    mark = buf.items.len;
+    ptySend(pty.master, "/sessions\r");
+    try ptyExpect(pty.master, &buf, a, "Switch session", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "(current)", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/branch\r");
+    try ptyExpect(pty.master, &buf, a, "Branched to", mark, 5000);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc rewind" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("tokencode");
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui3-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui3-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    const png = "\x89PNG\r\n\x1a\n" ++ "ptytest-image";
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "shot.png" }), png, null);
+
+    var cmd1_obj = JS.obj();
+    try JS.putStr(a, &cmd1_obj, "command", "printf '\\033[31mred\\033[0m\\nsecond\\nthird\\n'; printf 'changed\\n' > change.txt");
+    try JS.putStr(a, &cmd1_obj, "description", "Print colored lines");
+    const sse1 = try callSse(a, "bash", try JS.compact(a, cmd1_obj), "call_1");
+    const sse2 = try replySse(a, "# Result\n\n**done**");
+    var cmd2_obj = JS.obj();
+    try JS.putStr(a, &cmd2_obj, "command", "printf 'changed2\\n' > change2.txt");
+    try JS.putStr(a, &cmd2_obj, "description", "Second command");
+    const sse3 = try callSse(a, "bash", try JS.compact(a, cmd2_obj), "call_2");
+    const sse4 = try replySse(a, "second done");
+    const responses = [_][]const u8{ sse1, sse2, sse3, sse4 };
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &responses, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "run the tool\r");
+    try ptyExpect(pty.master, &buf, a, "Print colored lines", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "red … (+3 lines)", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "\x1b[1;36mResult\x1b[0m", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "\x1b[1mdone\x1b[0m", mark, 10000);
+    // Tool ANSI output was folded/sanitized: no red SGR from the command reaches the terminal.
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[31m") == null);
+    const change_path = try std.fs.path.join(a, &.{ work, "change.txt" });
+    try std.testing.expect(tk.fsutil.exists(io, change_path));
+
+    mark = buf.items.len;
+    ptySend(pty.master, "/diff\r");
+    try ptyExpect(pty.master, &buf, a, "Changes since your last message (1 file)", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "A change.txt", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "/undo\r");
+    try ptyExpect(pty.master, &buf, a, "Restored 1 file", mark, 5000);
+    try std.testing.expect(!tk.fsutil.exists(io, change_path));
+
+    mark = buf.items.len;
+    ptySend(pty.master, "/attach shot.png\r");
+    try ptyExpect(pty.master, &buf, a, "attached shot.png", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "[1 image]", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "second turn\r");
+    try ptyExpect(pty.master, &buf, a, "second done", mark, 10000);
+    const change2_path = try std.fs.path.join(a, &.{ work, "change2.txt" });
+    try std.testing.expect(tk.fsutil.exists(io, change2_path));
+
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b\x1b");
+    try ptyExpect(pty.master, &buf, a, "↺ rewound", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "restored 1 file", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "› second turn", mark, 5000);
+    try std.testing.expect(!tk.fsutil.exists(io, change2_path));
+
+    ptySend(pty.master, "\x03/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 4), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[2], "\"input_image\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[2], "data:image/png;base64,") != null);
+}
+
+test "interactive TUI /race picker shows a bounded review and defaults to not applying" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("tokencode");
+    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui4-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui4-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), "{\"race_enabled\":true}\n", null);
+    const race_dir = try std.fs.path.join(a, &.{ home, "races", "race-demo" });
+    tk.fsutil.makePath(io, race_dir);
+    const race_json =
+        \\{"id":"race-demo","dir":"/tmp/race-demo","task":"pick the winner \u001b[31mnow\u001b[0m","repo":"/tmp/repo",
+        \\ "base_sha":"abc123","status":"awaiting_apply","created":1.0,"updated":2.0,"racer_count":1,
+        \\ "racers":[{"index":0,"label":"A","worktree":"/tmp/wt-a","status":"completed","summary":"looks good",
+        \\   "eligible":true,"score":1.0,"changed_files":["a.txt"],"patch_path":"/tmp/a.patch"}],
+        \\ "winner_index":0,"winner_label":"A","decision":{}}
+    ;
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ race_dir, "race.json" }), race_json, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "/race \r");
+    try ptyExpect(pty.master, &buf, a, "Races (experimental)", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "race-demo", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "awaiting_apply", mark, 3000);
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "Race race-demo [awaiting_apply]", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "A completed eligible score=1.00 files=1", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "Race is ready to apply. Apply the winner?", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[31m") == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "race applied") == null);
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code);
 }

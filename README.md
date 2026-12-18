@@ -85,10 +85,12 @@ Interfaces and tools:
 
 - CLI parser/dispatch, headless text and `--json` schema 1, resume/continue/fork/overrides, stdin task, runtime mode,
   account/sessions/trace/stats/skills commands, `_oneshot` worker for titles/suggestions.
-- Inline interactive terminal session (functional streaming loop with raw-mode input when on a TTY, tool cards, a `/`
-  command drop-down that lists available commands, filters as you type, and completes with Tab; arrow/Ctrl-P/Ctrl-N
-  selection, Esc dismiss, basic UTF-8 line editing, slash commands for help/status/model/effort/permissions/session/
-  compact/race/quit, queueing and Ctrl-C handling).
+- Inline interactive terminal session (functional streaming loop with raw-mode input when on a TTY): bounded prompt
+  history and Ctrl-R reverse search, UTF-8/CJK cell-width editing with horizontal scrolling, bracketed paste, safe
+  streaming Markdown rendering and folded/sanitized tool previews, session/model/effort pickers, bounded image
+  attachments (path/data-URL paste or `/attach`, provider-specific image parts), a filtered `/` command drop-down with
+  Tab completion, snapshots (`/diff`, `/undo`, Esc-Esc rewind), `/branch`, in-session `/login`/`/logout`, gated `/race`
+  picker/review with explicit apply, permissions/status/session/compact/quit commands, queueing and Ctrl-C handling.
 - MCP: stdio JSON-RPC and streamable HTTP transports, handshake, server-request refusal (`-32601`), paginated tools,
   calls, bounded/sanitized descriptors and text/image/audio/resource results, CLI add/list/remove/status/tools/call,
   per-server health/backoff and disabled/failed reporting, HTTP session-expiry reconnect, plus a 0600 Unix-socket daemon
@@ -136,10 +138,10 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
   stdio execution is bounded by scheduler limits; opt-in `parallel_read` parallelizes only pure read-only typed tools
   while writes, bash/processes, MCP calls and approvals remain serialized barriers. The workflow runner stays sequential.
 - Vendor-specific team/chat adapters are deferred; the generic signed webhook adapter and workflow engine are provided.
-- Full-screen inline TUI with editor history, Ctrl-R, CJK cell layout, pickers, image paste, Markdown rendering in the
-  terminal, and the full original slash-command surface. The current terminal front-end has raw-mode line editing and a
-  filtered `/` command menu with Tab completion, but it is still an inline streaming loop, not a complete port of
-  `Orig/src/tui`.
+- Full-screen TUI canvas/widget parity with `Orig/src/tui`: the Phase 10D inline editor, history/Ctrl-R, CJK cell
+  layout, bracketed paste, Markdown/tool rendering, pickers, image attachments, snapshot/rewind/branch/auth commands and
+  `/race` review are implemented, but the front-end remains an inline streaming loop and lesser original visual
+  panels/keybindings are not ported.
 - Complete workbench UI parity: the embedded original JS is served and core APIs work, but several advanced panels
   (full Git worktree/PR helpers, trash/workspace cleanup flows, connection profile editor, model icon generation,
   PDF preview, CSV preview, project search, shell sharing, rewind previews, suggestion worker slots) return minimal or
@@ -169,7 +171,7 @@ src/stats.zig, skills.zig        stats aggregation, skills discovery
 src/connections.zig              service presets and connection profiles
 src/hooks.zig, shellenv.zig      lifecycle hooks, subprocess env policy
 src/process.zig                  polling wait/timeout/process-group cleanup
-src/cli.zig, commands.zig, tui.zig, runargs.zig, suggestions.zig, cliargs.zig
+src/cli.zig, commands.zig, tui.zig, tui_input.zig, tui_render.zig, runargs.zig, suggestions.zig, cliargs.zig
 src/features.zig, scheduler.zig, permissions.zig, tools.zig, sandbox.zig, gitutil.zig, agents.zig, race.zig, workflow.zig, sdk.zig, a2a.zig, adapters.zig, cmd_ext.zig, c_api.zig
 src/web.zig, web_journal.zig, workbench.zig, terminals.zig, snapshots.zig, web_assets.zig, src/web/*
 include/tokencode.h                optional C ABI header

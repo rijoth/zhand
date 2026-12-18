@@ -30,9 +30,11 @@
   `workflow.zig` trusted v1 JSON runner with journal/resume; `sdk.zig`
   Zig SDK + stdio JSON-RPC; `a2a.zig` A2A card/task store, tenant policies/quotas, bounded task event/artifact support; `adapters.zig` signed webhook verification/replay;
   `cmd_ext.zig` experimental CLI commands; `c_api.zig` optional C ABI over the SDK.
-- **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` (raw-mode line editor and filtered `/` command menu with Tab
-  completion), `web.zig` + `web_journal.zig` + embedded assets under `src/web/` (API v1, durable bounded resumable SSE
-  journal, structured audit/rate limits, A2A/webhook routes gated off by default).
+- **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` + `tui_render.zig` (raw-mode line editor with bounded history,
+  Ctrl-R incremental search, cell-width CJK layout, bracketed paste and filtered `/` command menu; safe streaming
+  Markdown/tool-preview renderer; pickers and image attachments), `web.zig` + `web_journal.zig` + embedded assets under
+  `src/web/` (API v1, durable bounded resumable SSE journal, structured audit/rate limits, A2A/webhook routes gated off
+  by default).
 
 ## Ownership and lifetimes
 

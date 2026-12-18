@@ -27,6 +27,7 @@ pub const cli = @import("cli.zig");
 pub const commands = @import("commands.zig");
 pub const tui = @import("tui.zig");
 pub const tui_input = @import("tui_input.zig");
+pub const tui_render = @import("tui_render.zig");
 pub const suggestions = @import("suggestions.zig");
 pub const export_mod = @import("export.zig");
 pub const stats = @import("stats.zig");
@@ -79,6 +80,7 @@ test {
     _ = agent;
     _ = tui;
     _ = tui_input;
+    _ = tui_render;
     _ = features;
     _ = tools;
     _ = mcp;

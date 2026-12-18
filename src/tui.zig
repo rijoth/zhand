@@ -5,85 +5,183 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const JS = @import("json.zig");
 const J = JS.J;
-const env = @import("env.zig");
 const core = @import("core.zig");
 const fsutil = @import("fsutil.zig");
 const agent_mod = @import("agent.zig");
 const session = @import("session.zig");
 const settings = @import("settings.zig");
+const snapshots_mod = @import("snapshots.zig");
 const hooks = @import("hooks.zig");
 const config = @import("config.zig");
 const runargs = @import("runargs.zig");
 const features = @import("features.zig");
 const race_mod = @import("race.zig");
 const permissions = @import("permissions.zig");
+const auth = @import("auth.zig");
+const connections = @import("connections.zig");
+const providers = @import("providers.zig");
+const commands = @import("commands.zig");
 const tui_input = @import("tui_input.zig");
+const tui_render = @import("tui_render.zig");
+
+const MAX_ATTACHMENTS: usize = 8;
+const MAX_ATTACHMENT_FILE_BYTES: f64 = 20_000_000.0;
 
 const TuiCtx = struct {
     io: Io,
     a: Allocator,
-    out: *std.ArrayList(u8),
+    stdout_stream: tui_render.MarkdownStream,
+    stderr_stream: tui_render.MarkdownStream,
     streamed_any: bool = false,
+    saw_text: bool = false,
+
+    fn init(io: Io, a: Allocator) TuiCtx {
+        return .{
+            .io = io,
+            .a = a,
+            .stdout_stream = tui_render.MarkdownStream.init(a),
+            .stderr_stream = tui_render.MarkdownStream.init(a),
+        };
+    }
+
+    fn deinit(self: *TuiCtx) void {
+        self.stdout_stream.deinit();
+        self.stderr_stream.deinit();
+    }
+
+    fn flushStdout(self: *TuiCtx) void {
+        const bytes = self.stdout_stream.finish() catch return;
+        defer self.a.free(bytes);
+        if (bytes.len == 0) return;
+        writeOut(self.io, bytes);
+        self.streamed_any = true;
+    }
+
+    fn flushStderr(self: *TuiCtx) void {
+        const bytes = self.stderr_stream.finish() catch return;
+        defer self.a.free(bytes);
+        if (bytes.len == 0) return;
+        writeErr(self.io, bytes);
+    }
+
+    fn flushAll(self: *TuiCtx) void {
+        self.flushStdout();
+        self.flushStderr();
+    }
+
+    fn beginTurn(self: *TuiCtx) void {
+        self.flushAll();
+        self.streamed_any = false;
+        self.saw_text = false;
+        self.stdout_stream.in_code = false;
+        self.stderr_stream.in_code = false;
+    }
 };
+
+fn writeOut(io: Io, bytes: []const u8) void {
+    Io.File.stdout().writeStreamingAll(io, bytes) catch {};
+}
+
+fn writeErr(io: Io, bytes: []const u8) void {
+    Io.File.stderr().writeStreamingAll(io, bytes) catch {};
+}
+
+/// Writes dynamic text only after stripping terminal escapes/control characters.
+fn writeSanitized(io: Io, a: Allocator, to_stdout: bool, text: []const u8, max_bytes: usize) void {
+    const clean = tui_render.sanitize(a, text, max_bytes) catch null;
+    defer if (clean) |c| a.free(c);
+    const bytes = clean orelse text;
+    if (to_stdout) writeOut(io, bytes) else writeErr(io, bytes);
+}
+
+fn writeSanitizedLine(io: Io, a: Allocator, to_stdout: bool, text: []const u8, max_bytes: usize) void {
+    writeSanitized(io, a, to_stdout, text, max_bytes);
+    if (to_stdout) writeOut(io, "\n") else writeErr(io, "\n");
+}
+
+fn printErrMsg(io: Io, a: Allocator, text: []const u8) void {
+    writeSanitizedLine(io, a, false, text, 8192);
+}
 
 fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
     const tc: *TuiCtx = @ptrCast(@alignCast(ctx));
     const io = tc.io;
+    const cols = @max(40, tui_input.terminalWidth());
     if (std.mem.eql(u8, kind, "stream")) {
         const ev = JS.string(data, "event") orelse return;
         if (std.mem.eql(u8, ev, "response.output_text.delta")) {
             const inner = JS.get(data, "data") orelse return;
             if (JS.string(inner, "delta")) |d| {
-                Io.File.stdout().writeStreamingAll(io, d) catch {};
-                tc.streamed_any = true;
+                tc.saw_text = true;
+                const out = tc.stdout_stream.feed(d) catch return;
+                defer tc.a.free(out);
+                if (out.len > 0) {
+                    writeOut(io, out);
+                    tc.streamed_any = true;
+                }
             }
         } else if (std.mem.eql(u8, ev, "response.reasoning_summary_text.delta")) {
             const inner = JS.get(data, "data") orelse return;
             if (JS.string(inner, "delta")) |d| {
-                Io.File.stderr().writeStreamingAll(io, d) catch {};
+                const out = tc.stderr_stream.feed(d) catch return;
+                defer tc.a.free(out);
+                if (out.len > 0) writeErr(io, out);
             }
         } else if (std.mem.eql(u8, ev, "response.output_item.done")) {
-            if (tc.streamed_any) {
-                Io.File.stdout().writeStreamingAll(io, "\n") catch {};
-                tc.streamed_any = false;
-            }
+            tc.flushAll();
         }
     } else if (std.mem.eql(u8, kind, "tool_start")) {
         const args = JS.get(data, "args") orelse JS.obj();
-        const shown = JS.string(args, "description") orelse JS.string(args, "command") orelse "";
-        const line = std.fmt.allocPrint(tc.a, "● {s}\n", .{shown}) catch return;
-        Io.File.stderr().writeStreamingAll(io, line) catch {};
+        const shown = JS.string(args, "description") orelse JS.string(args, "command") orelse JS.string(data, "name") orelse "";
+        const safe = tui_render.oneLine(tc.a, shown, cols - 4) catch return;
+        defer tc.a.free(safe);
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(tc.a);
+        line.appendSlice(tc.a, "\n● ") catch return;
+        line.appendSlice(tc.a, safe) catch return;
+        line.append(tc.a, '\n') catch return;
+        writeErr(io, line.items);
     } else if (std.mem.eql(u8, kind, "tool_end")) {
         const result = JS.string(data, "result") orelse "";
-        var last: []const u8 = result;
-        const trimmed = std.mem.trimEnd(u8, result, "\n");
-        if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |i| last = trimmed[i + 1 ..];
-        const line = std.fmt.allocPrint(tc.a, "  {s}\n", .{last}) catch return;
-        Io.File.stderr().writeStreamingAll(io, line) catch {};
+        const preview = tui_render.foldToolPreview(tc.a, result, cols - 4) catch return;
+        defer tc.a.free(preview);
+        var line: std.ArrayList(u8) = .empty;
+        defer line.deinit(tc.a);
+        line.appendSlice(tc.a, "  ") catch return;
+        line.appendSlice(tc.a, preview) catch return;
+        line.append(tc.a, '\n') catch return;
+        writeErr(io, line.items);
     } else if (std.mem.eql(u8, kind, "retry")) {
-        const line = std.fmt.allocPrint(tc.a, "  retrying: {s}\n", .{JS.string(data, "reason") orelse ""}) catch return;
-        Io.File.stderr().writeStreamingAll(io, line) catch {};
+        const reason = JS.string(data, "reason") orelse "";
+        const safe = tui_render.oneLine(tc.a, reason, cols - 16) catch return;
+        defer tc.a.free(safe);
+        const line = std.fmt.allocPrint(tc.a, "  retrying: {s}\n", .{safe}) catch return;
+        writeErr(io, line);
     } else if (std.mem.eql(u8, kind, "transcript_edit")) {
         const line = std.fmt.allocPrint(tc.a, "  ↺ context edited ({d} -> {d} items)\n", .{ JS.intField(data, "before"), JS.intField(data, "after") }) catch return;
-        Io.File.stderr().writeStreamingAll(io, line) catch {};
+        writeErr(io, line);
     } else if (std.mem.eql(u8, kind, "compaction")) {
         const line = std.fmt.allocPrint(tc.a, "  context compacted ({d} -> {d} items)\n", .{ JS.intField(data, "old_items"), JS.intField(data, "new_items") }) catch return;
-        Io.File.stderr().writeStreamingAll(io, line) catch {};
+        writeErr(io, line);
+    } else if (std.mem.eql(u8, kind, "compaction_failed")) {
+        const err_text = JS.string(data, "error") orelse "";
+        const safe = tui_render.oneLine(tc.a, err_text, cols - 24) catch return;
+        defer tc.a.free(safe);
+        const line = std.fmt.allocPrint(tc.a, "  compaction failed: {s}\n", .{safe}) catch return;
+        writeErr(io, line);
     }
 }
 
 fn tuiAsk(ctx: *anyopaque, a: Allocator, ap: permissions.Approval) permissions.PromptDecision {
     const tc: *TuiCtx = @ptrCast(@alignCast(ctx));
-    const prompt = std.fmt.allocPrint(a, "\nApproval required: {s} {s}\nApprove this exact call? [y/N] ", .{ ap.tool, ap.preview }) catch "Approve? [y/N] ";
-    Io.File.stderr().writeStreamingAll(tc.io, prompt) catch {};
+    const preview = tui_render.oneLine(a, ap.preview, 160) catch null;
+    defer if (preview) |p| a.free(p);
+    const prompt = std.fmt.allocPrint(a, "\nApproval required: {s} {s}\nApprove this exact call? [y/N] ", .{ ap.tool, preview orelse "" }) catch "Approve? [y/N] ";
+    writeErr(tc.io, prompt);
     const answer = readLine(tc.io, a) orelse return .denied;
     const t = std.mem.trim(u8, answer, " \t\r\n");
     if (std.ascii.eqlIgnoreCase(t, "y") or std.ascii.eqlIgnoreCase(t, "yes")) return .approved;
     return .denied;
-}
-
-fn stdoutWrite(io: Io, bytes: []const u8) void {
-    Io.File.stdout().writeStreamingAll(io, bytes) catch {};
 }
 
 fn readLine(io: Io, a: Allocator) ?[]const u8 {
@@ -102,6 +200,895 @@ fn readLine(io: Io, a: Allocator) ?[]const u8 {
     }
     if (line.items.len == 0) return null;
     return a.dupe(u8, std.mem.trimEnd(u8, line.items, "\r")) catch null;
+}
+
+const Attachment = struct {
+    name: []const u8,
+    mime: []const u8,
+    size: usize,
+    data_url: []const u8,
+    saved_path: []const u8,
+};
+
+const AttachResult = union(enum) { ok: Attachment, err: []const u8 };
+
+const UiCtx = struct {
+    io: Io,
+    a: Allocator,
+    cwd: []const u8,
+    session_dir: []const u8,
+    agent: *agent_mod.Agent,
+    tctx: *TuiCtx,
+    attachments: *std.ArrayList(Attachment),
+    history: *tui_input.History,
+    fresh: *bool,
+    prefill: *?[]const u8,
+
+    fn workdir(self: *const UiCtx) []const u8 {
+        return self.agent.cfg.text("workdir") orelse self.cwd;
+    }
+
+    fn reopen(self: *UiCtx, new_dir: []const u8) bool {
+        var next = initAgent(self.io, self.a, new_dir, self.cwd) catch |e| {
+            const msg = std.fmt.allocPrint(self.a, "cannot open session {s}: {s}", .{ new_dir, @errorName(e) }) catch "cannot open session";
+            printErrMsg(self.io, self.a, msg);
+            return false;
+        };
+        configureAgent(&next, self.tctx);
+        self.agent.* = next;
+        self.session_dir = new_dir;
+        self.fresh.* = false;
+        self.attachments.clearRetainingCapacity();
+        self.prefill.* = null;
+        return true;
+    }
+};
+
+fn initAgent(io: Io, a: Allocator, dir: []const u8, cwd: []const u8) !agent_mod.Agent {
+    var ag = try agent_mod.Agent.init(io, a, dir);
+    ag.log_to_stderr = false;
+    switch (ag.start()) {
+        .ok => {},
+        .err => return error.CannotStartSession,
+    }
+    ag.hooks_obj = hooks.SessionHooks.attach(io, a, dir, ag.cfg.text("workdir") orelse cwd);
+    return ag;
+}
+
+fn configureAgent(ag: *agent_mod.Agent, tctx: *TuiCtx) void {
+    ag.setObserver(.{ .ctx = @ptrCast(tctx), .cb = renderTui });
+    ag.approval_prompt = .{ .ctx = @ptrCast(tctx), .ask = tuiAsk };
+}
+
+fn maxImageBytes(ag: *const agent_mod.Agent) usize {
+    const raw = ag.cfg.number("image_max_bytes") orelse 4_000_000.0;
+    if (raw <= 0) return 0;
+    return @intFromFloat(@min(raw, MAX_ATTACHMENT_FILE_BYTES));
+}
+
+fn allowedImageMime(mime: []const u8) bool {
+    return std.mem.eql(u8, mime, "image/png") or std.mem.eql(u8, mime, "image/jpeg") or
+        std.mem.eql(u8, mime, "image/gif") or std.mem.eql(u8, mime, "image/webp");
+}
+
+fn detectImageMime(bytes: []const u8) ?[]const u8 {
+    if (bytes.len >= 8 and std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (bytes.len >= 3 and bytes[0] == 0xff and bytes[1] == 0xd8 and bytes[2] == 0xff) return "image/jpeg";
+    if (bytes.len >= 6 and (std.mem.eql(u8, bytes[0..6], "GIF87a") or std.mem.eql(u8, bytes[0..6], "GIF89a"))) return "image/gif";
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
+fn extForMime(mime: []const u8) []const u8 {
+    if (std.mem.eql(u8, mime, "image/png")) return "png";
+    if (std.mem.eql(u8, mime, "image/jpeg")) return "jpg";
+    if (std.mem.eql(u8, mime, "image/gif")) return "gif";
+    if (std.mem.eql(u8, mime, "image/webp")) return "webp";
+    return "img";
+}
+
+fn safeFileBase(a: Allocator, label: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (label) |b| {
+        if (out.items.len >= 60) break;
+        const ok = std.ascii.isAlphanumeric(b) or b == '.' or b == '_' or b == '-';
+        try out.append(a, if (ok) b else '_');
+    }
+    while (out.items.len > 0 and out.items[0] == '.') _ = out.orderedRemove(0);
+    if (out.items.len == 0) try out.appendSlice(a, "image");
+    return out.toOwnedSlice(a);
+}
+
+/// Validates image bytes, encodes the canonical provider image part URL and saves a private copy
+/// in `<session>/images/`. Bounds are enforced before allocating the base64 payload.
+fn buildAttachment(io: Io, a: Allocator, max_bytes: usize, session_dir: []const u8, bytes: []const u8, label_in: []const u8) AttachResult {
+    if (max_bytes == 0) return .{ .err = "image attachments are disabled (image_max_bytes <= 0)" };
+    if (bytes.len == 0) return .{ .err = "image file is empty" };
+    if (bytes.len > max_bytes) {
+        return .{ .err = std.fmt.allocPrint(a, "image is too large ({d} bytes; limit {d})", .{ bytes.len, max_bytes }) catch "image is too large" };
+    }
+    const mime = detectImageMime(bytes) orelse return .{ .err = "unsupported image format (use PNG, JPEG, GIF or WebP)" };
+    const b64_len = std.base64.standard.Encoder.calcSize(bytes.len);
+    const b64 = a.alloc(u8, b64_len) catch return .{ .err = "out of memory" };
+    defer a.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, bytes);
+    const data_url = std.fmt.allocPrint(a, "data:{s};base64,{s}", .{ mime, b64 }) catch return .{ .err = "out of memory" };
+
+    const label = if (label_in.len == 0) "image" else label_in;
+    const base = safeFileBase(a, std.fs.path.basename(label)) catch return .{ .err = "out of memory" };
+    defer a.free(base);
+    const rnd = core.randomHex(io, a, 4) catch "00000000";
+    const img_dir = std.fs.path.join(a, &.{ session_dir, "images" }) catch return .{ .err = "out of memory" };
+    fsutil.makePath(io, img_dir);
+    const dest_name = std.fmt.allocPrint(a, "{s}-{s}", .{ rnd, base }) catch return .{ .err = "out of memory" };
+    const dest = std.fs.path.join(a, &.{ img_dir, dest_name }) catch return .{ .err = "out of memory" };
+    fsutil.writeFile(io, a, dest, bytes, 0o600) catch |e| {
+        return .{ .err = std.fmt.allocPrint(a, "cannot save image ({s})", .{@errorName(e)}) catch "cannot save image" };
+    };
+    return .{ .ok = .{
+        .name = a.dupe(u8, label) catch "image",
+        .mime = mime,
+        .size = bytes.len,
+        .data_url = data_url,
+        .saved_path = dest,
+    } };
+}
+
+fn normalizeAttachPath(raw: []const u8) []const u8 {
+    var p = std.mem.trim(u8, raw, " \t\r\n");
+    if (p.len >= 2 and ((p[0] == '"' and p[p.len - 1] == '"') or (p[0] == '\'' and p[p.len - 1] == '\''))) p = p[1 .. p.len - 1];
+    if (p.len > 0 and p[0] == '@') p = p[1..];
+    return p;
+}
+
+fn attachPath(ui: *UiCtx, raw: []const u8) AttachResult {
+    if (ui.attachments.items.len >= MAX_ATTACHMENTS) return .{ .err = "too many images for one message (limit 8)" };
+    const io = ui.io;
+    const a = ui.a;
+    const path = normalizeAttachPath(raw);
+    if (path.len == 0) return .{ .err = "missing image path" };
+    if (std.mem.startsWith(u8, path, "data:image/")) return attachDataUrl(ui, path);
+    const max = maxImageBytes(ui.agent);
+    if (max == 0) return .{ .err = "image attachments are disabled (image_max_bytes <= 0)" };
+    const full = if (std.fs.path.isAbsolute(path)) path else (std.fs.path.join(a, &.{ ui.workdir(), path }) catch return .{ .err = "out of memory" });
+    const st = Io.Dir.cwd().statFile(io, full, .{}) catch return .{ .err = std.fmt.allocPrint(a, "cannot open image file: {s}", .{path}) catch "cannot open image file" };
+    if (st.kind != .file) return .{ .err = "not a regular file" };
+    if (st.size > max) return .{ .err = std.fmt.allocPrint(a, "image is too large ({d} bytes; limit {d})", .{ st.size, max }) catch "image is too large" };
+    const bytes = fsutil.readFile(io, a, full, max + 1) orelse return .{ .err = std.fmt.allocPrint(a, "cannot read image file: {s}", .{path}) catch "cannot read image file" };
+    return buildAttachment(io, a, max, ui.session_dir, bytes, std.fs.path.basename(path));
+}
+
+fn attachDataUrl(ui: *UiCtx, text: []const u8) AttachResult {
+    if (ui.attachments.items.len >= MAX_ATTACHMENTS) return .{ .err = "too many images for one message (limit 8)" };
+    const a = ui.a;
+    const du = providers.dataUrl(text) orelse return .{ .err = "invalid image data URL" };
+    if (!allowedImageMime(du.media)) return .{ .err = "unsupported image media type in data URL" };
+    const max = maxImageBytes(ui.agent);
+    if (max == 0) return .{ .err = "image attachments are disabled (image_max_bytes <= 0)" };
+    const size = std.base64.standard.Decoder.calcSizeForSlice(du.data) catch return .{ .err = "invalid base64 in image data URL" };
+    if (size == 0) return .{ .err = "image data URL is empty" };
+    if (size > max) return .{ .err = std.fmt.allocPrint(a, "image is too large ({d} bytes; limit {d})", .{ size, max }) catch "image is too large" };
+    const bytes = a.alloc(u8, size) catch return .{ .err = "out of memory" };
+    defer a.free(bytes);
+    std.base64.standard.Decoder.decode(bytes, du.data) catch return .{ .err = "invalid base64 in image data URL" };
+    const mime = detectImageMime(bytes) orelse return .{ .err = "unsupported image format (use PNG, JPEG, GIF or WebP)" };
+    const label = std.fmt.allocPrint(a, "pasted-image.{s}", .{extForMime(mime)}) catch "pasted-image";
+    return buildAttachment(ui.io, a, max, ui.session_dir, bytes, label);
+}
+
+fn reportAttachment(ui: *UiCtx, res: AttachResult) bool {
+    switch (res) {
+        .ok => |att| {
+            if (ui.attachments.items.len >= MAX_ATTACHMENTS) {
+                printErrMsg(ui.io, ui.a, std.fmt.allocPrint(ui.a, "at most {d} images per message", .{MAX_ATTACHMENTS}) catch "too many images");
+                return false;
+            }
+            for (ui.attachments.items) |existing| {
+                if (std.mem.eql(u8, existing.data_url, att.data_url)) {
+                    printErrMsg(ui.io, ui.a, "image is already attached");
+                    return false;
+                }
+            }
+            ui.attachments.append(ui.a, att) catch return false;
+            const safe = tui_render.oneLine(ui.a, att.name, 80) catch null;
+            defer if (safe) |s| ui.a.free(s);
+            const msg = std.fmt.allocPrint(ui.a, "  attached {s} ({d} bytes)\n", .{ safe orelse "image", att.size }) catch "  attached image\n";
+            writeOut(ui.io, msg);
+            return true;
+        },
+        .err => |m| {
+            printErrMsg(ui.io, ui.a, std.fmt.allocPrint(ui.a, "attach: {s}", .{m}) catch "attach failed");
+            return false;
+        },
+    }
+}
+
+fn hasImageExtension(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    return std.ascii.eqlIgnoreCase(ext, ".png") or std.ascii.eqlIgnoreCase(ext, ".jpg") or
+        std.ascii.eqlIgnoreCase(ext, ".jpeg") or std.ascii.eqlIgnoreCase(ext, ".gif") or
+        std.ascii.eqlIgnoreCase(ext, ".webp");
+}
+
+/// Pasting/typing a single image path (or @path / data URL) attaches it instead of sending text.
+fn maybeAutoAttach(ui: *UiCtx, text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0 or trimmed.len > 4096) return false;
+    if (std.mem.indexOfScalar(u8, trimmed, '\n') != null) return false;
+    if (std.mem.startsWith(u8, trimmed, "data:image/")) {
+        _ = reportAttachment(ui, attachPath(ui, trimmed));
+        return true;
+    }
+    const explicit = trimmed[0] == '@';
+    const unquoted = normalizeAttachPath(trimmed);
+    if (!explicit and !hasImageExtension(unquoted)) return false;
+    _ = reportAttachment(ui, attachPath(ui, trimmed));
+    return true;
+}
+
+fn attachmentParts(ui: *UiCtx, a: Allocator) ![]J {
+    const parts = try a.alloc(J, ui.attachments.items.len);
+    for (ui.attachments.items, 0..) |att, i| {
+        var p = JS.obj();
+        try JS.putStr(a, &p, "type", "input_image");
+        try JS.putStr(a, &p, "image_url", att.data_url);
+        parts[i] = p;
+    }
+    return parts;
+}
+
+fn splitArgs(a: Allocator, rest: []const u8) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(a);
+    var it = std.mem.tokenizeAny(u8, rest, " \t\r\n");
+    while (it.next()) |tok| try out.append(a, tok);
+    return out.toOwnedSlice(a);
+}
+
+fn pickModel(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    const current = ui.agent.cfg.model();
+    var slugs: std.ArrayList([]const u8) = .empty;
+    defer slugs.deinit(a);
+    slugs.append(a, current) catch return;
+    const cache = settings.modelsCache(io, a);
+    const known = JS.get(cache, "models");
+    if (known != null and known.? == .object) {
+        var it = known.?.object.iterator();
+        var extra: std.ArrayList([]const u8) = .empty;
+        defer extra.deinit(a);
+        while (it.next()) |e| {
+            if (extra.items.len >= 100) break;
+            if (std.mem.eql(u8, e.key_ptr.*, current)) continue;
+            extra.append(a, e.key_ptr.*) catch {};
+        }
+        std.mem.sort([]const u8, extra.items, {}, struct {
+            fn less(_: void, x: []const u8, y: []const u8) bool {
+                return std.mem.lessThan(u8, x, y);
+            }
+        }.less);
+        for (extra.items) |s| slugs.append(a, s) catch {};
+    }
+    const fallback = [_][]const u8{ "gpt-6-astra", "gpt-5.5", "claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "deepseek-v4-pro", "kimi-k3.1-pro", "qwen3.8-max" };
+    for (fallback) |f| {
+        if (slugs.items.len >= 100) break;
+        var seen = false;
+        for (slugs.items) |s| if (std.mem.eql(u8, s, f)) {
+            seen = true;
+        };
+        if (!seen) slugs.append(a, f) catch {};
+    }
+    var items: std.ArrayList(tui_input.PickerItem) = .empty;
+    defer items.deinit(a);
+    for (slugs.items) |slug| {
+        var detail: []const u8 = "";
+        if (std.mem.eql(u8, slug, current)) {
+            detail = "current model";
+        } else if (known != null and known.? == .object) {
+            if (known.?.object.get(slug)) |entry| {
+                if (JS.string(entry, "display_name")) |name| {
+                    detail = std.fmt.allocPrint(a, "{s}", .{name}) catch "";
+                }
+            }
+        }
+        items.append(a, .{ .label = slug, .detail = detail }) catch {};
+    }
+    const idx = tui_input.pick(io, a, "Choose a model", items.items) orelse return;
+    const chosen = slugs.items[idx];
+    JS.putStr(a, &ui.agent.cfg.v, "model", chosen) catch {};
+    const msg = std.fmt.allocPrint(a, "model: {s}\n", .{chosen}) catch return;
+    writeSanitized(io, a, true, msg, 512);
+}
+
+fn pickEffort(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    const efforts = [_][]const u8{ "low", "medium", "high", "xhigh", "max" };
+    const current = ui.agent.cfg.textOr(a, "reasoning_effort", "None") catch "None";
+    var items: [efforts.len]tui_input.PickerItem = undefined;
+    var initial: usize = 0;
+    for (efforts, 0..) |e, i| {
+        const is_current = std.mem.eql(u8, e, current);
+        if (is_current) initial = i;
+        items[i] = .{ .label = e, .detail = if (is_current) "current effort" else "" };
+    }
+    const idx = tui_input.pickAt(io, a, "Choose reasoning effort", &items, initial) orelse return;
+    const chosen = efforts[idx];
+    JS.putStr(a, &ui.agent.cfg.v, "reasoning_effort", chosen) catch {};
+    const msg = std.fmt.allocPrint(a, "effort: {s}\n", .{chosen}) catch return;
+    writeOut(io, msg);
+}
+
+fn sessionItem(a: Allocator, si: session.SessionInfo, current_path: []const u8, out_items: *std.ArrayList(tui_input.PickerItem), out_paths: *std.ArrayList([]const u8)) void {
+    if (out_items.items.len >= 50) return;
+    const title = if (si.title.len == 0) "(untitled)" else si.title;
+    const label = std.fmt.allocPrint(a, "{s}{s}", .{ title, if (std.mem.eql(u8, si.path, current_path)) "  (current)" else "" }) catch return;
+    const detail = std.fmt.allocPrint(a, "{s} · {d} turns", .{ si.id, si.turns }) catch "";
+    out_items.append(a, .{ .label = label, .detail = detail }) catch return;
+    out_paths.append(a, si.path) catch return;
+}
+
+fn pickSession(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    var items: std.ArrayList(tui_input.PickerItem) = .empty;
+    defer items.deinit(a);
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(a);
+    if (session.info(io, a, ui.session_dir) catch null) |cur| sessionItem(a, cur, ui.session_dir, &items, &paths);
+    const infos = session.forCwd(io, a, ui.cwd, false) catch &.{};
+    for (infos) |si| {
+        if (std.mem.eql(u8, si.path, ui.session_dir)) continue;
+        sessionItem(a, si, ui.session_dir, &items, &paths);
+    }
+    if (items.items.len == 0) {
+        writeOut(io, "No sessions in this folder.\n");
+        return;
+    }
+    const idx = tui_input.pick(io, a, "Switch session", items.items) orelse return;
+    const target = paths.items[idx];
+    if (std.mem.eql(u8, target, ui.session_dir)) {
+        const msg = std.fmt.allocPrint(a, "session: {s} (already active)\n", .{std.fs.path.basename(target)}) catch return;
+        writeOut(io, msg);
+        return;
+    }
+    if (ui.reopen(target)) {
+        const msg = std.fmt.allocPrint(a, "session: {s}\n", .{std.fs.path.basename(target)}) catch return;
+        writeOut(io, msg);
+    }
+}
+
+fn snapshotLabel(a: Allocator, text: []const u8) []const u8 {
+    const line = if (std.mem.indexOfScalar(u8, text, '\n')) |i| text[0..i] else text;
+    return tui_render.oneLine(a, line, 120) catch "turn";
+}
+
+fn snapshotFor(ui: *UiCtx) snapshots_mod.Snapshots {
+    return snapshots_mod.Snapshots.create(ui.io, ui.a, ui.session_dir, ui.workdir());
+}
+
+fn printChanges(ui: *UiCtx, changes: []const snapshots_mod.Change) void {
+    const io = ui.io;
+    const a = ui.a;
+    for (changes) |c| {
+        const st = tui_render.oneLine(a, c.status, 12) catch "?";
+        defer a.free(st);
+        const path = tui_render.oneLine(a, c.path, 240) catch "?";
+        defer a.free(path);
+        const line = std.fmt.allocPrint(a, "  {s} {s}\n", .{ st, path }) catch continue;
+        writeOut(io, line);
+    }
+}
+
+fn showDiff(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    var snaps = snapshotFor(ui);
+    const entries = snaps.readEntries();
+    if (entries.array.items.len == 0) {
+        writeOut(io, "No checkpoints yet. Send a message first; /diff shows what changed since then.\n");
+        return;
+    }
+    const last = entries.array.items[entries.array.items.len - 1];
+    const cid = JS.string(last, "commit") orelse {
+        writeOut(io, "No checkpoint commit recorded.\n");
+        return;
+    };
+    switch (snaps.diff(cid, null, 12000, "")) {
+        .ok => |d| {
+            if (d.files.array.items.len == 0) {
+                writeOut(io, "No file changes since your last message.\n");
+                return;
+            }
+            const head = std.fmt.allocPrint(a, "Changes since your last message ({d} file{s}):\n", .{ d.files.array.items.len, if (d.files.array.items.len == 1) "" else "s" }) catch "Changes:\n";
+            writeOut(io, head);
+            for (d.files.array.items) |f| {
+                const st = tui_render.oneLine(a, JS.string(f, "status") orelse "?", 12) catch "?";
+                defer a.free(st);
+                const path = tui_render.oneLine(a, JS.string(f, "path") orelse "?", 240) catch "?";
+                defer a.free(path);
+                const line = std.fmt.allocPrint(a, "  {s} {s}\n", .{ st, path }) catch continue;
+                writeOut(io, line);
+            }
+            if (d.patch.len > 0) {
+                writeSanitized(io, a, true, d.patch, 12000);
+                if (d.patch[d.patch.len - 1] != '\n') writeOut(io, "\n");
+            }
+            if (d.cut) writeOut(io, "  (patch truncated)\n");
+        },
+        .err => |m| {
+            const msg = std.fmt.allocPrint(a, "diff: {s}\n", .{m}) catch return;
+            writeSanitized(io, a, false, msg, 2048);
+        },
+    }
+}
+
+fn undoFiles(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    var snaps = snapshotFor(ui);
+    switch (snaps.undo(true)) {
+        .ok => |res_opt| {
+            if (res_opt) |res| {
+                const msg = std.fmt.allocPrint(a, "Restored {d} file{s} to before your last message:\n", .{ res.changes.len, if (res.changes.len == 1) "" else "s" }) catch "Restored files:\n";
+                writeOut(io, msg);
+                printChanges(ui, res.changes);
+            } else writeOut(io, "No checkpoint to undo.\n");
+        },
+        .err => |m| {
+            const msg = std.fmt.allocPrint(a, "undo: {s}\n", .{m}) catch return;
+            writeSanitized(io, a, false, msg, 2048);
+        },
+    }
+}
+
+fn branchSession(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    const created = session.fork(io, a, ui.session_dir) catch |e| session.CreateResult{ .err = @errorName(e) };
+    switch (created) {
+        .ok => |new_dir| {
+            if (ui.reopen(new_dir)) {
+                const msg = std.fmt.allocPrint(a, "Branched to {s}\n", .{std.fs.path.basename(new_dir)}) catch return;
+                writeOut(io, msg);
+            }
+        },
+        .err => |m| {
+            const msg = std.fmt.allocPrint(a, "cannot branch: {s}\n", .{m}) catch return;
+            writeSanitized(io, a, false, msg, 2048);
+        },
+    }
+}
+
+fn handleLogin(ui: *UiCtx, rest: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const toks = splitArgs(a, rest) catch return;
+    var service: ?[]const u8 = null;
+    var key_env: ?[]const u8 = null;
+    var make_default = false;
+    var i: usize = 0;
+    while (i < toks.len) : (i += 1) {
+        const tok = toks[i];
+        if (std.mem.eql(u8, tok, "--key-env")) {
+            if (i + 1 < toks.len) {
+                i += 1;
+                key_env = toks[i];
+            }
+            continue;
+        }
+        if (std.mem.startsWith(u8, tok, "--key-env=")) {
+            key_env = tok["--key-env=".len..];
+            continue;
+        }
+        if (std.mem.eql(u8, tok, "--default")) {
+            make_default = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, tok, "-")) continue;
+        if (service == null) service = tok;
+    }
+    var label: []const u8 = "";
+    var service_spec: ?connections.Service = null;
+    if (key_env) |name| {
+        label = name;
+    } else if (service) |svc| {
+        if (!std.mem.eql(u8, svc, "chatgpt")) {
+            if (connections.service(svc)) |spec| {
+                service_spec = spec;
+                key_env = spec.api_key_env;
+                label = spec.label;
+            }
+        }
+    }
+    if (key_env) |name| {
+        const prompt = std.fmt.allocPrint(a, "API key for {s} (hidden): ", .{label}) catch "API key: ";
+        const secret_opt = tui_input.readSecret(io, a, prompt);
+        if (secret_opt) |secret_raw| {
+            const secret = std.mem.trim(u8, secret_raw, " \t\r\n");
+            if (secret.len == 0) {
+                printErrMsg(io, a, "No key given; nothing was saved.");
+                return;
+            }
+            const store = auth.Store.init(io, a) catch {
+                printErrMsg(io, a, "cannot open auth store");
+                return;
+            };
+            _ = store.setApiKey(name, secret) catch |e| {
+                const msg = std.fmt.allocPrint(a, "cannot save API key: {s}", .{@errorName(e)}) catch "cannot save API key";
+                printErrMsg(io, a, msg);
+                return;
+            };
+            const msg = std.fmt.allocPrint(a, "Saved {s} in {s} (mode 0600). It is used when {s} is not set in the environment.\n", .{ label, store.path, name }) catch "Saved API key.\n";
+            writeSanitized(io, a, true, msg, 2048);
+            if (make_default) {
+                if (service_spec) |spec| {
+                    JS.putStr(a, &ui.agent.cfg.v, "provider", spec.provider) catch {};
+                    JS.putStr(a, &ui.agent.cfg.v, "api_key_env", spec.api_key_env) catch {};
+                    if (spec.api_base.len > 0) JS.putStr(a, &ui.agent.cfg.v, "api_base", spec.api_base) catch {};
+                    if (spec.model.len > 0) JS.putStr(a, &ui.agent.cfg.v, "model", spec.model) catch {};
+                    writeOut(io, "Switched this session to that connection.\n");
+                }
+            }
+        } else printErrMsg(io, a, "No key given; nothing was saved.");
+        return;
+    }
+    // ChatGPT OAuth (and CLI-compatible flags) reuse the existing login flow.
+    _ = commands.runLogin(io, a, toks);
+}
+
+fn handleLogout(ui: *UiCtx, rest: []const u8) void {
+    const toks = splitArgs(ui.a, rest) catch return;
+    _ = commands.runLogout(ui.io, ui.a, toks);
+}
+
+fn raceReviewText(a: Allocator, rj: J, max_bytes: usize) ![]u8 {
+    var tmp = std.heap.ArenaAllocator.init(a);
+    defer tmp.deinit();
+    const t = tmp.allocator();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(t);
+    const append = struct {
+        fn f(list: *std.ArrayList(u8), aa: Allocator, limit: usize, s: []const u8) void {
+            if (list.items.len >= limit) return;
+            const room = limit - list.items.len;
+            list.appendSlice(aa, s[0..@min(room, s.len)]) catch {};
+        }
+    }.f;
+    const field = struct {
+        fn f(aa: Allocator, j: J, key: []const u8, cells: usize) []const u8 {
+            const s = JS.string(j, key) orelse "";
+            return tui_render.oneLine(aa, s, cells) catch "";
+        }
+    }.f;
+    const id = field(t, rj, "id", 80);
+    const status = field(t, rj, "status", 30);
+    const task = field(t, rj, "task", 300);
+    const winner = field(t, rj, "winner_label", 80);
+    const err_text = field(t, rj, "error", 240);
+    const apply_err = field(t, rj, "apply_error", 240);
+    append(&out, t, max_bytes, try std.fmt.allocPrint(t, "Race {s} [{s}]\n", .{ id, status }));
+    if (task.len > 0) append(&out, t, max_bytes, try std.fmt.allocPrint(t, "  task: {s}\n", .{task}));
+    if (winner.len > 0) append(&out, t, max_bytes, try std.fmt.allocPrint(t, "  winner: {s}\n", .{winner}));
+    if (err_text.len > 0) append(&out, t, max_bytes, try std.fmt.allocPrint(t, "  error: {s}\n", .{err_text}));
+    if (apply_err.len > 0) append(&out, t, max_bytes, try std.fmt.allocPrint(t, "  apply error: {s}\n", .{apply_err}));
+    if (JS.get(rj, "racers")) |racers| if (racers == .array) {
+        append(&out, t, max_bytes, "  racers:\n");
+        for (racers.array.items[0..@min(racers.array.items.len, 8)]) |rc| {
+            const label = field(t, rc, "label", 32);
+            const rstatus = field(t, rc, "status", 24);
+            const eligible = JS.truthy(JS.get(rc, "eligible") orelse .null);
+            const summary = field(t, rc, "summary", 160);
+            const patch = field(t, rc, "patch_path", 160);
+            var count: i64 = 0;
+            if (JS.get(rc, "changed_files")) |cf| {
+                if (cf == .array) count = @intCast(cf.array.items.len);
+            }
+            const score = JS.numberField(rc, "score");
+            if (score) |sc| {
+                append(&out, t, max_bytes, try std.fmt.allocPrint(t, "    {s} {s}{s} score={d:.2} files={d}\n", .{ label, rstatus, if (eligible) " eligible" else "", sc, count }));
+            } else {
+                append(&out, t, max_bytes, try std.fmt.allocPrint(t, "    {s} {s}{s} files={d}\n", .{ label, rstatus, if (eligible) " eligible" else "", count }));
+            }
+            if (summary.len > 0) append(&out, t, max_bytes, try std.fmt.allocPrint(t, "      {s}\n", .{summary}));
+            if (patch.len > 0) append(&out, t, max_bytes, try std.fmt.allocPrint(t, "      patch: {s}\n", .{patch}));
+        }
+    };
+    return a.dupe(u8, out.items);
+}
+
+fn printRaceOp(ui: *UiCtx, res: race_mod.OpResult) void {
+    switch (res) {
+        .ok => |v| {
+            const text = JS.unicode(ui.a, v) catch "{}";
+            writeSanitized(ui.io, ui.a, true, text, 65536);
+            writeOut(ui.io, "\n");
+        },
+        .err => |m| {
+            const msg = std.fmt.allocPrint(ui.a, "race: {s}\n", .{m}) catch return;
+            writeSanitized(ui.io, ui.a, false, msg, 2048);
+        },
+    }
+}
+
+fn raceActions(ui: *UiCtx, rj: J) void {
+    const status = JS.string(rj, "status") orelse "";
+    const id = JS.string(rj, "id") orelse return;
+    if (std.mem.eql(u8, status, "awaiting_apply")) {
+        const items = [_]tui_input.PickerItem{
+            .{ .label = "Keep race (do not apply)", .detail = "Nothing is written to the repository" },
+            .{ .label = "Apply winner (explicit confirmation)", .detail = "Writes the winner decision to the target repository" },
+        };
+        if (tui_input.pick(ui.io, ui.a, "Race is ready to apply. Apply the winner?", &items)) |idx| {
+            if (idx == 1) printRaceOp(ui, race_mod.apply(ui.io, ui.a, id, true));
+        }
+        return;
+    }
+    if (std.mem.eql(u8, status, "running") or std.mem.eql(u8, status, "created") or std.mem.eql(u8, status, "validating") or std.mem.eql(u8, status, "judging")) {
+        const items = [_]tui_input.PickerItem{
+            .{ .label = "Keep race running", .detail = "Leave it untouched" },
+            .{ .label = "Cancel race", .detail = "Stop execution and mark it canceled" },
+        };
+        if (tui_input.pick(ui.io, ui.a, "Cancel this race?", &items)) |idx| {
+            if (idx == 1) printRaceOp(ui, race_mod.cancel(ui.io, ui.a, id));
+        }
+    }
+}
+
+fn showRaceReview(ui: *UiCtx, id: []const u8) void {
+    switch (race_mod.status(ui.io, ui.a, id)) {
+        .ok => |rj| {
+            const review = raceReviewText(ui.a, rj, 8192) catch "Race review unavailable.\n";
+            writeOut(ui.io, review);
+            raceActions(ui, rj);
+        },
+        .err => |m| {
+            const msg = std.fmt.allocPrint(ui.a, "race: {s}\n", .{m}) catch return;
+            writeSanitized(ui.io, ui.a, false, msg, 2048);
+        },
+    }
+}
+
+fn pickRace(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    switch (race_mod.list(io, a)) {
+        .ok => |listj| {
+            if (listj != .array or listj.array.items.len == 0) {
+                writeOut(io, "No races yet. Start one with the `race` command.\n");
+                return;
+            }
+            var items: std.ArrayList(tui_input.PickerItem) = .empty;
+            defer items.deinit(a);
+            var ids: std.ArrayList([]const u8) = .empty;
+            defer ids.deinit(a);
+            const limit = @min(listj.array.items.len, 50);
+            for (listj.array.items[0..limit]) |r| {
+                const id = JS.string(r, "id") orelse continue;
+                const label = tui_render.oneLine(a, id, 48) catch id;
+                const status = JS.string(r, "status") orelse "?";
+                const task = tui_render.oneLine(a, JS.string(r, "task") orelse "", 64) catch "";
+                const detail = std.fmt.allocPrint(a, "{s} · {s}", .{ status, task }) catch status;
+                items.append(a, .{ .label = label, .detail = detail }) catch continue;
+                ids.append(a, id) catch continue;
+            }
+            if (items.items.len == 0) {
+                writeOut(io, "No races available.\n");
+                return;
+            }
+            const idx = tui_input.pick(io, a, "Races (experimental) — choose one to review", items.items) orelse return;
+            showRaceReview(ui, ids.items[idx]);
+        },
+        .err => |m| {
+            const msg = std.fmt.allocPrint(a, "race: {s}\n", .{m}) catch return;
+            writeSanitized(io, a, false, msg, 2048);
+        },
+    }
+}
+
+fn handleRace(ui: *UiCtx, rest_in: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const st = settings.loadSettings(io, a);
+    if (!features.enabledJ(st, .race)) {
+        writeOut(io, "race is experimental and disabled; enable race_enabled or TOKENCODE_RACE=1\n");
+        return;
+    }
+    const rest = std.mem.trim(u8, rest_in, " \t\r\n");
+    if (rest.len == 0) {
+        pickRace(ui);
+        return;
+    }
+    if (std.mem.eql(u8, rest, "list")) {
+        printRaceOp(ui, race_mod.list(io, a));
+        return;
+    }
+    if (std.mem.startsWith(u8, rest, "status ")) {
+        printRaceOp(ui, race_mod.status(io, a, std.mem.trim(u8, rest["status ".len..], " \t")));
+        return;
+    }
+    if (std.mem.startsWith(u8, rest, "review ")) {
+        showRaceReview(ui, std.mem.trim(u8, rest["review ".len..], " \t"));
+        return;
+    }
+    if (std.mem.startsWith(u8, rest, "cancel ")) {
+        printRaceOp(ui, race_mod.cancel(io, a, std.mem.trim(u8, rest["cancel ".len..], " \t")));
+        return;
+    }
+    if (std.mem.startsWith(u8, rest, "apply ")) {
+        var it = std.mem.tokenizeAny(u8, rest["apply ".len..], " \t");
+        const id = it.next() orelse "";
+        const confirm = it.next() orelse "";
+        if (!std.mem.eql(u8, confirm, "yes")) {
+            writeOut(io, "race apply needs explicit confirmation: /race apply ID yes\n");
+            return;
+        }
+        printRaceOp(ui, race_mod.apply(io, a, id, true));
+        return;
+    }
+    writeOut(io, "usage: /race [list|review ID|status ID|cancel ID|apply ID yes]\n");
+}
+
+const SlashOutcome = enum { handled, quit, not_command };
+
+fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
+    const io = ui.io;
+    const a = ui.a;
+    if (std.mem.eql(u8, trimmed, "/quit") or std.mem.eql(u8, trimmed, "/exit")) return .quit;
+    if (std.mem.eql(u8, trimmed, "/help")) {
+        for (tui_input.COMMANDS) |cmd| {
+            const line = std.fmt.allocPrint(a, "  {s:<14} {s}\n", .{ cmd.name, cmd.description }) catch continue;
+            writeOut(io, line);
+        }
+        writeOut(io, "Type a message and press Enter. / opens commands (Tab completes, ↑↓ selects, Esc closes).\n");
+        writeOut(io, "Keys: ↑/↓ history · Ctrl-R reverse search · bracketed paste · Ctrl-C clears/interrupts · Esc-Esc rewinds last turn.\n");
+        writeOut(io, "Images: paste a PNG/JPEG/GIF/WebP path or use /attach PATH (up to 8 per message).\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/status")) {
+        writeOut(io, ui.agent.statusLine());
+        writeOut(io, "\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/permissions")) {
+        const diag = permissions.diagnosticsJ(io, a, ui.agent.cfg.v, ui.agent.permission_agent_name, ui.agent.permission_extra);
+        const txt = JS.unicode(a, diag) catch "{}";
+        writeSanitizedLine(io, a, true, txt, 65536);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/session")) {
+        writeSanitizedLine(io, a, true, ui.session_dir, 2048);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/sessions")) {
+        pickSession(ui);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/model")) {
+        pickModel(ui);
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/model ")) {
+        const val = std.mem.trim(u8, trimmed["/model ".len..], " \t");
+        if (val.len == 0) {
+            pickModel(ui);
+        } else {
+            JS.putStr(a, &ui.agent.cfg.v, "model", val) catch {};
+            const msg = std.fmt.allocPrint(a, "model: {s}\n", .{val}) catch return .handled;
+            writeSanitized(io, a, true, msg, 1024);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/effort")) {
+        pickEffort(ui);
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/effort ")) {
+        const val = std.mem.trim(u8, trimmed["/effort ".len..], " \t");
+        if (val.len == 0) {
+            pickEffort(ui);
+        } else {
+            JS.putStr(a, &ui.agent.cfg.v, "reasoning_effort", val) catch {};
+            const msg = std.fmt.allocPrint(a, "effort: {s}\n", .{val}) catch return .handled;
+            writeSanitized(io, a, true, msg, 256);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/diff")) {
+        showDiff(ui);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/undo")) {
+        undoFiles(ui);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/branch")) {
+        branchSession(ui);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/attach")) {
+        if (ui.attachments.items.len == 0) {
+            writeOut(io, "usage: /attach PATH_OR_DATA_URL\n");
+        } else {
+            const msg = std.fmt.allocPrint(a, "Pending images for the next message ({d}):\n", .{ui.attachments.items.len}) catch return .handled;
+            writeOut(io, msg);
+            for (ui.attachments.items) |att| {
+                const safe = tui_render.oneLine(a, att.name, 80) catch null;
+                defer if (safe) |s| a.free(s);
+                const line = std.fmt.allocPrint(a, "  {s} ({d} bytes)\n", .{ safe orelse "image", att.size }) catch continue;
+                writeOut(io, line);
+            }
+        }
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/attach ")) {
+        const rest = std.mem.trim(u8, trimmed["/attach ".len..], " \t");
+        _ = reportAttachment(ui, attachPath(ui, rest));
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/compact")) {
+        const res = switch (ui.agent.compactContext(true)) {
+            .ok => |yes| if (yes) "compacted\n" else "nothing to compact or compaction disabled\n",
+            .stop => "compaction stopped\n",
+        };
+        writeOut(io, res);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/race")) {
+        handleRace(ui, "");
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/race ")) {
+        handleRace(ui, trimmed["/race ".len..]);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/login")) {
+        handleLogin(ui, "");
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/login ")) {
+        handleLogin(ui, trimmed["/login ".len..]);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/logout")) {
+        handleLogout(ui, "");
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/logout ")) {
+        handleLogout(ui, trimmed["/logout ".len..]);
+        return .handled;
+    }
+    return .not_command;
+}
+
+fn rewindLastTurn(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    const prev = ui.agent.rewindLastUser() orelse {
+        writeOut(io, "↺ nothing to rewind.\n");
+        return;
+    };
+    var snaps = snapshotFor(ui);
+    var restored: usize = 0;
+    var restore_err: ?[]const u8 = null;
+    switch (snaps.undo(true)) {
+        .ok => |res_opt| if (res_opt) |res| {
+            restored = res.changes.len;
+        },
+        .err => |m| restore_err = m,
+    }
+    if (restored > 0) {
+        const msg = std.fmt.allocPrint(a, "↺ rewound to before your last message; restored {d} file{s}.\n", .{ restored, if (restored == 1) "" else "s" }) catch "↺ rewound.\n";
+        writeOut(io, msg);
+    } else if (restore_err) |m| {
+        const msg = std.fmt.allocPrint(a, "↺ rewound the conversation (files not restored: {s}).\n", .{m}) catch "↺ rewound.\n";
+        writeSanitized(io, a, true, msg, 2048);
+    } else {
+        writeOut(io, "↺ rewound to before your last message.\n");
+    }
+    ui.prefill.* = prev;
 }
 
 pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
@@ -153,20 +1140,32 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         };
         fresh = true;
     }
-    const d = dir.?;
-    var agent = agent_mod.Agent.init(io, a, d) catch |e| {
-        Io.File.stderr().writeStreamingAll(io, std.fmt.allocPrint(a, "cannot open the session {s}: {s}\n", .{ d, @errorName(e) }) catch "") catch {};
+    const session_dir = dir.?;
+    var agent = initAgent(io, a, session_dir, cwd) catch |e| {
+        Io.File.stderr().writeStreamingAll(io, std.fmt.allocPrint(a, "cannot start the session {s}: {s}\n", .{ session_dir, @errorName(e) }) catch "") catch {};
         return 1;
     };
-    agent.log_to_stderr = false;
-    if (agent.start() == .err) {
-        Io.File.stderr().writeStreamingAll(io, "cannot start the session.\n") catch {};
-        return 1;
-    }
-    agent.hooks_obj = hooks.SessionHooks.attach(io, a, d, agent.cfg.text("workdir") orelse cwd);
-    var tctx = TuiCtx{ .io = io, .a = a, .out = undefined };
-    agent.setObserver(.{ .ctx = @ptrCast(&tctx), .cb = renderTui });
-    agent.approval_prompt = .{ .ctx = @ptrCast(&tctx), .ask = tuiAsk };
+    var tctx = TuiCtx.init(io, a);
+    defer tctx.deinit();
+    configureAgent(&agent, &tctx);
+
+    var history = tui_input.History.init(a);
+    defer history.deinit();
+    var attachments: std.ArrayList(Attachment) = .empty;
+    defer attachments.deinit(a);
+    var prefill: ?[]const u8 = null;
+    var ui = UiCtx{
+        .io = io,
+        .a = a,
+        .cwd = cwd,
+        .session_dir = session_dir,
+        .agent = &agent,
+        .tctx = &tctx,
+        .attachments = &attachments,
+        .history = &history,
+        .fresh = &fresh,
+        .prefill = &prefill,
+    };
 
     var first_message: ?[]const u8 = args.first;
     while (true) {
@@ -175,129 +1174,187 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             message = m;
             first_message = null;
         } else {
-            message = tui_input.readLine(io, a, "› ") orelse {
-                stdoutWrite(io, "\n");
-                return 0;
-            };
-            const trimmed = std.mem.trim(u8, message, " \t\r\n");
-            if (trimmed.len == 0) continue;
-            if (std.mem.eql(u8, trimmed, "/quit") or std.mem.eql(u8, trimmed, "/exit")) return 0;
-            if (std.mem.eql(u8, trimmed, "/help")) {
-                for (tui_input.COMMANDS) |cmd| {
-                    stdoutWrite(io, std.fmt.allocPrint(a, "  {s:<10} {s}\n", .{ cmd.name, cmd.description }) catch "");
-                }
-                stdoutWrite(io, "Type a message and press Enter to send it. Type / for the command menu; Tab completes, ↑↓ selects, Esc closes.\n");
-                continue;
-            }
-            if (std.mem.eql(u8, trimmed, "/status")) {
-                stdoutWrite(io, agent.statusLine());
-                stdoutWrite(io, "\n");
-                continue;
-            }
-            if (std.mem.eql(u8, trimmed, "/permissions")) {
-                const diag = permissions.diagnosticsJ(io, a, agent.cfg.v, agent.permission_agent_name, agent.permission_extra);
-                stdoutWrite(io, std.fmt.allocPrint(a, "{s}\n", .{JS.unicode(a, diag) catch "{}"}) catch "");
-                continue;
-            }
-            if (std.mem.eql(u8, trimmed, "/session")) {
-                stdoutWrite(io, std.fmt.allocPrint(a, "{s}\n", .{d}) catch "");
-                continue;
-            }
-            if (std.mem.startsWith(u8, trimmed, "/model ")) {
-                JS.putStr(a, &agent.cfg.v, "model", std.mem.trim(u8, trimmed[7..], " \t")) catch {};
-                stdoutWrite(io, std.fmt.allocPrint(a, "model: {s}\n", .{agent.cfg.model()}) catch "");
-                continue;
-            }
-            if (std.mem.startsWith(u8, trimmed, "/effort ")) {
-                JS.putStr(a, &agent.cfg.v, "reasoning_effort", std.mem.trim(u8, trimmed[8..], " \t")) catch {};
-                stdoutWrite(io, std.fmt.allocPrint(a, "effort: {s}\n", .{agent.cfg.textOr(a, "reasoning_effort", "None") catch "None"}) catch "");
-                continue;
-            }
-            if (std.mem.startsWith(u8, trimmed, "/race")) {
-                const st = settings.loadSettings(io, a);
-                if (!features.enabledJ(st, .race)) {
-                    stdoutWrite(io, "race is experimental and disabled; enable race_enabled or TOKENCODE_RACE=1\n");
+            const prompt = if (attachments.items.len == 0)
+                "› "
+            else
+                std.fmt.allocPrint(a, "› [{d} image{s}] ", .{ attachments.items.len, if (attachments.items.len == 1) "" else "s" }) catch "› ";
+            const initial = prefill orelse "";
+            prefill = null;
+            switch (tui_input.readLineEvent(io, a, prompt, &history, true, initial)) {
+                .eof => {
+                    writeOut(io, "\n");
+                    return 0;
+                },
+                .rewind => {
+                    rewindLastTurn(&ui);
                     continue;
-                }
-                const rest = std.mem.trim(u8, trimmed["/race".len..], " \t");
-                if (rest.len == 0 or std.mem.eql(u8, rest, "list")) {
-                    switch (race_mod.list(io, a)) {
-                        .ok => |v| stdoutWrite(io, std.fmt.allocPrint(a, "{s}\n", .{JS.unicode(a, v) catch "[]"}) catch ""),
-                        .err => |m| stdoutWrite(io, std.fmt.allocPrint(a, "race: {s}\n", .{m}) catch ""),
-                    }
-                    continue;
-                }
-                if (std.mem.startsWith(u8, rest, "status ")) {
-                    switch (race_mod.status(io, a, std.mem.trim(u8, rest["status ".len..], " \t"))) {
-                        .ok => |v| stdoutWrite(io, std.fmt.allocPrint(a, "{s}\n", .{JS.unicode(a, v) catch "{}"}) catch ""),
-                        .err => |m| stdoutWrite(io, std.fmt.allocPrint(a, "race: {s}\n", .{m}) catch ""),
-                    }
-                    continue;
-                }
-                if (std.mem.startsWith(u8, rest, "cancel ")) {
-                    switch (race_mod.cancel(io, a, std.mem.trim(u8, rest["cancel ".len..], " \t"))) {
-                        .ok => |v| stdoutWrite(io, std.fmt.allocPrint(a, "race: {s}\n", .{JS.string(v, "status") orelse "canceled"}) catch ""),
-                        .err => |m| stdoutWrite(io, std.fmt.allocPrint(a, "race: {s}\n", .{m}) catch ""),
-                    }
-                    continue;
-                }
-                if (std.mem.startsWith(u8, rest, "apply ")) {
-                    var it = std.mem.tokenizeAny(u8, rest["apply ".len..], " \t");
-                    const id = it.next() orelse "";
-                    const confirm = it.next() orelse "";
-                    if (!std.mem.eql(u8, confirm, "yes")) {
-                        stdoutWrite(io, "race apply needs explicit confirmation: /race apply ID yes\n");
-                        continue;
-                    }
-                    switch (race_mod.apply(io, a, id, true)) {
-                        .ok => |v| stdoutWrite(io, std.fmt.allocPrint(a, "race applied: {s}\n", .{JS.unicode(a, v) catch "{}"}) catch ""),
-                        .err => |m| stdoutWrite(io, std.fmt.allocPrint(a, "race: {s}\n", .{m}) catch ""),
-                    }
-                    continue;
-                }
-                stdoutWrite(io, "usage: /race [list|status ID|cancel ID|apply ID yes]\n");
-                continue;
+                },
+                .line => |m| message = m,
             }
-            if (std.mem.eql(u8, trimmed, "/compact")) {
-                const res = switch (agent.compactContext(true)) {
-                    .ok => |yes| if (yes) "compacted\n" else "nothing to compact or compaction disabled\n",
-                    .stop => "compaction stopped\n",
-                };
-                stdoutWrite(io, res);
-                continue;
-            }
-            message = message;
         }
+        const trimmed = std.mem.trim(u8, message, " \t\r\n");
+        if (trimmed.len == 0 and attachments.items.len == 0) continue;
+
+        if (trimmed.len > 0 and trimmed[0] == '/') {
+            switch (handleSlash(&ui, trimmed)) {
+                .quit => return 0,
+                .handled => continue,
+                .not_command => {},
+            }
+        }
+
+        if (trimmed.len > 0 and maybeAutoAttach(&ui, trimmed)) continue;
+
+        var final_message = message;
         if (fresh) {
             const trusted = (settings.trust(io, a, cwd) orelse false) == true;
             const block = session.contextBlock(io, a, cwd, trusted) catch "";
-            message = std.fmt.allocPrint(a, "{s}{s}", .{ block, std.mem.trim(u8, message, " \t\r\n") }) catch message;
+            final_message = std.fmt.allocPrint(a, "{s}{s}", .{ block, trimmed }) catch message;
             fresh = false;
         }
-        tctx.streamed_any = false;
-        const res = agent.submit(message);
+
+        const parts = attachmentParts(&ui, a) catch &.{};
+        var snaps = snapshotFor(&ui);
+        const label = snapshotLabel(a, trimmed);
+        const commit_id = snaps.checkpoint(label);
+        tctx.beginTurn();
+        const res = agent.submitParts(final_message, parts);
+        tctx.flushAll();
+        if (commit_id) |cid| {
+            switch (snaps.commit("after")) {
+                .ok => |end_id| snaps.finish(cid, end_id),
+                .err => {},
+            }
+        }
+        attachments.clearRetainingCapacity();
         switch (res) {
             .ok => |o| {
                 const done = std.mem.eql(u8, o.status, "replied") or std.mem.eql(u8, o.status, "done");
                 if (!done) {
-                    stdoutWrite(io, std.fmt.allocPrint(a, "\n[{s}] {s}\n", .{ o.status, o.summary }) catch "");
+                    writeOut(io, "\n[");
+                    writeSanitized(io, a, true, o.status, 128);
+                    writeOut(io, "] ");
+                    writeSanitizedLine(io, a, true, o.summary, 8192);
                 } else if (!tctx.streamed_any) {
-                    stdoutWrite(io, std.fmt.allocPrint(a, "{s}\n", .{o.summary}) catch "");
+                    const md = tui_render.renderMarkdown(a, o.summary, 65536) catch null;
+                    defer if (md) |m| a.free(m);
+                    if (md) |m| {
+                        writeOut(io, m);
+                        if (m.len == 0 or m[m.len - 1] != '\n') writeOut(io, "\n");
+                    } else {
+                        writeSanitized(io, a, true, o.summary, 65536);
+                        writeOut(io, "\n");
+                    }
                 }
             },
             .stop => |st| switch (st) {
                 .cancelled => {
-                    stdoutWrite(io, "\n[interrupted]\n");
+                    writeOut(io, "\n[interrupted]\n");
                     agent.interrupted();
                 },
                 .model => |err| {
                     const msg = agent.failureText(err);
-                    Io.File.stderr().writeStreamingAll(io, std.fmt.allocPrint(a, "{s}\n", .{msg}) catch "") catch {};
+                    writeSanitizedLine(io, a, false, msg, 8192);
                 },
                 .need_login => |m| {
-                    Io.File.stderr().writeStreamingAll(io, std.fmt.allocPrint(a, "{s}\n", .{m}) catch "") catch {};
+                    writeSanitizedLine(io, a, false, m, 8192);
+                    writeOut(io, "Use /login in this session (or run `tokencode login`).\n");
                 },
             },
         }
     }
+}
+
+// ---- tests -------------------------------------------------------------------------------------------------- //
+
+const testing = std.testing;
+
+test "image magic detection and bounded attachment building" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = "/tmp/tokencode-tui-att-test";
+    defer fsutil.removeTree(io, root);
+    fsutil.makePath(io, root);
+    const png = "\x89PNG\r\n\x1a\n" ++ "test-png-body";
+    try testing.expectEqualStrings("image/png", detectImageMime(png).?);
+    try testing.expectEqualStrings("image/jpeg", detectImageMime("\xff\xd8\xff\xe0").?);
+    try testing.expectEqualStrings("image/gif", detectImageMime("GIF89a").?);
+    try testing.expectEqualStrings("image/webp", detectImageMime("RIFFxxxxWEBP").?);
+    try testing.expect(detectImageMime("not an image") == null);
+
+    const built = buildAttachment(io, a, 1024, root, png, "shots/测试 \x1b[31m.png");
+    switch (built) {
+        .ok => |att| {
+            try testing.expectEqualStrings("image/png", att.mime);
+            try testing.expect(std.mem.startsWith(u8, att.data_url, "data:image/png;base64,"));
+            try testing.expect(att.size == png.len);
+            const saved = fsutil.readFile(io, a, att.saved_path, 1024).?;
+            try testing.expectEqualStrings(png, saved);
+            try testing.expect(std.mem.indexOf(u8, att.saved_path, "shots") == null);
+        },
+        .err => return error.TestUnexpectedResult,
+    }
+    switch (buildAttachment(io, a, 4, root, png, "small.png")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try testing.expect(std.mem.indexOf(u8, m, "too large") != null),
+    }
+    switch (buildAttachment(io, a, 1024, root, "plain text", "x.png")) {
+        .ok => return error.TestUnexpectedResult,
+        .err => |m| try testing.expect(std.mem.indexOf(u8, m, "unsupported image format") != null),
+    }
+}
+
+test "race review is bounded and strips terminal escapes from untrusted fields" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const rj = try JS.parse(a,
+        \\{"id":"race-1","status":"awaiting_apply","task":"fix \u001b[31mbug\u001b[0m","winner_label":"A",
+        \\ "error":null,"apply_error":null,
+        \\ "racers":[{"label":"A","status":"completed","eligible":true,"score":1.5,"summary":"ok \u001b[2Jdone","changed_files":["a","b"]},
+        \\           {"label":"B","status":"failed","eligible":false,"score":0.1,"summary":"bad","changed_files":[]}]}
+    );
+    const text = try raceReviewText(a, rj, 4096);
+    try testing.expect(std.mem.indexOf(u8, text, "race-1") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "winner: A") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "score=1.50 files=2") != null);
+    try testing.expect(std.mem.indexOfScalar(u8, text, 0x1b) == null);
+    try testing.expect(std.mem.indexOf(u8, text, "fix") != null);
+}
+
+test "snapshot labels are single-line sanitized prefixes" {
+    const io = testing.io;
+    _ = io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const label = snapshotLabel(a, "\x1b[31mfirst line\x1b[0m\nsecond line");
+    try testing.expectEqualStrings("first line", label);
+}
+
+test "canonical attachment parts convert to provider-specific image formats" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const data_url = "data:image/png;base64,iVBORw0KGgo=";
+    var image = JS.obj();
+    try JS.putStr(a, &image, "type", "input_image");
+    try JS.putStr(a, &image, "image_url", data_url);
+    var text = JS.obj();
+    try JS.putStr(a, &text, "type", "input_text");
+    try JS.putStr(a, &text, "text", "look");
+    const parts = [_]J{ image, text };
+
+    const intr = try providers.user(a, .responses, &parts);
+    try testing.expect(std.mem.indexOf(u8, JS.compact(a, intr) catch "", "\"input_image\"") != null);
+    const anth = try providers.user(a, .anthropic, &parts);
+    const anth_s = JS.compact(a, anth) catch "";
+    try testing.expect(std.mem.indexOf(u8, anth_s, "\"type\":\"image\"") != null);
+    try testing.expect(std.mem.indexOf(u8, anth_s, "\"media_type\":\"image/png\"") != null);
+    try testing.expect(std.mem.indexOf(u8, anth_s, "\"data\":\"iVBORw0KGgo=\"") != null);
+    const chat = try providers.user(a, .chat, &parts);
+    const chat_s = JS.compact(a, chat) catch "";
+    try testing.expect(std.mem.indexOf(u8, chat_s, "\"image_url\":{\"url\":\"data:image/png;base64,") != null);
 }

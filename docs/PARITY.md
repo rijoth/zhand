@@ -51,7 +51,7 @@ in this session.
 | Headless `--json` schema 1 | Done | Conformance JSON schema/event/result assertions |
 | Runtime container mode | Done | Implemented with crash recording; not separately automated |
 | Account/sessions/trace/stats/skills subcommands | Done | Manual smoke for sessions/export/trace/stats/skills; parser tables shared |
-| Inline TUI | Partial | Functional inline streaming loop with tool cards, slash basics, queue/stop support, and gated `/race` list/status/cancel/apply; raw-mode line input with a filtered `/` command drop-down (↑↓/Ctrl-P/Ctrl-N select, Tab completes, Enter accepts/runs, Esc dismisses) and UTF-8 cursor editing on a TTY (non-TTY fallback preserved); unit tests in `src/tui_input.zig` and PTY coverage in `tests/conformance.zig`; editor history/Ctrl-R, CJK cell-width layout, pickers, bracketed paste and full renderer parity not ported |
+| Inline TUI | Done (core) | Phase 10D parity: raw-mode editor with bounded history (↑↓/Ctrl-P/Ctrl-N), incremental Ctrl-R search, UTF-8/cell-width CJK layout, horizontal scrolling, bracketed paste with bounded normalization; safe streaming Markdown renderer + folded/sanitized tool previews (`src/tui_render.zig`); session/model/effort pickers; PNG/JPEG/GIF/WebP path/data-URL attachments bounded by `image_max_bytes` (max 8, provider-specific conversion via `providers.user`, 0600 session copies); `/diff`, `/undo`, Esc-Esc conversation+file rewind, `/branch`, hidden-key `/login`/`/logout` plus ChatGPT OAuth delegation, and `/race` picker/review with explicit non-default apply. Existing filtered `/` menu and inline streaming/Ctrl-C behavior retained; unit + PTY tests in `src/tui_input.zig`, `src/tui_render.zig`, `src/tui.zig`, `tests/conformance.zig` (full-screen/canvas layout remains out of scope). |
 | Web server auth/security/static/CSP | Done | `tests/web.zig` auth matrix, cookies/bearer/Host/Origin/Content-Type/CSP, traversal tests |
 | Web sessions/messages/SSE/title/flags/config/delete/export/context | Done (core) | Live manual flow + web tests; turn worker via `_turn` process; advanced suggestion/rewind preview reduced |
 | Web workbench files/search/git/terminal | Partial | File CRUD/search, Git status/diff/stage/commit/push, PTY terminals tested; many advanced panels reduced |
@@ -85,9 +85,9 @@ are off.
 
 - Web UI advanced panel parity leans on the original embedded JS; endpoints not listed above return minimal JSON and may
   show empty states.
-- TUI is intentionally minimal compared with `Orig/src/tui`: raw-mode editing and the filtered `/` command menu with
-  Tab completion are present, but there is no history/Ctrl-R, cell-width editor layout, picker UI, or Markdown preview;
-  slash coverage beyond help/status/model/effort/permissions/session/compact/race/quit remains partial.
+- The TUI remains an inline streaming terminal loop rather than porting `Orig/src/tui`'s full-screen canvas/widget
+  hierarchy. Phase 10D editor, rendering, picker, attachment, snapshot/rewind/branch, auth, and race-review parity is
+  implemented; lesser original visual panels/keybindings outside Phase 10D remain unported.
 - Live network/API providers and real OAuth were not exercised here (no credentials); protocols are covered by fakes,
   unit tests, and stream fixtures.
 - OS sandbox enforcement is implemented only for Linux Landlock/seccomp; macOS Seatbelt is deferred and unsupported
