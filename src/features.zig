@@ -17,6 +17,7 @@ pub const Feature = enum {
     sdk_rpc,
     workflows,
     webhooks,
+    parallel_read,
 
     pub fn envName(self: Feature) []const u8 {
         return switch (self) {
@@ -30,6 +31,7 @@ pub const Feature = enum {
             .sdk_rpc => "TOKENCODE_SDK_RPC",
             .workflows => "TOKENCODE_WORKFLOWS",
             .webhooks => "TOKENCODE_WEBHOOKS",
+            .parallel_read => "TOKENCODE_PARALLEL_READ",
         };
     }
 
@@ -45,11 +47,12 @@ pub const Feature = enum {
             .sdk_rpc => "sdk_rpc",
             .workflows => "workflows_enabled",
             .webhooks => "webhooks_enabled",
+            .parallel_read => "parallel_read",
         };
     }
 };
 
-pub const ALL = [_]Feature{ .extended_tools, .mcp_tools, .network_tools, .agents, .race, .api_v1, .a2a, .sdk_rpc, .workflows, .webhooks };
+pub const ALL = [_]Feature{ .extended_tools, .mcp_tools, .network_tools, .agents, .race, .api_v1, .a2a, .sdk_rpc, .workflows, .webhooks, .parallel_read };
 
 fn envOn(name: []const u8) bool {
     const v = env.get(name) orelse return false;

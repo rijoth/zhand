@@ -3,6 +3,7 @@
 pub const json = @import("json.zig");
 pub const env = @import("env.zig");
 pub const core = @import("core.zig");
+pub const scheduler = @import("scheduler.zig");
 pub const fsutil = @import("fsutil.zig");
 pub const config = @import("config.zig");
 pub const pricing = @import("pricing.zig");
@@ -57,6 +58,7 @@ test {
     _ = @import("tests.zig");
     _ = json;
     _ = core;
+    _ = scheduler;
     _ = config;
     _ = pricing;
     _ = compaction;

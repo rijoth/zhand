@@ -45,6 +45,13 @@ pub const McpTool = struct {
 
 const BUILTINS = [_][]const u8{ "read", "write", "edit", "ls", "glob", "grep", "git_status", "git_diff", "git_commit" };
 
+/// Pure read-only built-ins eligible for opt-in parallel execution inside one model turn.
+/// Writes, `git_commit`, bash/process tools, MCP calls and approvals remain serialized barriers.
+pub fn isParallelRead(name: []const u8) bool {
+    return std.mem.eql(u8, name, "read") or std.mem.eql(u8, name, "ls") or std.mem.eql(u8, name, "glob") or
+        std.mem.eql(u8, name, "grep") or std.mem.eql(u8, name, "git_status") or std.mem.eql(u8, name, "git_diff");
+}
+
 pub fn isBuiltin(name: []const u8) bool {
     for (BUILTINS) |n| if (std.mem.eql(u8, n, name)) return true;
     return false;
@@ -947,4 +954,13 @@ test "typed read write edit ls glob grep and escape rejection" {
     try JS.putStr(a, &esc, "path", "../escape.txt");
     try JS.putStr(a, &esc, "content", "nope");
     try std.testing.expect(execute(ctx, "write", esc).is_error);
+}
+
+test "parallel_read set contains only pure read builtins" {
+    for ([_][]const u8{ "read", "ls", "glob", "grep", "git_status", "git_diff" }) |name| {
+        try std.testing.expect(isParallelRead(name));
+    }
+    for ([_][]const u8{ "write", "edit", "git_commit", "bash", "spawn_agent", "mcp__s__read", "" }) |name| {
+        try std.testing.expect(!isParallelRead(name));
+    }
 }

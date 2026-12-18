@@ -112,13 +112,14 @@ Enable with trusted config keys in `$FREEHAND_HOME/config.json` or environment v
 |---|---|---|
 | Permission policy + approvals | trusted `permissions` config (global settings and/or session config; `approval_timeout_s`, default 60s) | Layered policy (`default`, `tools`, `mcp.<server>/tools`, per-agent `agents.<name>` overrides) with monotone intersection and deny > ask > allow precedence; child/racer definitions intersect allowlists and read-only restrictions. `ask` creates a short-lived, SHA-256 call-bound approval record under `$FREEHAND_HOME/approvals`; resolved via TUI prompt, `tokencode approvals`, legacy `/api/approvals`, API v1 `/api/v1/approvals`, web approval dialog, or SDK notifications. No rules = legacy allow compatibility. See schema/tests in `src/permissions.zig`, `tests/extensions.zig`. |
 | Typed tools (`read`, `write`, `edit`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_commit`) | `extended_tools` / `TOKENCODE_EXTENDED_TOOLS` | Normal model tool pipeline with workspace-root confinement, bounded reads/searches, SHA-256 preconditions, hardened Git. |
+| Opt-in parallel read tools | `parallel_read` / `TOKENCODE_PARALLEL_READ` (`parallel_read_limit`, `max_tools_per_turn`) | Consecutive allowed pure reads (`read`, `ls`, `glob`, `grep`, `git_status`, `git_diff`) execute with bounded concurrency and call-order result commit; writes, bash/processes, MCP calls and approvals remain serialized barriers. Default off. |
 | First-class MCP tools | `mcp_tools` / `TOKENCODE_MCP_TOOLS` | Configured MCP servers appear as `mcp__<server>__<tool>` schemas and run through the normal tool pipeline; CLI/daemon unchanged. |
-| Bounded multi-agent runtime | `agents_enabled` / `TOKENCODE_AGENTS` | Trusted definitions (`agent_definitions` settings), isolated workspaces/write leases, hierarchical budgets, bounded mailboxes, cancellation cascade, sidecar recovery; optional `allow_spawn_agent` model tool. |
-| Git-worktree race engine | `race_enabled` / `TOKENCODE_RACE` | `tokencode race start ...`, TUI `/race`, API v1; isolated worktrees, objective checks, blind judging, explicit `race apply ID --yes` with rollback safeguards; no auto-apply. |
+| Bounded multi-agent runtime | `agents_enabled` / `TOKENCODE_AGENTS` | Trusted definitions (`agent_definitions` settings), isolated workspaces/write leases, hierarchical budgets, bounded mailboxes, cancellation cascade, sidecar recovery; bounded concurrent worker slots (`max_active`, provider/tool limits, reserved interactive capacity, root fairness); optional `allow_spawn_agent` model tool. |
+| Git-worktree race engine | `race_enabled` / `TOKENCODE_RACE` | `tokencode race start ...`, TUI `/race`, API v1; isolated worktrees, bounded concurrent racers/validation checks (`racer_concurrency`, `validation_concurrency`), objective checks, blind judging, explicit `race apply ID --yes` with rollback safeguards; no auto-apply. |
 | OS sandbox adapter | `sandbox_profile` (`legacy_compat`, `workspace_write`, `read_only`, `strict`) | Linux Landlock filesystem rules + TCP/socket denial + rlimits through `_sandbox_exec`, fail-closed; default remains explicitly unsandboxed `legacy_compat`. |
 | HTTP API v1 + resumable SSE | `--api-v1` or `api_v1` / `TOKENCODE_API_V1` | Envelope `{ok,result|error}`; sessions/messages with idempotency keys, SSE cursor/resync, agents/race/workflows/RPC routes, health/capabilities/sandbox. |
 | A2A adapter | `--a2a` or `a2a_enabled` / `TOKENCODE_A2A` | Agent Card at `/.well-known/agent-card.json`; JSON-RPC `/a2a`: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`; local web-token tenant boundary. |
-| Zig SDK / stdio JSON-RPC / C ABI | `sdk` / `_jsonrpc` command; Zig module `tokencode` | `src/sdk.zig`; optional C static/shared libraries and header installed under `zig-out/lib/libtokencode.{a,so}` / `zig-out/include/tokencode.h`. |
+| Zig SDK / stdio JSON-RPC / C ABI | `sdk` / `_jsonrpc` command; Zig module `tokencode` | `src/sdk.zig`; concurrent bounded stdio request handling with backpressure, `notifications/cancelled`/`$/cancelRequest`, graceful shutdown drain/cancel; optional C static/shared libraries and header installed under `zig-out/lib/libtokencode.{a,so}` / `zig-out/include/tokencode.h`. |
 | Workflows + signed webhooks | `workflows_enabled` / `TOKENCODE_WORKFLOWS`; `--webhooks` or `webhooks_enabled` / `TOKENCODE_WEBHOOKS` | Versioned trusted JSON workflows (agent, parallel, branch, retry, caps, journal, resume); generic team webhook adapter with HMAC-SHA256, timestamp window, replay protection, and rate limiting (`webhook_secret` / `TOKENCODE_WEBHOOK_SECRET`). |
 
 See `docs/PARITY.md` for evidence and exact limitations.
@@ -130,8 +131,9 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
 - Conditional Phase 10A network tools (`websearch`/`webfetch`) are deferred (no network-tool policy approved).
 - macOS Seatbelt sandbox adapter is deferred; Linux Landlock/seccomp is the implemented adapter and required sandboxed
   profiles fail closed elsewhere.
-- Full parallel tool-call execution and parallel model scheduling are not implemented (tools are sequential and logical
-  agents use a bounded sequential scheduler).
+- Unbounded/cross-process parallel model scheduling is not implemented. In-process agent, race, validation and SDK
+  stdio execution is bounded by scheduler limits; opt-in `parallel_read` parallelizes only pure read-only typed tools
+  while writes, bash/processes, MCP calls and approvals remain serialized barriers. The workflow runner stays sequential.
 - Vendor-specific team/chat adapters are deferred; the generic signed webhook adapter and workflow engine are provided.
 - Full-screen inline TUI with editor history, Ctrl-R, CJK cell layout, pickers, image paste, Markdown rendering in the
   terminal, and the full original slash-command surface. The current terminal front-end has raw-mode line editing and a
@@ -167,7 +169,7 @@ src/connections.zig              service presets and connection profiles
 src/hooks.zig, shellenv.zig      lifecycle hooks, subprocess env policy
 src/process.zig                  polling wait/timeout/process-group cleanup
 src/cli.zig, commands.zig, tui.zig, runargs.zig, suggestions.zig, cliargs.zig
-src/features.zig, permissions.zig, tools.zig, sandbox.zig, gitutil.zig, agents.zig, race.zig, workflow.zig, sdk.zig, a2a.zig, adapters.zig, cmd_ext.zig, c_api.zig
+src/features.zig, scheduler.zig, permissions.zig, tools.zig, sandbox.zig, gitutil.zig, agents.zig, race.zig, workflow.zig, sdk.zig, a2a.zig, adapters.zig, cmd_ext.zig, c_api.zig
 src/web.zig, workbench.zig, terminals.zig, snapshots.zig, web_assets.zig, src/web/*
 include/tokencode.h                optional C ABI header
 tests/integration.zig, tests/conformance.zig, tests/web.zig, tests/extensions.zig

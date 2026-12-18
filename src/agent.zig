@@ -27,6 +27,7 @@ const features = @import("features.zig");
 const settings_mod = @import("settings.zig");
 const sandbox = @import("sandbox.zig");
 const permissions = @import("permissions.zig");
+const scheduler = @import("scheduler.zig");
 
 pub const VERSION = "0.1.1";
 const RETRY_DELAY_S: f64 = 0.2;
@@ -180,6 +181,9 @@ pub const Agent = struct {
     permission_agent_name: []const u8 = "default",
     permission_extra: permissions.Policy = .{},
     approval_prompt: ?permissions.Prompt = null,
+    tool_gate_ctx: ?*anyopaque = null,
+    tool_gate_acquire: ?*const fn (ctx: *anyopaque) bool = null,
+    tool_gate_release: ?*const fn (ctx: *anyopaque) void = null,
 
     pub fn init(io: Io, a: Allocator, root: []const u8) !Agent {
         const log_dir = try std.fs.path.join(a, &.{ root, "log" });
@@ -1793,6 +1797,170 @@ pub const Agent = struct {
 
     pub const TurnResult = union(enum) { ok: Outcome, stop: Stop };
 
+    const ParallelPlan = struct {
+        call: providers.ToolCall,
+        name: []const u8,
+        args: J,
+        idx: usize,
+    };
+
+    const ParallelTask = struct {
+        name: []const u8,
+        args: J,
+        root: []const u8,
+        read_only: bool,
+        out_dir: []const u8,
+        settings_j: ?J,
+        gate_ctx: ?*anyopaque,
+        gate_acquire: ?*const fn (ctx: *anyopaque) bool,
+        gate_release: ?*const fn (ctx: *anyopaque) void,
+    };
+
+    const ParallelOutcome = struct {
+        text: []const u8 = "",
+        arena: ?*std.heap.ArenaAllocator = null,
+        canceled: bool = false,
+        permit_refused: bool = false,
+    };
+
+    const ParallelCtx = struct {
+        io: Io,
+
+        fn run(self: *const ParallelCtx, task: ParallelTask) ParallelOutcome {
+            if (core.requested()) return .{ .canceled = true };
+            if (task.gate_acquire) |acquire| {
+                if (!acquire(task.gate_ctx.?)) return .{ .permit_refused = true };
+            }
+            defer if (task.gate_release) |release| release(task.gate_ctx.?);
+            const arena = std.heap.c_allocator.create(std.heap.ArenaAllocator) catch return .{};
+            arena.* = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            const tctx = tools_mod.Context{
+                .io = self.io,
+                .a = arena.allocator(),
+                .root = task.root,
+                .read_only = task.read_only,
+                .settings_j = task.settings_j,
+                .out_dir = task.out_dir,
+            };
+            const res = tools_mod.execute(tctx, task.name, task.args);
+            return .{ .text = res.text, .arena = arena };
+        }
+    };
+
+    fn maxToolsPerTurn(self: *Agent) usize {
+        const n: i64 = if (self.cfg.number("max_tools_per_turn")) |v| @intFromFloat(v) else 64;
+        return @intCast(std.math.clamp(n, 1, 256));
+    }
+
+    fn parallelReadLimit(self: *Agent) usize {
+        const n: i64 = if (self.cfg.number("parallel_read_limit")) |v| @intFromFloat(v) else 4;
+        return @intCast(std.math.clamp(n, 1, 8));
+    }
+
+    fn parallelReadCallEligible(self: *Agent, call: providers.ToolCall) bool {
+        if (!features.enabledConfig(self.cfg, .parallel_read) or !features.enabledConfig(self.cfg, .extended_tools)) return false;
+        const name = call.nameStr();
+        if (!tools_mod.isParallelRead(name) or call.invalid != null) return false;
+        if (!self.toolNameAllowed(name)) return false;
+        // Only explicitly allowed private reads enter a parallel batch. `ask`/`deny` calls
+        // stay in the serial path, preserving approvals as serialized barriers.
+        const eff = permissions.loadEffective(self.io, self.a, self.cfg.v, self.permission_agent_name, self.permission_extra);
+        return eff.policy.evaluate(self.a, name) == .allow;
+    }
+
+    const ParallelBatchResult = union(enum) { none, stop: Stop, next: usize };
+
+    fn runParallelBatch(self: *Agent, calls: []const providers.ToolCall, start_idx: usize, turn_limit: usize) ParallelBatchResult {
+        var plans: std.ArrayList(ParallelPlan) = .empty;
+        defer plans.deinit(self.a);
+        var idx = start_idx;
+        while (idx < calls.len and idx < turn_limit) : (idx += 1) {
+            const call = calls[idx];
+            if (!self.parallelReadCallEligible(call)) break;
+            const name = call.nameStr();
+            const raw_args = if (call.arguments.len == 0) "{}" else call.arguments;
+            const parsed = JS.parseMaybe(self.a, raw_args) orelse break;
+            if (parsed != .object) break;
+            if (tools_mod.validateArgs(self.a, name, parsed) catch return .none) |_| break;
+            // Preparation/journaling stays in model call order before any worker starts.
+            self.metaAddInt("tool_calls", 1) catch {};
+            var tcf = JS.obj();
+            JS.put(self.a, &tcf, "tool", call.name) catch {};
+            JS.putStr(self.a, &tcf, "args", JS.unicode(self.a, parsed) catch "") catch {};
+            self.journal("tool_call", tcf);
+            var sf = JS.obj();
+            JS.putStr(self.a, &sf, "name", name) catch {};
+            JS.put(self.a, &sf, "args", parsed) catch {};
+            JS.putNull(self.a, &sf, "output") catch {};
+            self.observe("tool_start", sf);
+            plans.append(self.a, .{ .call = call, .name = name, .args = parsed, .idx = idx }) catch break;
+        }
+        if (plans.items.len == 0) return .none;
+        const workdir = self.cfg.textOr(self.a, "workdir", "/tmp") catch "/tmp";
+        const settings_j: ?J = if (self.mcpEnabled()) settings_mod.loadSettings(self.io, self.a) else null;
+        const tasks = self.a.alloc(ParallelTask, plans.items.len) catch return .{ .stop = .cancelled };
+        defer self.a.free(tasks);
+        for (plans.items, 0..) |plan, i| {
+            tasks[i] = .{
+                .name = plan.name,
+                .args = plan.args,
+                .root = workdir,
+                .read_only = self.cfg.flag("workspace_read_only", false),
+                .out_dir = self.out_dir,
+                .settings_j = settings_j,
+                .gate_ctx = self.tool_gate_ctx,
+                .gate_acquire = self.tool_gate_acquire,
+                .gate_release = self.tool_gate_release,
+            };
+        }
+        const outcomes = self.a.alloc(ParallelOutcome, tasks.len) catch return .{ .stop = .cancelled };
+        defer self.a.free(outcomes);
+        for (outcomes) |*o| o.* = .{};
+        const pctx = ParallelCtx{ .io = self.io };
+        if (!scheduler.concurrentMap(self.io, self.a, ParallelTask, ParallelOutcome, tasks, outcomes, self.parallelReadLimit(), &pctx, ParallelCtx.run)) {
+            for (outcomes) |*o| o.* = .{ .permit_refused = true };
+        }
+        var committed: usize = 0;
+        defer for (outcomes[committed..]) |o| {
+            if (o.arena) |ar| {
+                ar.deinit();
+                std.heap.c_allocator.destroy(ar);
+            }
+        };
+        for (plans.items, outcomes) |plan, outcome| {
+            committed += 1;
+            if (outcome.canceled or core.requested()) {
+                if (outcome.arena) |ar| {
+                    ar.deinit();
+                    std.heap.c_allocator.destroy(ar);
+                }
+                return .{ .stop = .cancelled };
+            }
+            const raw_text: []const u8 = if (outcome.permit_refused)
+                "tool call was not run: global tool concurrency limit or cancellation"
+            else if (outcome.text.len > 0)
+                outcome.text
+            else
+                "tool returned no output";
+            // Results live in the per-call worker arena; copy into the agent's allocator before
+            // releasing it so transcript/observation JSON remains valid.
+            const text: []const u8 = self.a.dupe(u8, raw_text) catch "tool result could not be copied";
+            if (outcome.arena) |ar| {
+                ar.deinit();
+                std.heap.c_allocator.destroy(ar);
+            }
+            if (providers.toolResult(self.a, self.provider, plan.call.call_id, text)) |item| {
+                self.items.array.append(item) catch {};
+            } else |_| {}
+            var te = JS.obj();
+            JS.putStr(self.a, &te, "name", plan.name) catch {};
+            JS.put(self.a, &te, "args", plan.args) catch {};
+            JS.putStr(self.a, &te, "result", text) catch {};
+            self.observe("tool_end", te);
+        }
+        return .{ .next = idx };
+    }
+
     pub fn runTurn(self: *Agent, interactive: bool) TurnResult {
         var empty_replies: u32 = 0;
         var reminder: ?progress.Reminder = if (JS.get(self.cfg.v, "progress_updates")) |v| (if (v == .bool and v.bool) progress.Reminder.init() else null) else null;
@@ -1923,8 +2091,24 @@ pub const Agent = struct {
                 self.journal("input_transformations", tf);
             };
             const calls = digest.calls.len;
-            for (digest.calls, 0..) |call, idx| {
+            const turn_tool_limit = self.maxToolsPerTurn();
+            var call_idx: usize = 0;
+            while (call_idx < digest.calls.len) {
+                const call = digest.calls[call_idx];
                 if (core.requested()) return .{ .stop = .cancelled };
+                if (self.parallelReadCallEligible(call)) {
+                    switch (self.runParallelBatch(digest.calls, call_idx, turn_tool_limit)) {
+                        .none => {},
+                        .stop => |st| return .{ .stop = st },
+                        .next => |next_idx| {
+                            if (next_idx > call_idx) {
+                                call_idx = next_idx;
+                                continue;
+                            }
+                        },
+                    }
+                }
+                const idx = call_idx;
                 const k = idx + 1;
                 const name = call.nameStr();
                 const raw_args = if (call.arguments.len == 0) "{}" else call.arguments;
@@ -1952,6 +2136,9 @@ pub const Agent = struct {
                 JS.put(self.a, &sf, "args", args) catch {};
                 JS.put(self.a, &sf, "output", if (output_path) |p| JS.str(p) else .null) catch {};
                 self.observe("tool_start", sf);
+                if (result_opt == null and idx >= turn_tool_limit) {
+                    result_opt = std.fmt.allocPrint(self.a, "tool call skipped: per-turn tool limit ({d}) reached", .{turn_tool_limit}) catch "tool call skipped: per-turn tool limit reached";
+                }
                 if (result_opt == null and !self.toolNameAllowed(name)) {
                     result_opt = std.fmt.allocPrint(self.a, "{s}: this tool is not permitted by the agent policy", .{name}) catch "tool not permitted";
                 }
@@ -2010,12 +2197,15 @@ pub const Agent = struct {
                     }
                 }
                 const result = result_opt orelse "";
-                self.items.array.append(providers.toolResult(self.a, self.provider, call.call_id, result) catch continue) catch {};
+                if (providers.toolResult(self.a, self.provider, call.call_id, result)) |item| {
+                    self.items.array.append(item) catch {};
+                } else |_| {}
                 var te = JS.obj();
                 JS.putStr(self.a, &te, "name", name) catch {};
                 JS.put(self.a, &te, "args", args) catch {};
                 JS.putStr(self.a, &te, "result", result) catch {};
                 self.observe("tool_end", te);
+                call_idx += 1;
             }
             self.loadTranscriptIfEdited("mid-turn");
             self.flushNotes();
@@ -2075,4 +2265,129 @@ pub fn commas(a: Allocator, n: i64) ![]u8 {
         try out.append(a, c);
     }
     return out.toOwnedSlice(a);
+}
+
+test "parallel_read batches pure reads with bounded concurrency, ordered commit and serial barriers" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = "/tmp/tokencode-agent-parallel-root";
+    const home = "/tmp/tokencode-agent-parallel-home";
+    fsutil.removeTree(io, root);
+    fsutil.removeTree(io, home);
+    fsutil.makePath(io, root);
+    fsutil.makePath(io, home);
+    defer fsutil.removeTree(io, root);
+    defer fsutil.removeTree(io, home);
+    env.test_home_override = home;
+    defer env.test_home_override = null;
+    fsutil.writeFile(io, a, std.fs.path.join(a, &.{ root, "a.txt" }) catch "", "alpha needle\n", null) catch {};
+    fsutil.writeFile(io, a, std.fs.path.join(a, &.{ root, "b.txt" }) catch "", "bravo needle\n", null) catch {};
+    fsutil.writeFile(io, a, std.fs.path.join(a, &.{ root, "c.txt" }) catch "", "charlie\n", null) catch {};
+
+    var ag = try Agent.init(io, a, root);
+    ag.cfg.set("workdir", JS.str(root)) catch {};
+    ag.cfg.set("extended_tools", JS.boolean(true)) catch {};
+    ag.cfg.set("parallel_read_limit", JS.int(2)) catch {};
+
+    const Gate = struct {
+        io: Io,
+        mutex: Io.Mutex = .init,
+        active: usize = 0,
+        max_active: usize = 0,
+        total: usize = 0,
+        fn acquire(ctx: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lockUncancelable(self.io);
+            self.active += 1;
+            self.total += 1;
+            if (self.active > self.max_active) self.max_active = self.active;
+            self.mutex.unlock(self.io);
+            self.io.sleep(.fromMilliseconds(15), .awake) catch {};
+            return true;
+        }
+        fn release(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.mutex.lockUncancelable(self.io);
+            if (self.active > 0) self.active -= 1;
+            self.mutex.unlock(self.io);
+        }
+    };
+    var gate = Gate{ .io = io };
+    ag.tool_gate_ctx = @ptrCast(&gate);
+    ag.tool_gate_acquire = Gate.acquire;
+    ag.tool_gate_release = Gate.release;
+
+    const read = struct {
+        fn call(alloc: Allocator, id: []const u8, path: []const u8) providers.ToolCall {
+            const args = std.fmt.allocPrint(alloc, "{{\"path\":\"{s}\"}}", .{path}) catch "{}";
+            return .{ .call_id = JS.str(id), .name = JS.str("read"), .arguments = args };
+        }
+    }.call;
+    const calls = [_]providers.ToolCall{
+        read(a, "c1", "a.txt"),
+        read(a, "c2", "b.txt"),
+        .{ .call_id = JS.str("c3"), .name = JS.str("ls"), .arguments = "{}" },
+        .{ .call_id = JS.str("c4"), .name = JS.str("grep"), .arguments = "{\"pattern\":\"needle\"}" },
+        .{ .call_id = JS.str("w1"), .name = JS.str("write"), .arguments = "{\"path\":\"d.txt\",\"content\":\"written\"}" },
+        read(a, "c5", "c.txt"),
+        .{ .call_id = JS.str("bad"), .name = JS.str("read"), .arguments = "{\"path\":5}" },
+    };
+
+    // Feature is opt-in: default config must not parallelize.
+    try std.testing.expect(!ag.parallelReadCallEligible(calls[0]));
+    ag.cfg.set("parallel_read", JS.boolean(true)) catch {};
+    try std.testing.expect(ag.parallelReadCallEligible(calls[0]));
+    try std.testing.expect(!ag.parallelReadCallEligible(calls[4])); // write stays serial
+    try std.testing.expect(!tools_mod.isParallelRead("bash"));
+    try std.testing.expect(!tools_mod.isParallelRead("git_commit"));
+    try std.testing.expect(tools_mod.isParallelRead("git_diff"));
+
+    // Four consecutive pure reads run concurrently (bounded by parallel_read_limit=2) and commit
+    // in call order; the write at index 4 is a serialized barrier and is not started.
+    const first = ag.runParallelBatch(&calls, 0, 64);
+    try std.testing.expect(first == .next and first.next == 4);
+    try std.testing.expectEqual(@as(usize, 4), gate.total);
+    try std.testing.expectEqual(@as(usize, 2), gate.max_active);
+    try std.testing.expectEqual(@as(usize, 4), ag.items.array.items.len);
+    const expect_ids = [_][]const u8{ "c1", "c2", "c3", "c4" };
+    for (expect_ids, 0..) |cid, i| {
+        try std.testing.expectEqualStrings(cid, JS.string(ag.items.array.items[i], "call_id").?);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, JS.string(ag.items.array.items[0], "output").?, "alpha needle") != null);
+    try std.testing.expect(std.mem.indexOf(u8, JS.string(ag.items.array.items[1], "output").?, "bravo needle") != null);
+    try std.testing.expect(!fsutil.exists(io, std.fs.path.join(a, &.{ root, "d.txt" }) catch ""));
+
+    // Starting on the write barrier performs no parallel batch; the read after it can batch alone.
+    const barrier = ag.runParallelBatch(&calls, 4, 64);
+    try std.testing.expect(barrier == .none);
+    try std.testing.expectEqual(@as(usize, 4), gate.total);
+    const after_barrier = ag.runParallelBatch(&calls, 5, 64);
+    try std.testing.expect(after_barrier == .next and after_barrier.next == 6);
+    try std.testing.expectEqual(@as(usize, 5), ag.items.array.items.len);
+    const invalid = ag.runParallelBatch(&calls, 6, 64);
+    try std.testing.expect(invalid == .none);
+    try std.testing.expectEqual(@as(usize, 5), gate.total);
+
+    // Per-turn tool limit caps batch admission.
+    ag.cfg.set("max_tools_per_turn", JS.int(2)) catch {};
+    try std.testing.expectEqual(@as(usize, 2), ag.maxToolsPerTurn());
+    // Remove the four already committed items so commit count is easy to inspect.
+    ag.items.array.clearRetainingCapacity();
+    const limited = ag.runParallelBatch(&calls, 0, ag.maxToolsPerTurn());
+    try std.testing.expect(limited == .next and limited.next == 2);
+    try std.testing.expectEqual(@as(usize, 2), ag.items.array.items.len);
+    try std.testing.expectEqualStrings("c1", JS.string(ag.items.array.items[0], "call_id").?);
+    try std.testing.expectEqualStrings("c2", JS.string(ag.items.array.items[1], "call_id").?);
+
+    // Ask/deny permissions are not parallelized: approvals remain serialized barriers.
+    var perm = JS.obj();
+    var tools = JS.obj();
+    JS.putStr(a, &tools, "read", "ask") catch {};
+    JS.put(a, &perm, "tools", tools) catch {};
+    ag.cfg.set("permissions", perm) catch {};
+    try std.testing.expect(!ag.parallelReadCallEligible(calls[0]));
+    const asked = ag.runParallelBatch(&calls, 0, 64);
+    try std.testing.expect(asked == .none);
 }

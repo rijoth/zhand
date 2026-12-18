@@ -9,9 +9,18 @@ pub const version = "0.1.1";
 // ---- cancellation ------------------------------------------------------------------------------------------- //
 
 pub var cancel_requested = std.atomic.Value(bool).init(false);
+/// Optional per-thread request cancellation token set by concurrent transports (SDK JSON-RPC).
+/// The process-wide flag above still cancels everything (SIGINT / TUI stop).
+pub threadlocal var request_cancel: ?*std.atomic.Value(bool) = null;
 
 pub fn requested() bool {
-    return cancel_requested.load(.acquire);
+    if (cancel_requested.load(.acquire)) return true;
+    if (request_cancel) |token| return token.load(.acquire);
+    return false;
+}
+
+pub fn setRequestCancel(token: ?*std.atomic.Value(bool)) void {
+    request_cancel = token;
 }
 
 pub fn request() void {

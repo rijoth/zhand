@@ -18,6 +18,7 @@ const agent_mod = @import("agent.zig");
 const providers = @import("providers.zig");
 const tools_mod = @import("tools.zig");
 const compaction = @import("compaction.zig");
+const scheduler = @import("scheduler.zig");
 
 pub const MAX_RACERS: usize = 8;
 pub const MIN_RACERS: usize = 2;
@@ -44,6 +45,10 @@ pub const Request = struct {
     judge_budget: agents.Budget = .{ .tokens = 20_000, .cost_usd = 0.25, .turns = 1, .tools = 0 },
     total_budget: ?agents.Budget = null,
     keep_worktrees: bool = false,
+    /// Concurrent racer executions for this race (0 = auto min(racer_count, 4); capped at MAX_RACERS).
+    racer_concurrency: usize = 0,
+    /// Concurrent validation checks for this race (1..8).
+    validation_concurrency: usize = 4,
 };
 
 pub const Status = enum {
@@ -169,6 +174,16 @@ pub fn parseRequestJ(a: Allocator, v: J) union(enum) { ok: Request, err: []const
     if (JS.get(v, "judge_budget")) |b| req.judge_budget = parseBudget(b, req.judge_budget);
     if (JS.get(v, "total_budget")) |b| req.total_budget = parseBudget(b, .{});
     if (JS.get(v, "keep_worktrees")) |k| req.keep_worktrees = JS.truthy(k);
+    if (JS.get(v, "racer_concurrency")) |x| {
+        const n = JS.intOf(x);
+        if (n < 1 or n > MAX_RACERS) return .{ .err = "racer_concurrency must be between 1 and 8" };
+        req.racer_concurrency = @intCast(n);
+    }
+    if (JS.get(v, "validation_concurrency")) |x| {
+        const n = JS.intOf(x);
+        if (n < 1 or n > MAX_RACERS) return .{ .err = "validation_concurrency must be between 1 and 8" };
+        req.validation_concurrency = @intCast(n);
+    }
     if (JS.get(v, "validation")) |vv| {
         if (vv != .array) return .{ .err = "validation must be an array" };
         var checks: std.ArrayList(Check) = .empty;
@@ -209,6 +224,8 @@ fn budgetAdd(a: agents.Budget, b: agents.Budget) agents.Budget {
 fn validRequest(req: *const Request) ?[]const u8 {
     if (std.mem.trim(u8, req.task, " \t\r\n").len == 0 or req.task.len > 200_000) return "task must be between 1 and 200000 characters";
     if (req.racer_count < MIN_RACERS or req.racer_count > MAX_RACERS) return "racer_count must be between 2 and 8";
+    if (req.racer_concurrency > req.racer_count or req.racer_concurrency > MAX_RACERS) return "racer_concurrency must be between 1 and racer_count";
+    if (req.validation_concurrency < 1 or req.validation_concurrency > MAX_RACERS) return "validation_concurrency must be between 1 and 8";
     if (!validBudget(req.racer_budget)) return "invalid racer budget";
     if (!validBudget(req.judge_budget)) return "invalid judge budget";
     if (req.validation.len > 64) return "too many validation checks";
@@ -562,27 +579,102 @@ fn unfreezeJson(io: Io, a: Allocator, r: *Race, req: *const Request, backend: Ba
     return true;
 }
 
+const CheckJob = struct {
+    rc_index: usize,
+    check: usize,
+    worktree: []const u8,
+    out_dir: []const u8,
+    run_name: []const u8,
+    command: []const u8,
+    timeout_s: f64,
+};
+
+const CheckJobCtx = struct {
+    io: Io,
+    a: Allocator,
+    cancel_path: []const u8,
+
+    fn run(self: *const CheckJobCtx, job: CheckJob) CheckOutcome {
+        if (core.requested() or fsutil.exists(self.io, self.cancel_path)) {
+            return .{ .passed = false, .exit_code = -1, .output = "canceled before validation check" };
+        }
+        return runCheck(self.io, self.a, job.worktree, job.out_dir, job.run_name, job.command, job.timeout_s);
+    }
+};
+
 fn validateRacers(io: Io, a: Allocator, r: *Race, req: *const Request) bool {
-    for (r.racers) |*rc| {
-        if (cancelRequested(io, a, r)) return false;
+    if (req.validation.len == 0) {
+        for (r.racers) |*rc| {
+            if (rc.status != .completed or rc.freeze_error != null) {
+                rc.eligible = false;
+                continue;
+            }
+            rc.validations = &.{};
+            rc.eligible = true;
+        }
+        return true;
+    }
+    // Workers may allocate concurrently; give them a serialized allocator. Results stay valid
+    // in the coordinator arena until the race record is persisted below.
+    const locked = scheduler.createLockedAllocator(io, a, a) orelse return false;
+    const safe = locked.allocator();
+    var jobs: std.ArrayList(CheckJob) = .empty;
+    for (r.racers, 0..) |*rc, ri| {
+        if (rc.status != .completed or rc.freeze_error != null) {
+            rc.eligible = false;
+            continue;
+        }
+        for (req.validation, 0..) |c, ci| {
+            const out_dir = std.fs.path.join(safe, &.{ r.dir, "artifacts", "validation", std.fmt.allocPrint(safe, "racer-{d}", .{ri}) catch "racer" }) catch r.dir;
+            const run_name = std.fmt.allocPrint(safe, "{d}-{s}", .{ ci, c.name }) catch c.name;
+            jobs.append(safe, .{
+                .rc_index = ri,
+                .check = ci,
+                .worktree = rc.worktree,
+                .out_dir = out_dir,
+                .run_name = run_name,
+                .command = c.command,
+                .timeout_s = c.timeout_s,
+            }) catch return false;
+        }
+    }
+    if (jobs.items.len == 0) return true;
+    const results = safe.alloc(CheckOutcome, jobs.items.len) catch return false;
+    for (results) |*x| x.* = .{ .passed = false };
+    const cancel_path = std.fs.path.join(safe, &.{ r.dir, "cancel.flag" }) catch "";
+    const ctx = CheckJobCtx{ .io = io, .a = safe, .cancel_path = cancel_path };
+    if (!scheduler.concurrentMap(io, a, CheckJob, CheckOutcome, jobs.items, results, req.validation_concurrency, &ctx, CheckJobCtx.run)) return false;
+    // Commit validation arrays in deterministic racer/check order.
+    for (r.racers, 0..) |*rc, ri| {
         if (rc.status != .completed or rc.freeze_error != null) {
             rc.eligible = false;
             continue;
         }
         var vals: std.ArrayList(ValidationResult) = .empty;
         var all_required = true;
-        for (req.validation) |c| {
-            if (cancelRequested(io, a, r)) return false;
-            const out = runCheck(io, a, rc.worktree, std.fs.path.join(a, &.{ r.dir, "artifacts", "validation" }) catch r.dir, c.name, c.command, c.timeout_s);
-            vals.append(a, .{ .name = c.name, .required = c.required, .passed = out.passed, .exit_code = out.exit_code, .timed_out = out.timed_out, .duration_s = out.duration_s, .output_preview = out.output, .output_path = out.output_path }) catch {};
+        var job_i: usize = 0;
+        for (jobs.items, 0..) |job, ji| {
+            if (job.rc_index != ri) continue;
+            job_i = ji;
+            const out = results[job_i];
+            const c = req.validation[job.check];
+            vals.append(a, .{
+                .name = a.dupe(u8, c.name) catch c.name,
+                .required = c.required,
+                .passed = out.passed,
+                .exit_code = out.exit_code,
+                .timed_out = out.timed_out,
+                .duration_s = out.duration_s,
+                .output_preview = a.dupe(u8, out.output) catch out.output,
+                .output_path = a.dupe(u8, out.output_path) catch out.output_path,
+            }) catch {};
             if (c.required and !out.passed) all_required = false;
         }
         rc.validations = vals.toOwnedSlice(a) catch &.{};
         rc.eligible = all_required;
     }
-    return true;
+    return !cancelRequested(io, a, r);
 }
-
 fn fieldForLabel(r: *Race, label: []const u8) ?*Racer {
     for (r.racers) |*rc| if (std.mem.eql(u8, rc.label, label)) return rc;
     return null;
@@ -623,6 +715,16 @@ fn buildPacket(a: Allocator, r: *Race, req: *const Request) J {
 }
 
 var global_io: Io = undefined;
+var global_io_ready: bool = false;
+var global_io_mutex: Io.Mutex = .init;
+fn ensureGlobalIo(io: Io) void {
+    global_io_mutex.lockUncancelable(io);
+    if (!global_io_ready) {
+        global_io = io;
+        global_io_ready = true;
+    }
+    global_io_mutex.unlock(io);
+}
 fn ioGlobal() Io {
     return global_io;
 }
@@ -708,8 +810,30 @@ fn selectWinner(a: Allocator, r: *Race, jr: JudgeResult) void {
     r.status = .awaiting_apply;
 }
 
+const RacerJob = struct {
+    req: *const Request,
+    race_id: []const u8,
+    race_dir: []const u8,
+    index: usize,
+    worktree: []const u8,
+    budget: agents.Budget,
+};
+
+const RacerJobCtx = struct {
+    backend: Backend,
+    io: Io,
+    cancel_path: []const u8,
+
+    fn run(self: *const RacerJobCtx, job: RacerJob) RacerRunResult {
+        if (core.requested() or fsutil.exists(self.io, self.cancel_path)) {
+            return .{ .outcome = .canceled, .summary = "canceled before racer execution" };
+        }
+        return self.backend.run_racer(self.backend.ctx, job.req, job.race_id, job.race_dir, job.index, job.worktree, job.budget);
+    }
+};
+
 pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
-    global_io = io;
+    ensureGlobalIo(io);
     if (validRequest(&req)) |m| return .{ .err = a.dupe(u8, m) catch m };
     if (!fsutil.exists(io, req.repo) or !fsutil.isDir(io, req.repo)) return .{ .err = "target repository does not exist" };
     const root = gitutil.repoRoot(io, a, req.repo) orelse return .{ .err = "target is not a Git repository" };
@@ -723,8 +847,10 @@ pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
         break :blk scaled;
     };
     if (total_req.tokens < req.racer_budget.tokens * @as(i64, @intCast(req.racer_count)) or total_req.cost_usd + 1e-9 < req.racer_budget.cost_usd * @as(f64, @floatFromInt(req.racer_count))) return .{ .err = "total budget is smaller than reserved racer budgets" };
-    var target_lock = lockTarget(io, a, canon_root, false) orelse return .{ .err = "another race or apply holds the target repository lock" };
-    defer target_lock.release();
+    // Serialize only worktree setup/cleanup. Racers and validation runs execute outside the
+    // target lock so multiple races can run concurrently against one repository.
+    var target_lock: ?fsutil.FileLock = lockTarget(io, a, canon_root, true) orelse return .{ .err = "another race or apply holds the target repository lock" };
+    defer if (target_lock) |*lk| lk.release();
     const race_id = std.fmt.allocPrint(a, "race-{s}", .{core.randomHex(io, a, 6) catch "000000"}) catch return .{ .err = "out of memory" };
     const race_dir = std.fs.path.join(a, &.{ racesRoot(io, a), race_id }) catch return .{ .err = "out of memory" };
     fsutil.makePath(io, race_dir);
@@ -765,32 +891,53 @@ pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
     }
     r.status = .running;
     save(io, a, r);
-    for (r.racers) |*rc| {
-        if (cancelRequested(io, a, r)) {
+    if (target_lock) |*lk| lk.release();
+    target_lock = null;
+    if (cancelRequested(io, a, r)) {
+        r.status = .canceled;
+        r.error_text = "canceled before racer execution completed";
+    } else {
+        // Bounded concurrent racers for this race. Worker tasks only call the backend; race
+        // records/artifacts are committed by this coordinator in deterministic racer order.
+        var jobs = a.alloc(RacerJob, r.racers.len) catch return .{ .err = "out of memory" };
+        var results = a.alloc(RacerRunResult, r.racers.len) catch return .{ .err = "out of memory" };
+        for (r.racers, 0..) |*rc, i| {
+            rc.status = .running;
+            jobs[i] = .{ .req = &req, .race_id = race_id, .race_dir = race_dir, .index = rc.index, .worktree = rc.worktree, .budget = req.racer_budget };
+            results[i] = .{ .outcome = .canceled, .summary = "racer did not run" };
+        }
+        save(io, a, r);
+        const cancel_path = std.fs.path.join(a, &.{ race_dir, "cancel.flag" }) catch "";
+        const rctx = RacerJobCtx{ .backend = backend, .io = io, .cancel_path = cancel_path };
+        const racer_conc = if (req.racer_concurrency == 0) @min(req.racer_count, 4) else req.racer_concurrency;
+        if (!scheduler.concurrentMap(io, a, RacerJob, RacerRunResult, jobs, results, racer_conc, &rctx, RacerJobCtx.run)) {
+            r.status = .failed;
+            r.error_text = "could not schedule racer worker tasks";
+        }
+        for (r.racers, 0..) |*rc, i| {
+            const run = results[i];
+            rc.status = switch (run.outcome) {
+                .completed => .completed,
+                .failed => .failed,
+                .canceled => .canceled,
+            };
+            rc.summary = a.dupe(u8, providers.utf8Take(run.summary, 6000)) catch "";
+            if (run.error_text) |e| rc.error_text = a.dupe(u8, providers.utf8Take(e, 3000)) catch e;
+            const ru = agents.Budget{ .tokens = run.usage.tokens, .cost_usd = run.usage.cost_usd, .turns = run.usage.turns, .tools = run.usage.tools };
+            rc.usage = ru;
+            // Strict per-racer ledger: over-budget work is preserved as evidence but ineligible.
+            if (ru.tokens > req.racer_budget.tokens or ru.turns > req.racer_budget.turns or ru.tools > req.racer_budget.tools or ru.cost_usd > req.racer_budget.cost_usd + 1e-9) {
+                rc.status = .over_budget;
+                rc.error_text = "racer exceeded its reserved budget";
+            }
+            r.spent = budgetAdd(r.spent, ru);
+            save(io, a, r);
+            raceEvent(io, a, race_dir, "racer_finished", racerToJ(a, rc));
+        }
+        if (r.status == .running and cancelRequested(io, a, r)) {
             r.status = .canceled;
             r.error_text = "canceled before racer execution completed";
-            break;
         }
-        rc.status = .running;
-        save(io, a, r);
-        const run = backend.run_racer(backend.ctx, &req, race_id, race_dir, rc.index, rc.worktree, req.racer_budget);
-        rc.status = switch (run.outcome) {
-            .completed => .completed,
-            .failed => .failed,
-            .canceled => .canceled,
-        };
-        rc.summary = a.dupe(u8, providers.utf8Take(run.summary, 6000)) catch "";
-        if (run.error_text) |e| rc.error_text = a.dupe(u8, providers.utf8Take(e, 3000)) catch e;
-        const ru = agents.Budget{ .tokens = run.usage.tokens, .cost_usd = run.usage.cost_usd, .turns = run.usage.turns, .tools = run.usage.tools };
-        rc.usage = ru;
-        // Strict per-racer ledger: over-budget work is preserved as evidence but ineligible.
-        if (ru.tokens > req.racer_budget.tokens or ru.turns > req.racer_budget.turns or ru.tools > req.racer_budget.tools or ru.cost_usd > req.racer_budget.cost_usd + 1e-9) {
-            rc.status = .over_budget;
-            rc.error_text = "racer exceeded its reserved budget";
-        }
-        r.spent = budgetAdd(r.spent, ru);
-        save(io, a, r);
-        raceEvent(io, a, race_dir, "racer_finished", racerToJ(a, rc));
     }
     if (r.status == .running) {
         // Freeze results before validation.
@@ -857,7 +1004,18 @@ pub fn start(io: Io, a: Allocator, req: Request, backend: Backend) StartResult {
     }
     if (r.status == .canceled) raceEvent(io, a, race_dir, "race_canceled", JS.obj());
     if (r.status == .awaiting_apply) raceEvent(io, a, race_dir, "race_ready", r.decision orelse JS.obj());
-    if (!req.keep_worktrees) cleanupWorktrees(io, a, r);
+    if (!req.keep_worktrees) {
+        target_lock = lockTarget(io, a, canon_root, true);
+        if (target_lock != null) {
+            cleanupWorktrees(io, a, r);
+            target_lock.?.release();
+            target_lock = null;
+        } else {
+            for (r.racers) |*rc| {
+                if (!rc.worktree_cleaned) rc.cleanup_error = "could not acquire target lock for worktree cleanup";
+            }
+        }
+    }
     save(io, a, r);
     return .{ .ok = race_id };
 }
@@ -1247,9 +1405,12 @@ fn realJudge(ctx: *anyopaque, req: *const Request, race_id: []const u8, race_dir
 
 pub fn realBackend(io: Io, a: Allocator, settings_j: ?J) Backend {
     const st = settings_j orelse JS.obj();
-    const reg = agents.DefinitionRegistry.load(a, st) catch agents.DefinitionRegistry.builtin(a) catch DefinitionRegistryFallback();
-    const rc = a.create(RealCtx) catch return undefined;
-    rc.* = .{ .io = io, .a = a, .registry = reg, .settings_j = st };
+    // Concurrent racers/validations allocate through the backend; serialize the caller's arena.
+    const locked = scheduler.createLockedAllocator(io, a, a) orelse return undefined;
+    const safe = locked.allocator();
+    const reg = agents.DefinitionRegistry.load(safe, st) catch agents.DefinitionRegistry.builtin(safe) catch DefinitionRegistryFallback();
+    const rc = safe.create(RealCtx) catch return undefined;
+    rc.* = .{ .io = io, .a = safe, .registry = reg, .settings_j = st };
     return .{ .ctx = @ptrCast(rc), .run_racer = realRunRacer, .judge = realJudge };
 }
 
@@ -1264,6 +1425,9 @@ const FakeRaceCtx = struct {
     write_winner_only: bool = false,
     judge_mode: enum { score_b, tie, abstain, malformed } = .score_b,
     runs: usize = 0,
+    active: std.atomic.Value(usize) = .init(0),
+    max_active: std.atomic.Value(usize) = .init(0),
+    delay_ms: u64 = 0,
 };
 
 fn fakeRunRacer(ctx: *anyopaque, req: *const Request, race_id: []const u8, race_dir: []const u8, index: usize, worktree: []const u8, budget: agents.Budget) RacerRunResult {
@@ -1272,8 +1436,14 @@ fn fakeRunRacer(ctx: *anyopaque, req: *const Request, race_id: []const u8, race_
     _ = race_dir;
     _ = budget;
     const fc: *FakeRaceCtx = @ptrCast(@alignCast(ctx));
-    fc.runs += 1;
     const io = global_io;
+    const active = fc.active.fetchAdd(1, .monotonic) + 1;
+    defer _ = fc.active.fetchSub(1, .monotonic);
+    var cur = fc.max_active.load(.monotonic);
+    while (active > cur) {
+        if (fc.max_active.cmpxchgWeak(cur, active, .monotonic, .monotonic)) |old| cur = old else break;
+    }
+    if (fc.delay_ms > 0) io.sleep(.fromMilliseconds(@intCast(fc.delay_ms)), .awake) catch {};
     if (index == 0) {
         // Racer 0 fails validation if task mentions fail0.
     }
@@ -1451,4 +1621,132 @@ test "race malformed/tied judge returns needs_human and cancellation is terminal
         .err => return error.TestUnexpectedResult,
     };
     try std.testing.expectEqualStrings("interrupted", JS.string(st2, "status").?);
+}
+
+test "race concurrent racers, validation checks and shared-repo lock stress" {
+    const io = std.testing.io;
+    env.test_home_override = "/tmp/tokencode-race-conc-home";
+    defer env.test_home_override = null;
+    fsutil.removeTree(io, "/tmp/tokencode-race-conc-home");
+    defer fsutil.removeTree(io, "/tmp/tokencode-race-conc-home");
+
+    // Bounded racer concurrency: 4 racers with cap 2.
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repo = "/tmp/tokencode-race-conc-repo";
+    fsutil.removeTree(io, repo);
+    defer fsutil.removeTree(io, repo);
+    try std.testing.expect(initGitRepo(io, a, repo));
+    var fc = FakeRaceCtx{ .delay_ms = 15 };
+    const backend = Backend{ .ctx = @ptrCast(&fc), .run_racer = fakeRunRacer, .judge = fakeJudge };
+    const rid = switch (start(io, a, .{ .task = "cap", .repo = repo, .racer_count = 4, .racer_concurrency = 2 }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 2), fc.max_active.load(.acquire));
+    const st = switch (status(io, a, rid)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("awaiting_apply", JS.string(st, "status").?);
+
+    // Concurrent validation checks bounded by validation_concurrency (2 racers x 2 checks).
+    const events = "/tmp/tokencode-race-conc-events.txt";
+    fsutil.removeFile(io, events);
+    defer fsutil.removeFile(io, events);
+    const cmd = try std.fmt.allocPrint(a, "printf 'S\\n' >> {s}; sleep 0.06; printf 'E\\n' >> {s}", .{ events, events });
+    const checks = [_]Check{
+        .{ .name = "check-a", .command = cmd, .required = true, .timeout_s = 5 },
+        .{ .name = "check-b", .command = cmd, .required = true, .timeout_s = 5 },
+    };
+    fc.max_active.store(0, .release);
+    const rid2 = switch (start(io, a, .{ .task = "validate", .repo = repo, .racer_count = 2, .racer_concurrency = 2, .validation = &checks, .validation_concurrency = 2, .keep_worktrees = true }, backend)) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const st2 = switch (status(io, a, rid2)) {
+        .ok => |v| v,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("awaiting_apply", JS.string(st2, "status").?);
+    for (JS.get(st2, "racers").?.array.items) |rc| try std.testing.expect(JS.truthy(JS.get(rc, "eligible").?));
+    const ev_raw = fsutil.readFileNoLimit(io, a, events) orelse "";
+    var active: usize = 0;
+    var max_seen: usize = 0;
+    var starts: usize = 0;
+    var ends: usize = 0;
+    var ev_it = std.mem.splitScalar(u8, ev_raw, '\n');
+    while (ev_it.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r\n");
+        if (std.mem.eql(u8, t, "S")) {
+            active += 1;
+            starts += 1;
+            max_seen = @max(max_seen, active);
+        } else if (std.mem.eql(u8, t, "E")) {
+            active -= 1;
+            ends += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 4), starts);
+    try std.testing.expectEqual(@as(usize, 4), ends);
+    try std.testing.expectEqual(@as(usize, 0), active);
+    try std.testing.expectEqual(@as(usize, 2), max_seen);
+    switch (cleanup(io, a, rid2)) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+
+    // Two races launched concurrently against one repository: setup/cleanup serialize on the
+    // shared target lock, racer execution overlaps across races, and both clean up safely.
+    const stress_repo = "/tmp/tokencode-race-conc-stress-repo";
+    fsutil.removeTree(io, stress_repo);
+    defer fsutil.removeTree(io, stress_repo);
+    try std.testing.expect(initGitRepo(io, a, stress_repo));
+    var stress_fc = FakeRaceCtx{ .delay_ms = 35 };
+    var arenas: [2]std.heap.ArenaAllocator = undefined;
+    for (&arenas) |*ar| ar.* = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer for (&arenas) |*ar| ar.deinit();
+    const StressCtx = struct {
+        arena: *std.heap.ArenaAllocator,
+        repo: []const u8,
+        fc: *FakeRaceCtx,
+        backend: Backend = undefined,
+        id: []const u8 = "",
+        rc: i32 = -1,
+        fn run(self: *@This()) void {
+            const sa = self.arena.allocator();
+            self.backend = .{ .ctx = @ptrCast(self.fc), .run_racer = fakeRunRacer, .judge = fakeJudge };
+            switch (start(std.testing.io, sa, .{ .task = "stress", .repo = self.repo, .racer_count = 2, .racer_concurrency = 2 }, self.backend)) {
+                .ok => |id| {
+                    self.id = id;
+                    self.rc = 0;
+                },
+                .err => self.rc = 1,
+            }
+        }
+    };
+    var sctx = [2]StressCtx{
+        .{ .arena = &arenas[0], .repo = stress_repo, .fc = &stress_fc },
+        .{ .arena = &arenas[1], .repo = stress_repo, .fc = &stress_fc },
+    };
+    var threads: [2]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, StressCtx.run, .{&sctx[i]});
+    for (threads) |t| t.join();
+    for (sctx) |sc| try std.testing.expectEqual(@as(i32, 0), sc.rc);
+    try std.testing.expect(stress_fc.max_active.load(.acquire) > 2); // races overlapped
+    try std.testing.expect(stress_fc.max_active.load(.acquire) <= 4); // per-race caps preserved
+    const sa0 = arenas[0].allocator();
+    for (sctx) |sc| {
+        const s = switch (status(std.testing.io, sa0, sc.id)) {
+            .ok => |v| v,
+            .err => return error.TestUnexpectedResult,
+        };
+        try std.testing.expectEqualStrings("awaiting_apply", JS.string(s, "status").?);
+    }
+    const wt_out = switch (gitutil.ok(io, a, stress_repo, &.{ "worktree", "list", "--porcelain" }, 65536)) {
+        .ok => |out| out,
+        .err => "",
+    };
+    try std.testing.expect(std.mem.count(u8, wt_out, "worktree ") == 1);
 }

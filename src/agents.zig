@@ -16,6 +16,7 @@ const sandbox = @import("sandbox.zig");
 const session = @import("session.zig");
 const agent_mod = @import("agent.zig");
 const compaction = @import("compaction.zig");
+const scheduler = @import("scheduler.zig");
 const providers = @import("providers.zig");
 const permissions = @import("permissions.zig");
 
@@ -264,6 +265,7 @@ pub const Binding = struct {
 pub const Record = struct {
     id: []const u8,
     parent_id: ?[]const u8,
+    root_id: []const u8 = "",
     def: Definition,
     task: []const u8,
     status: Status = .admitted,
@@ -285,7 +287,15 @@ pub const Record = struct {
     settled: bool = false,
     keep_workspace: bool = false,
     cancel_requested: bool = false,
+    interactive: bool = false,
+    admit_seq: u64 = 0,
+    ready_seq: u64 = 0,
     policy: permissions.Policy = .{},
+};
+
+const RootServed = struct {
+    id: []const u8,
+    last_served: u64 = 0,
 };
 
 pub const Event = struct {
@@ -308,7 +318,14 @@ pub const Limits = struct {
     max_agents: usize = 64,
     max_depth: usize = 4,
     max_children: usize = 8,
+    /// Maximum concurrent executor runs (logical worker slots; never thread-per-agent).
     max_active: usize = 8,
+    /// Maximum concurrent provider-backed runs across the manager (0 = same as max_active).
+    provider_limit: usize = 8,
+    /// Maximum concurrent tool executions across the manager (0 = unlimited).
+    tool_limit: usize = 8,
+    /// Worker slots kept available for interactive agents while batch fan-out is running.
+    interactive_reserved: usize = 1,
 };
 
 pub const SpawnOptions = struct {
@@ -316,6 +333,7 @@ pub const SpawnOptions = struct {
     keep_workspace: bool = false,
     detached: bool = false,
     workspace_override: ?[]const u8 = null,
+    interactive: bool = false,
 };
 
 pub const SpawnResult = union(enum) { ok: []const u8, err: []const u8 };
@@ -343,6 +361,7 @@ pub const Executor = struct {
 };
 
 const MAX_INBOX = 64;
+threadlocal var in_executor: bool = false;
 
 pub const Manager = struct {
     io: Io,
@@ -359,19 +378,35 @@ pub const Manager = struct {
     records: std.ArrayList(*Record) = .empty,
     events: std.ArrayList(Event) = .empty,
     leases: std.ArrayList(Lease) = .empty,
+    root_served: std.ArrayList(RootServed) = .empty,
     seq: u64 = 0,
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    admit_seq: u64 = 0,
+    service_epoch: u64 = 0,
+    active_runs: usize = 0,
+    active_batch: usize = 0,
+    active_tools: usize = 0,
+    drain_active: bool = false,
+    drain_budget: usize = 0,
 
     pub fn init(io: Io, a: Allocator, state_dir: []const u8, workspace_base: []const u8, registry: DefinitionRegistry, limits: Limits, root_budget: Budget) !Manager {
+        // The manager's allocator is shared by concurrent logical agents. Wrap the caller's
+        // allocator (often an arena) so all manager/agent allocations are serialized.
+        const locked = scheduler.createLockedAllocator(io, a, a) orelse return error.OutOfMemory;
+        const safe = locked.allocator();
         fsutil.makePath(io, state_dir);
-        fsutil.makePath(io, std.fs.path.join(a, &.{ state_dir, "workspaces" }) catch state_dir);
-        const artifacts_dir = std.fs.path.join(a, &.{ state_dir, "artifacts" }) catch state_dir;
+        const ws_root = try std.fs.path.join(safe, &.{ state_dir, "workspaces" });
+        fsutil.makePath(io, ws_root);
+        const artifacts_dir = try std.fs.path.join(safe, &.{ state_dir, "artifacts" });
         fsutil.makePath(io, artifacts_dir);
-        fsutil.makePath(io, std.fs.path.join(a, &.{ state_dir, "leases" }) catch state_dir);
+        const leases_dir = try std.fs.path.join(safe, &.{ state_dir, "leases" });
+        fsutil.makePath(io, leases_dir);
         return .{
             .io = io,
-            .a = a,
-            .state_dir = try a.dupe(u8, state_dir),
-            .workspace_base = fsutil.canonicalize(io, a, workspace_base),
+            .a = safe,
+            .state_dir = try safe.dupe(u8, state_dir),
+            .workspace_base = fsutil.canonicalize(io, safe, workspace_base),
             .artifacts_dir = artifacts_dir,
             .registry = registry,
             .limits = limits,
@@ -379,12 +414,26 @@ pub const Manager = struct {
         };
     }
 
-    pub fn find(self: *Manager, id: []const u8) ?*Record {
+    fn lock(self: *Manager) void {
+        self.mutex.lockUncancelable(self.io);
+    }
+
+    fn unlock(self: *Manager) void {
+        self.mutex.unlock(self.io);
+    }
+
+    fn findLocked(self: *Manager, id: []const u8) ?*Record {
         for (self.records.items) |r| if (std.mem.eql(u8, r.id, id)) return r;
         return null;
     }
 
-    fn activeCount(self: *Manager) usize {
+    pub fn find(self: *Manager, id: []const u8) ?*Record {
+        self.lock();
+        defer self.unlock();
+        return self.findLocked(id);
+    }
+
+    fn activeCountLocked(self: *Manager) usize {
         var n: usize = 0;
         for (self.records.items) |r| {
             if (!r.status.terminal()) n += 1;
@@ -392,11 +441,23 @@ pub const Manager = struct {
         return n;
     }
 
-    pub fn emit(self: *Manager, agent_id: ?[]const u8, parent_id: ?[]const u8, kind: []const u8, data: J) void {
+    pub fn activeCount(self: *Manager) usize {
+        self.lock();
+        defer self.unlock();
+        return self.activeCountLocked();
+    }
+
+    fn emitLocked(self: *Manager, agent_id: ?[]const u8, parent_id: ?[]const u8, kind: []const u8, data: J) void {
         self.seq += 1;
         self.events.append(self.a, .{ .seq = self.seq, .agent_id = agent_id, .parent_id = parent_id, .kind = kind, .data = data, .ts = core.now() }) catch {};
         if (self.events.items.len > 10_000) _ = self.events.orderedRemove(0);
         self.writeEventLine(self.events.items[self.events.items.len - 1]) catch {};
+    }
+
+    pub fn emit(self: *Manager, agent_id: ?[]const u8, parent_id: ?[]const u8, kind: []const u8, data: J) void {
+        self.lock();
+        defer self.unlock();
+        self.emitLocked(agent_id, parent_id, kind, data);
     }
 
     fn writeEventLine(self: *Manager, ev: Event) !void {
@@ -439,9 +500,9 @@ pub const Manager = struct {
         const hash = core.sha256Hex(self.a, canon) catch "lease";
         const lock_path = std.fs.path.join(self.a, &.{ self.state_dir, "leases", std.fmt.allocPrint(self.a, "{s}.lock", .{hash[0..@min(hash.len, 24)]}) catch "x.lock" }) catch return .{ .err = "out of memory" };
         const lock_opt = fsutil.acquireLock(self.io, lock_path, false) catch |e| return .{ .err = std.fmt.allocPrint(self.a, "cannot acquire workspace lease: {s}", .{@errorName(e)}) catch "lease error" };
-        const lock = lock_opt orelse return .{ .err = "workspace write lease is held by another process" };
+        const lease_lock = lock_opt orelse return .{ .err = "workspace write lease is held by another process" };
         const aid = self.a.dupe(u8, agent_id) catch return .{ .err = "out of memory" };
-        self.leases.append(self.a, .{ .root = canon, .agent_id = aid, .lock = lock }) catch return .{ .err = "out of memory" };
+        self.leases.append(self.a, .{ .root = canon, .agent_id = aid, .lock = lease_lock }) catch return .{ .err = "out of memory" };
         return .{ .ok = {} };
     }
 
@@ -455,6 +516,8 @@ pub const Manager = struct {
     }
 
     pub fn putArtifact(self: *Manager, data: []const u8, media: []const u8) !J {
+        self.lock();
+        defer self.unlock();
         const sha = try core.sha256Hex(self.a, data);
         const path = try std.fs.path.join(self.a, &.{ self.artifacts_dir, sha });
         if (!fsutil.exists(self.io, path)) fsutil.writeFile(self.io, self.a, path, data, 0o600) catch |e| return e;
@@ -528,22 +591,29 @@ pub const Manager = struct {
         }
     }
 
+    fn nextSeqLocked(self: *Manager) u64 {
+        self.admit_seq += 1;
+        return self.admit_seq;
+    }
+
     pub fn spawn(self: *Manager, parent_id: ?[]const u8, def_name: []const u8, task: []const u8, opts: SpawnOptions) SpawnResult {
         const def = self.registry.find(def_name) orelse return .{ .err = std.fmt.allocPrint(self.a, "unknown agent definition '{s}'", .{def_name}) catch "unknown definition" };
         return self.spawnCustom(parent_id, def, task, opts);
     }
 
     pub fn spawnCustom(self: *Manager, parent_id: ?[]const u8, def_in: Definition, task_in: []const u8, opts: SpawnOptions) SpawnResult {
+        self.lock();
+        defer self.unlock();
         const task = std.mem.trim(u8, task_in, " \t\r\n");
         if (task.len == 0 or task.len > 200_000) return .{ .err = "task must be between 1 and 200000 characters" };
         if (!validBudget(def_in.budget)) return .{ .err = "invalid definition budget" };
         var parent: ?*Record = null;
         if (parent_id) |pid| {
-            parent = self.find(pid) orelse return .{ .err = "parent agent does not exist" };
+            parent = self.findLocked(pid) orelse return .{ .err = "parent agent does not exist" };
             if (parent.?.status.terminal()) return .{ .err = "parent agent is already terminal" };
             if (!parent.?.def.allow_spawn) return .{ .err = "parent definition is not allowed to spawn agents" };
         }
-        if (self.activeCount() >= self.limits.max_agents) return .{ .err = "logical agent cap reached" };
+        if (self.activeCountLocked() >= self.limits.max_agents) return .{ .err = "logical agent cap reached" };
         const depth: usize = if (parent) |p| p.depth + 1 else 0;
         if (depth > self.limits.max_depth) return .{ .err = "nesting depth cap reached" };
         if (parent) |p| {
@@ -569,6 +639,7 @@ pub const Manager = struct {
         }
         const child_policy = permissions.Policy.intersect(self.a, parent_policy, def_policy) catch return .{ .err = "out of memory" };
         const id = std.fmt.allocPrint(self.a, "agent-{s}", .{core.uuid4Hex(self.io, self.a) catch "id"}) catch return .{ .err = "out of memory" };
+        const root_id = if (parent) |p| p.root_id else id;
         const binding_res = self.makeWorkspace(id, def_in, opts);
         const binding = switch (binding_res) {
             .ok => |b| b,
@@ -584,9 +655,11 @@ pub const Manager = struct {
             }
         }
         const rec = self.a.create(Record) catch return .{ .err = "out of memory" };
+        const admit = self.nextSeqLocked();
         rec.* = .{
             .id = id,
             .parent_id = if (parent_id) |pid| (self.a.dupe(u8, pid) catch pid) else null,
+            .root_id = root_id,
             .def = def_in,
             .task = self.a.dupe(u8, task) catch task,
             .depth = depth,
@@ -598,6 +671,9 @@ pub const Manager = struct {
             .detached = opts.detached,
             .keep_workspace = opts.keep_workspace,
             .policy = child_policy,
+            .interactive = opts.interactive,
+            .admit_seq = admit,
+            .ready_seq = admit,
         };
         if (parent) |p| {
             p.children_reserved = budgetAdd(p.children_reserved, grant);
@@ -606,36 +682,136 @@ pub const Manager = struct {
             self.root_reserved = budgetAdd(self.root_reserved, grant);
         }
         self.records.append(self.a, rec) catch return .{ .err = "out of memory" };
+        self.noteRootLocked(root_id);
         var data = JS.obj();
         JS.putStr(self.a, &data, "definition", def_in.name) catch {};
         JS.putInt(self.a, &data, "depth", @intCast(depth)) catch {};
         JS.putStr(self.a, &data, "workspace", binding.path) catch {};
         JS.putStr(self.a, &data, "workspace_mode", binding.mode.name()) catch {};
         JS.putBool(self.a, &data, "read_only", binding.read_only) catch {};
-        self.emit(id, rec.parent_id, "agent_spawned", data);
-        self.save() catch {};
+        JS.putBool(self.a, &data, "interactive", opts.interactive) catch {};
+        self.emitLocked(id, rec.parent_id, "agent_spawned", data);
+        self.saveLocked() catch {};
+        self.cond.broadcast(self.io);
         return .{ .ok = id };
     }
 
-    pub fn step(self: *Manager, id: []const u8, exec: Executor) bool {
-        const rec = self.find(id) orelse return false;
-        if (rec.status.terminal()) return false;
-        if (rec.status == .waiting_child) return false;
-        if (rec.cancel_requested) {
-            self.finalize(rec, .canceled, "canceled before execution", null);
-            return true;
-        }
+    fn noteRootLocked(self: *Manager, root_id: []const u8) void {
+        for (self.root_served.items) |r| if (std.mem.eql(u8, r.id, root_id)) return;
+        self.root_served.append(self.a, .{ .id = root_id, .last_served = 0 }) catch {};
+    }
+
+    fn rootLastLocked(self: *Manager, root_id: []const u8) u64 {
+        for (self.root_served.items) |r| if (std.mem.eql(u8, r.id, root_id)) return r.last_served;
+        return 0;
+    }
+
+    fn markRootServedLocked(self: *Manager, root_id: []const u8) void {
+        self.noteRootLocked(root_id);
+        for (self.root_served.items) |*r| if (std.mem.eql(u8, r.id, root_id)) {
+            r.last_served = self.service_epoch;
+            return;
+        };
+    }
+
+    fn effectiveMaxActive(self: *const Manager) usize {
+        return @max(1, self.limits.max_active);
+    }
+
+    fn providerCapLocked(self: *const Manager) usize {
+        const max_a = self.effectiveMaxActive();
+        const pl = self.limits.provider_limit;
+        if (pl == 0) return max_a;
+        return @max(1, @min(max_a, pl));
+    }
+
+    fn batchCapLocked(self: *const Manager) usize {
+        const max_a = self.effectiveMaxActive();
+        const reserved = @min(self.limits.interactive_reserved, max_a -| 1);
+        return @max(1, max_a - reserved);
+    }
+
+    fn canRunLocked(self: *const Manager, rec: *const Record) bool {
+        if (self.active_runs >= self.providerCapLocked()) return false;
+        if (!rec.interactive and self.active_batch >= self.batchCapLocked()) return false;
+        return true;
+    }
+
+    fn claimRecordLocked(self: *Manager, rec: *Record) void {
         rec.status = .running;
         rec.owner_pid = @intCast(std.c.getpid());
         rec.updated = core.now();
-        self.emit(id, rec.parent_id, "agent_started", JS.obj());
-        const res = exec.run(exec.ctx, self, id);
-        if (rec.status.terminal() or rec.settled) return true;
+        self.active_runs += 1;
+        if (!rec.interactive) self.active_batch += 1;
+        self.service_epoch += 1;
+        self.markRootServedLocked(rec.root_id);
+        self.emitLocked(rec.id, rec.parent_id, "agent_started", JS.obj());
+    }
+
+    fn hasReadyLocked(self: *Manager) bool {
+        for (self.records.items) |r| {
+            if (r.status == .admitted and !r.settled) return true;
+        }
+        return false;
+    }
+
+    fn hasLiveChildrenLocked(self: *Manager, rec: *const Record) bool {
+        for (rec.children.items) |cid| {
+            if (self.findLocked(cid)) |child| {
+                if (!child.status.terminal()) return true;
+            }
+        }
+        return false;
+    }
+
+    fn betterCandidateLocked(self: *Manager, cand: *Record, best: *Record) bool {
+        if (cand.interactive != best.interactive) return cand.interactive;
+        const c_last = self.rootLastLocked(cand.root_id);
+        const b_last = self.rootLastLocked(best.root_id);
+        if (c_last != b_last) return c_last < b_last;
+        // Descendants run before ancestors so a parent finishing does not cancel admitted children.
+        if (cand.depth != best.depth) return cand.depth > best.depth;
+        if (cand.ready_seq != best.ready_seq) return cand.ready_seq < best.ready_seq;
+        return std.mem.order(u8, cand.id, best.id) == .lt;
+    }
+
+    fn candidateReadyLocked(self: *Manager, rec: *Record) bool {
+        if (rec.status != .admitted or rec.settled) return false;
+        // Descendants settle before ancestors are scheduled so a parent completion cannot
+        // cancel a child that was admitted in the same drain wave.
+        if (self.hasLiveChildrenLocked(rec)) return false;
+        return true;
+    }
+
+    fn claimNextLocked(self: *Manager) ?*Record {
+        if (self.active_runs >= self.providerCapLocked()) return null;
+        var has_interactive = false;
+        for (self.records.items) |r| {
+            if (r.interactive and self.candidateReadyLocked(r)) has_interactive = true;
+        }
+        var best: ?*Record = null;
+        for (self.records.items) |r| {
+            if (!self.candidateReadyLocked(r)) continue;
+            if (has_interactive and !r.interactive) continue;
+            if (!self.canRunLocked(r)) continue;
+            if (best == null or self.betterCandidateLocked(r, best.?)) best = r;
+        }
+        const rec = best orelse return null;
+        self.claimRecordLocked(rec);
+        return rec;
+    }
+
+    fn finishLocked(self: *Manager, rec: *Record, res: ExecResult) void {
+        if (self.active_runs > 0) self.active_runs -= 1;
+        if (!rec.interactive and self.active_batch > 0) self.active_batch -= 1;
+        if (rec.status.terminal() or rec.settled) return;
+        if (rec.cancel_requested and rec.status != .running) return;
         if (res.outcome == .wait and !rec.cancel_requested) {
             rec.status = .admitted;
+            rec.ready_seq = self.nextSeqLocked();
             rec.updated = core.now();
-            self.emit(id, rec.parent_id, "agent_waiting", JS.obj());
-            return true;
+            self.emitLocked(rec.id, rec.parent_id, "agent_waiting", JS.obj());
+            return;
         }
         const usage = Usage{ .tokens = @max(0, res.usage.tokens), .cost_usd = @max(0.0, res.usage.cost_usd), .turns = @max(0, res.usage.turns), .tools = @max(0, res.usage.tools) };
         var charged = true;
@@ -644,75 +820,290 @@ pub const Manager = struct {
         if (res.artifacts != .null) rec.artifacts = res.artifacts;
         if (rec.cancel_requested or res.outcome == .canceled) {
             if (!charged) rec.error_text = "budget exhausted while canceling";
-            self.finalize(rec, .canceled, rec.result_summary orelse "canceled", rec.error_text);
-            return true;
+            self.finalizeLocked(rec, .canceled, rec.result_summary orelse "canceled", rec.error_text);
+            return;
         }
         switch (res.outcome) {
             .completed => {
                 if (!charged) {
                     rec.error_text = "budget exhausted";
-                    self.finalize(rec, .budget_exhausted, rec.result_summary orelse "budget exhausted", rec.error_text);
-                } else self.finalize(rec, .completed, rec.result_summary orelse "", res.error_text);
+                    self.finalizeLocked(rec, .budget_exhausted, rec.result_summary orelse "budget exhausted", rec.error_text);
+                } else self.finalizeLocked(rec, .completed, rec.result_summary orelse "", res.error_text);
             },
             .failed => {
                 if (!charged) rec.error_text = "budget exhausted";
-                self.finalize(rec, .failed, rec.result_summary orelse "", rec.error_text orelse res.error_text orelse "agent failed");
+                self.finalizeLocked(rec, .failed, rec.result_summary orelse "", rec.error_text orelse res.error_text orelse "agent failed");
             },
-            .wait => self.finalize(rec, .canceled, "canceled while waiting", null),
-            .canceled => self.finalize(rec, .canceled, rec.result_summary orelse "canceled", res.error_text),
+            .wait => self.finalizeLocked(rec, .canceled, "canceled while waiting", null),
+            .canceled => self.finalizeLocked(rec, .canceled, rec.result_summary orelse "canceled", res.error_text),
         }
+    }
+
+    /// Run one admitted agent synchronously on the caller's thread. Returns false when the agent
+    /// is terminal/already running or a concurrency limit currently prevents claiming it.
+    pub fn step(self: *Manager, id: []const u8, exec: Executor) bool {
+        self.lock();
+        const rec = self.findLocked(id) orelse {
+            self.unlock();
+            return false;
+        };
+        if (rec.status.terminal() or rec.status == .waiting_child or rec.status == .running) {
+            self.unlock();
+            return false;
+        }
+        if (rec.cancel_requested) {
+            self.finalizeLocked(rec, .canceled, "canceled before execution", null);
+            self.cond.broadcast(self.io);
+            self.unlock();
+            return true;
+        }
+        if (!self.canRunLocked(rec)) {
+            self.unlock();
+            return false;
+        }
+        self.claimRecordLocked(rec);
+        self.unlock();
+        const prev_in_exec = in_executor;
+        in_executor = true;
+        const res = exec.run(exec.ctx, self, id);
+        in_executor = prev_in_exec;
+        self.lock();
+        self.finishLocked(rec, res);
+        self.cond.broadcast(self.io);
+        self.unlock();
         return true;
     }
 
-    /// Bounded FIFO drain. Waiting agents are requeued and hold no worker permits.
-    pub fn drain(self: *Manager, exec: Executor, max_ticks: usize) usize {
-        var ticks: usize = 0;
-        var waits: usize = 0;
-        while (ticks < max_ticks) {
-            var next: ?*Record = null;
-            // Ready descendants run before their parents so a parent completing does not
-            // cancel admitted children; siblings keep FIFO admission order.
-            for (self.records.items) |r| {
-                if (r.status != .admitted or r.settled) continue;
-                if (next == null or r.depth > next.?.depth) next = r;
+    fn schedulerWorker(mgr: *Manager, exec: Executor) void {
+        while (true) {
+            mgr.lock();
+            var claimed: ?*Record = null;
+            while (true) {
+                if (mgr.drain_budget == 0) {
+                    if (mgr.active_runs == 0) {
+                        mgr.unlock();
+                        return;
+                    }
+                    mgr.cond.waitUncancelable(mgr.io, &mgr.mutex);
+                    continue;
+                }
+                if (mgr.claimNextLocked()) |rec| {
+                    mgr.drain_budget -= 1;
+                    claimed = rec;
+                    break;
+                }
+                if (mgr.active_runs == 0) {
+                    mgr.cond.broadcast(mgr.io);
+                    mgr.unlock();
+                    return;
+                }
+                mgr.cond.waitUncancelable(mgr.io, &mgr.mutex);
             }
-            const rec = next orelse break;
-            const was_wait = rec.status;
-            _ = self.step(rec.id, exec);
-            ticks += 1;
-            if (rec.status == .admitted and was_wait == .admitted) {
-                waits += 1;
-                if (waits > self.records.items.len + 1) break;
-            } else waits = 0;
+            const rec = claimed.?;
+            mgr.unlock();
+            const prev_in_exec = in_executor;
+            in_executor = true;
+            const res = exec.run(exec.ctx, mgr, rec.id);
+            in_executor = prev_in_exec;
+            mgr.lock();
+            mgr.finishLocked(rec, res);
+            mgr.cond.broadcast(mgr.io);
+            mgr.unlock();
+        }
+    }
+
+    fn drainNested(self: *Manager, exec: Executor, max_ticks: usize) usize {
+        var ticks: usize = 0;
+        while (ticks < max_ticks) : (ticks += 1) {
+            self.lock();
+            const rec = self.claimNextLocked() orelse {
+                self.unlock();
+                break;
+            };
+            self.unlock();
+            const prev_in_exec = in_executor;
+            in_executor = true;
+            const res = exec.run(exec.ctx, self, rec.id);
+            in_executor = prev_in_exec;
+            self.lock();
+            self.finishLocked(rec, res);
+            self.cond.broadcast(self.io);
+            self.unlock();
         }
         return ticks;
+    }
+
+    fn stepForced(self: *Manager, id: []const u8, exec: Executor) bool {
+        self.lock();
+        const rec = self.findLocked(id) orelse {
+            self.unlock();
+            return false;
+        };
+        if (rec.status.terminal() or rec.status == .waiting_child or rec.status == .running or rec.settled) {
+            self.unlock();
+            return false;
+        }
+        if (rec.cancel_requested) {
+            self.finalizeLocked(rec, .canceled, "canceled before execution", null);
+            self.cond.broadcast(self.io);
+            self.unlock();
+            return true;
+        }
+        // Nested delegation from an executor thread: the parent is blocked waiting on this
+        // child while holding its own worker slot. Run the budgeted child inline rather than
+        // deadlocking at a small max_active; depth/budget caps still bound the nest.
+        self.claimRecordLocked(rec);
+        self.unlock();
+        const prev_in_exec = in_executor;
+        in_executor = true;
+        const res = exec.run(exec.ctx, self, id);
+        in_executor = prev_in_exec;
+        self.lock();
+        self.finishLocked(rec, res);
+        self.cond.broadcast(self.io);
+        self.unlock();
+        return true;
+    }
+
+    /// Bounded concurrent drain of admitted logical agents. At most `max_active` executions run
+    /// (also capped by `provider_limit`); batch work is capped at `max_active - interactive_reserved`
+    /// so interactive requests retain capacity. Workers are a small fixed pool, never thread-per-agent.
+    /// A `.wait` result releases its worker permit and requeues the agent for fair FIFO service.
+    pub fn drain(self: *Manager, exec: Executor, max_ticks: usize) usize {
+        if (max_ticks == 0) return 0;
+        self.lock();
+        if (self.drain_active) {
+            self.unlock();
+            return self.drainNested(exec, max_ticks);
+        }
+        if (!self.hasReadyLocked()) {
+            self.unlock();
+            return 0;
+        }
+        self.drain_active = true;
+        self.drain_budget = max_ticks;
+        const workers = self.effectiveMaxActive();
+        self.unlock();
+        var threads: std.ArrayList(std.Thread) = .empty;
+        for (0..workers) |_| {
+            const t = std.Thread.spawn(.{}, schedulerWorker, .{ self, exec }) catch break;
+            threads.append(self.a, t) catch {
+                t.detach();
+                break;
+            };
+        }
+        if (threads.items.len == 0) {
+            _ = self.drainNested(exec, max_ticks);
+        } else {
+            for (threads.items) |t| t.join();
+            threads.deinit(self.a);
+        }
+        self.lock();
+        const used = max_ticks -| self.drain_budget;
+        self.drain_active = false;
+        self.drain_budget = 0;
+        self.cond.broadcast(self.io);
+        self.unlock();
+        return used;
     }
 
     pub fn runToCompletion(self: *Manager, id: []const u8, exec: Executor, max_ticks: usize) bool {
         var i: usize = 0;
         while (i < max_ticks) : (i += 1) {
-            const rec = self.find(id) orelse return false;
-            if (rec.status.terminal()) return true;
-            if (rec.status == .waiting_child) {
+            self.lock();
+            const rec = self.findLocked(id) orelse {
+                self.unlock();
+                return false;
+            };
+            const st = rec.status;
+            self.unlock();
+            if (st.terminal()) return true;
+            if (st == .waiting_child) {
                 _ = self.drain(exec, max_ticks);
-                if (rec.status.terminal()) return true;
                 continue;
             }
-            _ = self.step(id, exec);
+            if (st == .admitted) {
+                if (self.step(id, exec)) continue;
+                if (in_executor and self.stepForced(id, exec)) continue;
+            }
+            // Running on another worker or temporarily at capacity.
+            self.io.sleep(.fromNanoseconds(std.time.ns_per_ms), .awake) catch {};
         }
-        return self.find(id) != null and self.find(id).?.status.terminal();
+        self.lock();
+        defer self.unlock();
+        const rec = self.findLocked(id) orelse return false;
+        return rec.status.terminal();
+    }
+
+    fn cancelLocked(self: *Manager, id: []const u8) bool {
+        const rec = self.findLocked(id) orelse return false;
+        if (rec.status.terminal() and rec.settled) return false;
+        rec.cancel_requested = true;
+        self.emitLocked(id, rec.parent_id, "agent_cancel_requested", JS.obj());
+        for (rec.children.items) |cid| _ = self.cancelLocked(cid);
+        if ((rec.status == .admitted or rec.status == .waiting_child) and !rec.settled) {
+            self.finalizeLocked(rec, .canceled, "canceled", null);
+        }
+        return true;
     }
 
     pub fn cancel(self: *Manager, id: []const u8) bool {
-        const rec = self.find(id) orelse return false;
-        if (rec.status.terminal() and rec.settled) return false;
-        rec.cancel_requested = true;
-        self.emit(id, rec.parent_id, "agent_cancel_requested", JS.obj());
-        for (rec.children.items) |cid| _ = self.cancel(cid);
-        if ((rec.status == .admitted or rec.status == .waiting_child) and !rec.settled) {
-            self.finalize(rec, .canceled, "canceled", null);
+        self.lock();
+        defer self.unlock();
+        const changed = self.cancelLocked(id);
+        self.cond.broadcast(self.io);
+        return changed;
+    }
+
+    pub fn cancelRequested(self: *Manager, id: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        const rec = self.findLocked(id) orelse return true;
+        return rec.cancel_requested;
+    }
+
+    pub fn isInteractive(self: *Manager, id: []const u8) bool {
+        self.lock();
+        defer self.unlock();
+        const rec = self.findLocked(id) orelse return false;
+        return rec.interactive;
+    }
+
+    pub fn childCount(self: *Manager, id: []const u8) usize {
+        self.lock();
+        defer self.unlock();
+        const rec = self.findLocked(id) orelse return 0;
+        return rec.children.items.len;
+    }
+
+    pub fn setSessionDir(self: *Manager, id: []const u8, dir: []const u8) void {
+        self.lock();
+        defer self.unlock();
+        if (self.findLocked(id)) |rec| rec.session_dir = self.a.dupe(u8, dir) catch dir;
+    }
+
+    /// Acquire a manager-wide tool execution permit. Used by opt-in parallel read tools so tool
+    /// concurrency is bounded across agents sharing this manager. Returns false if the wait was
+    /// interrupted by the global cancellation flag.
+    pub fn acquireToolPermit(self: *Manager) bool {
+        self.lock();
+        defer self.unlock();
+        while (true) {
+            const lim = self.limits.tool_limit;
+            if (lim == 0 or self.active_tools < lim) {
+                self.active_tools += 1;
+                return true;
+            }
+            if (core.requested()) return false;
+            self.cond.waitUncancelable(self.io, &self.mutex);
         }
-        return true;
+    }
+
+    pub fn releaseToolPermit(self: *Manager) void {
+        self.lock();
+        defer self.unlock();
+        if (self.active_tools > 0) self.active_tools -= 1;
+        self.cond.signal(self.io);
     }
 
     fn cleanupWorkspace(self: *Manager, rec: *Record) void {
@@ -735,14 +1126,14 @@ pub const Manager = struct {
         }
     }
 
-    fn finalize(self: *Manager, rec: *Record, status: Status, summary: []const u8, error_opt: ?[]const u8) void {
+    fn finalizeLocked(self: *Manager, rec: *Record, status: Status, summary: []const u8, error_opt: ?[]const u8) void {
         if (rec.settled) return;
         // Cancel any non-terminal children before settling (cascade).
         for (rec.children.items) |cid| {
-            if (self.find(cid)) |child| {
+            if (self.findLocked(cid)) |child| {
                 if (!child.status.terminal()) {
                     child.cancel_requested = true;
-                    if (child.status == .admitted or child.status == .waiting_child) self.finalize(child, .canceled, "canceled because the parent finished", "parent terminated");
+                    if (child.status == .admitted or child.status == .waiting_child) self.finalizeLocked(child, .canceled, "canceled because the parent finished", "parent terminated");
                 }
             }
         }
@@ -754,7 +1145,7 @@ pub const Manager = struct {
         self.cleanupWorkspace(rec);
         self.releaseLeases(rec.id);
         var parent: ?*Record = null;
-        if (rec.parent_id) |pid| parent = self.find(pid);
+        if (rec.parent_id) |pid| parent = self.findLocked(pid);
         if (parent) |p| {
             p.children_reserved = budgetSub(p.children_reserved, rec.grant);
             p.used = budgetAdd(p.used, rec.used);
@@ -769,7 +1160,7 @@ pub const Manager = struct {
         JS.put(self.a, &data, "grant", budgetJ(self.a, rec.grant) catch JS.obj()) catch {};
         JS.putBool(self.a, &data, "workspace_cleaned", rec.binding.cleaned) catch {};
         if (rec.binding.cleanup_error) |m| JS.putStr(self.a, &data, "cleanup_error", m) catch {};
-        self.emit(rec.id, rec.parent_id, "agent_finished", data);
+        self.emitLocked(rec.id, rec.parent_id, "agent_finished", data);
         if (parent) |p| {
             var payload = JS.obj();
             JS.putStr(self.a, &payload, "status", @tagName(status)) catch {};
@@ -777,36 +1168,48 @@ pub const Manager = struct {
             if (rec.error_text) |e| JS.putStr(self.a, &payload, "error", e) catch {};
             JS.put(self.a, &payload, "usage", usageJ(self.a, rec.used) catch JS.obj()) catch {};
             JS.put(self.a, &payload, "artifacts", rec.artifacts) catch {};
-            _ = self.sendMessage(rec.id, p.id, "result", payload);
+            _ = self.sendMessageLocked(rec.id, p.id, "result", payload);
         }
-        self.save() catch {};
+        self.saveLocked() catch {};
     }
 
-    pub fn sendMessage(self: *Manager, from: ?[]const u8, to: []const u8, kind: []const u8, payload: J) bool {
-        const recipient = self.find(to) orelse return false;
+    fn sendMessageLocked(self: *Manager, from: ?[]const u8, to: []const u8, kind: []const u8, payload: J) bool {
+        const recipient = self.findLocked(to) orelse return false;
         if (recipient.inbox.items.len >= MAX_INBOX) return false;
         if (from) |sender_id| {
-            const sender = self.find(sender_id) orelse return false;
+            const sender = self.findLocked(sender_id) orelse return false;
             const related = (recipient.parent_id != null and std.mem.eql(u8, recipient.parent_id.?, sender.id)) or
                 (sender.parent_id != null and std.mem.eql(u8, sender.parent_id.?, recipient.id));
             if (!related) return false;
         }
         recipient.inbox.append(self.a, .{ .from = if (from) |f| (self.a.dupe(u8, f) catch f) else null, .kind = self.a.dupe(u8, kind) catch kind, .payload = payload, .ts = core.now() }) catch return false;
-        self.emit(from, recipient.id, "mailbox_message", JS.obj());
+        self.emitLocked(from, recipient.id, "mailbox_message", JS.obj());
         return true;
     }
 
+    pub fn sendMessage(self: *Manager, from: ?[]const u8, to: []const u8, kind: []const u8, payload: J) bool {
+        self.lock();
+        defer self.unlock();
+        return self.sendMessageLocked(from, to, kind, payload);
+    }
+
     pub fn takeMessages(self: *Manager, id: []const u8) []Message {
-        const rec = self.find(id) orelse return &.{};
+        self.lock();
+        defer self.unlock();
+        const rec = self.findLocked(id) orelse return &.{};
         const out = self.a.dupe(Message, rec.inbox.items) catch return &.{};
         rec.inbox.clearRetainingCapacity();
         return out;
     }
 
-    pub fn recordJ(self: *Manager, rec: *Record) J {
+    fn recordJLocked(self: *Manager, rec: *Record) J {
         var o = JS.obj();
         JS.putStr(self.a, &o, "id", rec.id) catch {};
         JS.put(self.a, &o, "parent_id", if (rec.parent_id) |p| JS.str(p) else .null) catch {};
+        JS.putStr(self.a, &o, "root_id", rec.root_id) catch {};
+        JS.putBool(self.a, &o, "interactive", rec.interactive) catch {};
+        JS.putInt(self.a, &o, "admit_seq", @intCast(rec.admit_seq)) catch {};
+        JS.putInt(self.a, &o, "ready_seq", @intCast(rec.ready_seq)) catch {};
         JS.putStr(self.a, &o, "definition", rec.def.name) catch {};
         JS.putStr(self.a, &o, "task", rec.task) catch {};
         JS.putStr(self.a, &o, "status", @tagName(rec.status)) catch {};
@@ -848,18 +1251,31 @@ pub const Manager = struct {
         return o;
     }
 
-    pub fn save(self: *Manager) !void {
+    pub fn recordJ(self: *Manager, rec: *Record) J {
+        self.lock();
+        defer self.unlock();
+        return self.recordJLocked(rec);
+    }
+
+    fn saveLocked(self: *Manager) !void {
         var o = JS.obj();
         try JS.putInt(self.a, &o, "version", 1);
         try JS.putInt(self.a, &o, "seq", @intCast(self.seq));
+        try JS.putInt(self.a, &o, "admit_seq", @intCast(self.admit_seq));
         try JS.put(self.a, &o, "root_budget", try budgetJ(self.a, self.root_budget));
         try JS.put(self.a, &o, "root_reserved", try budgetJ(self.a, self.root_reserved));
         try JS.put(self.a, &o, "total_spent", try budgetJ(self.a, self.total_spent));
         var recs = JS.arr(self.a);
-        for (self.records.items) |r| try recs.array.append(self.recordJ(r));
+        for (self.records.items) |r| try recs.array.append(self.recordJLocked(r));
         try JS.put(self.a, &o, "records", recs);
         const path = std.fs.path.join(self.a, &.{ self.state_dir, "agents.json" }) catch return;
         try fsutil.atomicWriteJson(self.io, self.a, path, o, 0o600);
+    }
+
+    pub fn save(self: *Manager) !void {
+        self.lock();
+        defer self.unlock();
+        try self.saveLocked();
     }
 
     pub fn load(io: Io, a: Allocator, state_dir: []const u8, workspace_base: []const u8, registry: DefinitionRegistry, limits: Limits, root_budget: Budget) !Manager {
@@ -874,13 +1290,16 @@ pub const Manager = struct {
         const doc = fsutil.readJson(io, a, path) orelse return mgr;
         if (doc != .object) return mgr;
         mgr.seq = @intCast(@max(0, JS.intField(doc, "seq")));
+        mgr.admit_seq = @intCast(@max(0, JS.intField(doc, "admit_seq")));
         if (JS.get(doc, "root_budget")) |b| mgr.root_budget = parseBudget(b, mgr.root_budget);
         if (JS.get(doc, "root_reserved")) |b| mgr.root_reserved = parseBudget(b, .{});
         if (JS.get(doc, "total_spent")) |b| mgr.total_spent = parseBudget(b, .{});
         if (JS.get(doc, "records")) |rv| if (rv == .array) {
             for (rv.array.items) |item| {
                 const rec = recordFromJ(a, item) catch continue;
-                mgr.records.append(a, rec) catch {};
+                mgr.records.append(mgr.a, rec) catch {};
+                if (rec.admit_seq > mgr.admit_seq) mgr.admit_seq = rec.admit_seq;
+                mgr.noteRootLocked(rec.root_id);
             }
         };
         if (recover_on_load) {
@@ -891,15 +1310,17 @@ pub const Manager = struct {
                     r.cancel_requested = true;
                     r.updated = core.now();
                     recovered += 1;
-                    mgr.emit(r.id, r.parent_id, "agent_interrupted_recovery", JS.obj());
+                    mgr.emitLocked(r.id, r.parent_id, "agent_interrupted_recovery", JS.obj());
                 }
             }
-            if (recovered > 0) mgr.save() catch {};
+            if (recovered > 0) mgr.saveLocked() catch {};
         }
         return mgr;
     }
 
     pub fn orphanReport(self: *Manager) J {
+        self.lock();
+        defer self.unlock();
         var o = JS.obj();
         var arr = JS.arr(self.a);
         for (self.records.items) |r| {
@@ -917,8 +1338,10 @@ pub const Manager = struct {
     }
 
     pub fn listJ(self: *Manager) J {
+        self.lock();
+        defer self.unlock();
         var arr = JS.arr(self.a);
-        for (self.records.items) |r| arr.array.append(self.recordJ(r)) catch {};
+        for (self.records.items) |r| arr.array.append(self.recordJLocked(r)) catch {};
         return arr;
     }
 };
@@ -941,6 +1364,7 @@ fn recordFromJ(a: Allocator, v: J) !*Record {
     const rec = try a.create(Record);
     const def_name = JS.string(v, "definition") orelse "default";
     const def = Definition{ .name = try a.dupe(u8, def_name) };
+    const id = try a.dupe(u8, JS.string(v, "id") orelse "");
     var binding = Binding{
         .path = try a.dupe(u8, JS.strOf(JS.getPath(v, &.{ "workspace", "path" }) orelse .null) orelse ""),
         .source = try a.dupe(u8, JS.strOf(JS.getPath(v, &.{ "workspace", "source" }) orelse .null) orelse ""),
@@ -953,8 +1377,9 @@ fn recordFromJ(a: Allocator, v: J) !*Record {
         if (JS.strOf(e)) |s| binding.cleanup_error = try a.dupe(u8, s);
     }
     rec.* = .{
-        .id = try a.dupe(u8, JS.string(v, "id") orelse ""),
+        .id = id,
         .parent_id = if (JS.string(v, "parent_id")) |s| try a.dupe(u8, s) else null,
+        .root_id = if (JS.string(v, "root_id")) |s| try a.dupe(u8, s) else id,
         .def = def,
         .task = try a.dupe(u8, JS.string(v, "task") orelse ""),
         .status = Status.parse(JS.string(v, "status") orelse "interrupted") orelse .interrupted,
@@ -972,6 +1397,9 @@ fn recordFromJ(a: Allocator, v: J) !*Record {
         .keep_workspace = JS.truthy(JS.get(v, "keep_workspace") orelse .null),
         .cancel_requested = JS.truthy(JS.get(v, "cancel_requested") orelse .null),
         .detached = JS.truthy(JS.get(v, "detached") orelse .null),
+        .interactive = JS.truthy(JS.get(v, "interactive") orelse .null),
+        .admit_seq = @intCast(@max(0, JS.intField(v, "admit_seq"))),
+        .ready_seq = @intCast(@max(0, JS.intField(v, "ready_seq"))),
     };
     if (JS.get(v, "children")) |cv| if (cv == .array) for (cv.array.items) |x| if (JS.strOf(x)) |s| try rec.children.append(a, try a.dupe(u8, s));
     if (JS.get(v, "inbox")) |mv| if (mv == .array) for (mv.array.items) |m| {
@@ -1011,6 +1439,16 @@ pub fn realExecutor(mgr: *Manager) Executor {
     return .{ .ctx = @ptrCast(mgr), .run = realRun };
 }
 
+fn gateAcquire(ctx: *anyopaque) bool {
+    const mgr: *Manager = @ptrCast(@alignCast(ctx));
+    return mgr.acquireToolPermit();
+}
+
+fn gateRelease(ctx: *anyopaque) void {
+    const mgr: *Manager = @ptrCast(@alignCast(ctx));
+    mgr.releaseToolPermit();
+}
+
 fn realRun(ctx: *anyopaque, mgr: *Manager, id: []const u8) ExecResult {
     _ = ctx;
     const rec = mgr.find(id) orelse return .{ .outcome = .failed, .error_text = "agent record disappeared" };
@@ -1035,12 +1473,13 @@ fn realRun(ctx: *anyopaque, mgr: *Manager, id: []const u8) ExecResult {
     if (def.budget.cost_usd > 0) JS.putFloat(mgr.a, &overrides, "max_cost_usd", def.budget.cost_usd) catch {};
     if (rec.binding.read_only) JS.putStr(mgr.a, &overrides, "sandbox_profile", "read_only") catch {};
     JS.putBool(mgr.a, &overrides, "allow_spawn_agent", def.allow_spawn and rec.depth < @min(def.max_depth, mgr.limits.max_depth)) catch {};
+    if (mgr.limits.tool_limit > 0) JS.putInt(mgr.a, &overrides, "parallel_read_limit", @intCast(@min(mgr.limits.tool_limit, 8))) catch {};
     const created = session.create(mgr.io, mgr.a, rec.binding.path, false, overrides, false) catch |e| return .{ .outcome = .failed, .error_text = std.fmt.allocPrint(mgr.a, "cannot create child session: {s}", .{@errorName(e)}) catch "session error" };
     const sdir = switch (created) {
         .ok => |d| d,
         .err => |m| return .{ .outcome = .failed, .error_text = m },
     };
-    rec.session_dir = sdir;
+    mgr.setSessionDir(id, sdir);
     // Append trusted role instructions to the child's prompt (never copied into parent messages).
     if (def.instructions.len != 0) {
         const ppath = std.fs.path.join(mgr.a, &.{ sdir, "prompt.md" }) catch "";
@@ -1051,6 +1490,9 @@ fn realRun(ctx: *anyopaque, mgr: *Manager, id: []const u8) ExecResult {
     var ag = agent_mod.Agent.init(mgr.io, mgr.a, sdir) catch |e| return .{ .outcome = .failed, .error_text = std.fmt.allocPrint(mgr.a, "cannot open child session: {s}", .{@errorName(e)}) catch "session error" };
     ag.log_to_stderr = false;
     ag.permission_agent_name = def.name;
+    ag.tool_gate_ctx = @ptrCast(mgr);
+    ag.tool_gate_acquire = gateAcquire;
+    ag.tool_gate_release = gateRelease;
     if (rec.policy.layers.len != 0) {
         ag.permission_extra = rec.policy;
     } else {
@@ -1104,6 +1546,7 @@ fn realRun(ctx: *anyopaque, mgr: *Manager, id: []const u8) ExecResult {
 // ---- tests --------------------------------------------------------------------------------------------------- //
 
 const FakeCtx = struct {
+    mutex: std.Io.Mutex = .init,
     runs: usize = 0,
     per_agent: usize = 1,
     wait_first: bool = false,
@@ -1114,15 +1557,21 @@ const FakeCtx = struct {
 
 fn fakeRun(ctx: *anyopaque, mgr: *Manager, id: []const u8) ExecResult {
     const fc: *FakeCtx = @ptrCast(@alignCast(ctx));
+    var attempt: usize = 0;
+    fc.mutex.lockUncancelable(mgr.io);
     fc.runs += 1;
-    const gop = fc.counts.getOrPut(mgr.a, id) catch return .{ .outcome = .failed, .error_text = "oom" };
+    const gop = fc.counts.getOrPut(mgr.a, id) catch {
+        fc.mutex.unlock(mgr.io);
+        return .{ .outcome = .failed, .error_text = "oom" };
+    };
     if (!gop.found_existing) gop.value_ptr.* = 0;
     gop.value_ptr.* += 1;
+    attempt = gop.value_ptr.*;
+    fc.mutex.unlock(mgr.io);
     if (fc.cancel_self_parent) {
-        const rec = mgr.find(id) orelse return .{ .outcome = .failed };
-        if (rec.children.items.len > 0) _ = mgr.cancel(id);
+        if (mgr.childCount(id) > 0) _ = mgr.cancel(id);
     }
-    if (fc.wait_first and gop.value_ptr.* == 1) return .{ .outcome = .wait };
+    if (fc.wait_first and attempt == 1) return .{ .outcome = .wait };
     return .{
         .outcome = .completed,
         .summary = std.fmt.allocPrint(mgr.a, "done {s}", .{id}) catch "done",
@@ -1292,4 +1741,382 @@ test "write leases, mailbox bounds, cancellation cascade, scheduler waits and re
     try std.testing.expect(mgr2.records.items.len == mgr.records.items.len);
     try std.testing.expect(mgr2.records.items.len > 0);
     _ = mgr2.orphanReport();
+}
+
+fn bumpAtomicMax(v: *std.atomic.Value(usize), want: usize) void {
+    var cur = v.load(.monotonic);
+    while (want > cur) {
+        if (v.cmpxchgWeak(cur, want, .monotonic, .monotonic)) |old| cur = old else break;
+    }
+}
+
+const DelayExecCtx = struct {
+    io: Io,
+    mutex: std.Io.Mutex = .init,
+    active: usize = 0,
+    max_active: usize = 0,
+    total: usize = 0,
+    delay_ms: u64 = 12,
+};
+
+fn delayExecRun(ctx: *anyopaque, mgr: *Manager, id: []const u8) ExecResult {
+    _ = id;
+    const dc: *DelayExecCtx = @ptrCast(@alignCast(ctx));
+    dc.mutex.lockUncancelable(dc.io);
+    dc.active += 1;
+    dc.total += 1;
+    dc.max_active = @max(dc.max_active, dc.active);
+    dc.mutex.unlock(dc.io);
+    dc.io.sleep(.fromMilliseconds(@intCast(dc.delay_ms)), .awake) catch {};
+    dc.mutex.lockUncancelable(dc.io);
+    dc.active -= 1;
+    dc.mutex.unlock(dc.io);
+    _ = mgr;
+    return .{ .outcome = .completed, .summary = "ok", .usage = .{ .tokens = 1, .cost_usd = 0.0, .turns = 1, .tools = 1 } };
+}
+
+test "agent scheduler bounds concurrency, provider cap, waits, cancellation and tool permits" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "/tmp/tokencode-agents-conc-base";
+    const state = "/tmp/tokencode-agents-conc-state";
+    fsutil.removeTree(io, base);
+    fsutil.removeTree(io, state);
+    fsutil.makePath(io, base);
+    defer fsutil.removeTree(io, base);
+    defer fsutil.removeTree(io, state);
+    fsutil.writeFile(io, a, std.fs.path.join(a, &.{ base, "f.txt" }) catch "", "x\n", null) catch {};
+    const reg = try DefinitionRegistry.builtin(a);
+    var mgr = try Manager.init(io, a, state, base, reg, .{
+        .max_agents = 64,
+        .max_depth = 1,
+        .max_children = 0,
+        .max_active = 3,
+        .provider_limit = 2,
+        .tool_limit = 2,
+        .interactive_reserved = 1,
+    }, .{ .tokens = 100_000, .cost_usd = 100, .turns = 1000, .tools = 1000 });
+    const def = Definition{
+        .name = "batch",
+        .tools = &READ_TOOLS,
+        .permission = .read_only,
+        .workspace_mode = .shared_read_only,
+        .budget = .{ .tokens = 10, .cost_usd = 0.1, .turns = 1, .tools = 1 },
+    };
+    for (0..8) |i| {
+        switch (mgr.spawnCustom(null, def, std.fmt.allocPrint(a, "job {d}", .{i}) catch "job", .{})) {
+            .ok => {},
+            .err => return error.TestUnexpectedResult,
+        }
+    }
+    var dc = DelayExecCtx{ .io = io };
+    _ = mgr.drain(.{ .ctx = @ptrCast(&dc), .run = delayExecRun }, 200);
+    try std.testing.expectEqual(@as(usize, 8), dc.total);
+    try std.testing.expectEqual(@as(usize, 2), dc.max_active); // provider_limit=2 < max_active=3
+
+    // Raising the provider cap makes max_active the binding limit.
+    mgr.limits.provider_limit = 8;
+    mgr.limits.max_active = 2;
+    mgr.limits.interactive_reserved = 0;
+    dc.max_active = 0;
+    dc.total = 0;
+    for (0..6) |i| {
+        switch (mgr.spawnCustom(null, def, std.fmt.allocPrint(a, "job2 {d}", .{i}) catch "job", .{})) {
+            .ok => {},
+            .err => return error.TestUnexpectedResult,
+        }
+    }
+    _ = mgr.drain(.{ .ctx = @ptrCast(&dc), .run = delayExecRun }, 200);
+    try std.testing.expectEqual(@as(usize, 6), dc.total);
+    try std.testing.expectEqual(@as(usize, 2), dc.max_active);
+    for (mgr.records.items) |r| try std.testing.expectEqual(Status.completed, r.status);
+
+    // Global tool permits are bounded and released in FIFO wait order.
+    const ToolGate = struct {
+        mgr: *Manager,
+        io: Io,
+        mutex: Io.Mutex = .init,
+        active: usize = 0,
+        max_active: usize = 0,
+        acquired: usize = 0,
+        fn run(self: *@This()) void {
+            if (!self.mgr.acquireToolPermit()) return;
+            self.mutex.lockUncancelable(self.io);
+            self.active += 1;
+            self.acquired += 1;
+            self.max_active = @max(self.max_active, self.active);
+            self.mutex.unlock(self.io);
+            self.io.sleep(.fromMilliseconds(8), .awake) catch {};
+            self.mutex.lockUncancelable(self.io);
+            self.active -= 1;
+            self.mutex.unlock(self.io);
+            self.mgr.releaseToolPermit();
+        }
+    };
+    var gate = ToolGate{ .mgr = &mgr, .io = io };
+    var gate_threads: [6]std.Thread = undefined;
+    for (&gate_threads) |*t| t.* = try std.Thread.spawn(.{}, ToolGate.run, .{&gate});
+    for (gate_threads) |t| t.join();
+    try std.testing.expectEqual(@as(usize, 6), gate.acquired);
+    try std.testing.expectEqual(@as(usize, 2), gate.max_active);
+
+    // Waiting (`.wait`) agents release their worker permit and requeue behind other work.
+    const WaitCtx = struct {
+        io: Io,
+        attempts: std.StringHashMapUnmanaged(usize) = .empty,
+        order: [8][]const u8 = undefined,
+        order_len: usize = 0,
+        first: []const u8 = "",
+        fn run(ctx: *anyopaque, mgr2: *Manager, id: []const u8) ExecResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const gop = self.attempts.getOrPut(mgr2.a, id) catch return .{ .outcome = .failed };
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            gop.value_ptr.* += 1;
+            if (self.order_len < self.order.len) {
+                self.order[self.order_len] = id;
+                self.order_len += 1;
+            }
+            if (std.mem.eql(u8, id, self.first) and gop.value_ptr.* == 1) {
+                _ = self.io;
+                return .{ .outcome = .wait };
+            }
+            return .{ .outcome = .completed, .summary = "ok" };
+        }
+    };
+    var wait_mgr = try Manager.init(io, a, "/tmp/tokencode-agents-conc-wait-state", base, reg, .{
+        .max_agents = 4,
+        .max_active = 1,
+        .provider_limit = 1,
+        .interactive_reserved = 0,
+    }, .{ .tokens = 10_000, .cost_usd = 10, .turns = 100, .tools = 100 });
+    defer fsutil.removeTree(io, "/tmp/tokencode-agents-conc-wait-state");
+    fsutil.removeTree(io, "/tmp/tokencode-agents-conc-wait-state");
+    const w1 = switch (wait_mgr.spawnCustom(null, def, "wait1", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const w2 = switch (wait_mgr.spawnCustom(null, def, "wait2", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    var wc = WaitCtx{ .io = io, .first = w1 };
+    _ = wait_mgr.drain(.{ .ctx = @ptrCast(&wc), .run = WaitCtx.run }, 50);
+    try std.testing.expectEqual(Status.completed, wait_mgr.find(w1).?.status);
+    try std.testing.expectEqual(Status.completed, wait_mgr.find(w2).?.status);
+    try std.testing.expectEqual(@as(usize, 3), wc.order_len);
+    try std.testing.expect(std.mem.eql(u8, wc.order[0], w1));
+    try std.testing.expect(std.mem.eql(u8, wc.order[1], w2));
+    try std.testing.expect(std.mem.eql(u8, wc.order[2], w1));
+    try std.testing.expectEqual(@as(usize, 2), wc.attempts.get(w1).?);
+    try std.testing.expectEqual(@as(usize, 1), wc.attempts.get(w2).?);
+
+    // Cancellation while an agent is running is finalized deterministically after it returns.
+    const CancelCtx = struct {
+        io: Io,
+        target: []const u8 = "",
+        started: std.atomic.Value(bool) = .init(false),
+        fn run(ctx: *anyopaque, mgr2: *Manager, id: []const u8) ExecResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (!std.mem.eql(u8, id, self.target)) return .{ .outcome = .completed, .summary = "other" };
+            self.started.store(true, .release);
+            var i: usize = 0;
+            while (i < 500) : (i += 1) {
+                if (mgr2.cancelRequested(id) or core.requested()) break;
+                self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+            return .{ .outcome = .completed, .summary = "should become canceled" };
+        }
+    };
+    const c1 = switch (wait_mgr.spawnCustom(null, def, "cancel-me", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const c2 = switch (wait_mgr.spawnCustom(null, def, "keep-going", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    var cc = CancelCtx{ .io = io, .target = c1 };
+    const DrainThread = struct {
+        fn run(m: *Manager, ex: Executor) void {
+            _ = m.drain(ex, 200);
+        }
+    };
+    var drain_thread = try std.Thread.spawn(.{}, DrainThread.run, .{ &wait_mgr, Executor{ .ctx = @ptrCast(&cc), .run = CancelCtx.run } });
+    var spin: usize = 0;
+    while (!cc.started.load(.acquire) and spin < 500) : (spin += 1) io.sleep(.fromMilliseconds(1), .awake) catch {};
+    try std.testing.expect(cc.started.load(.acquire));
+    _ = wait_mgr.cancel(c1);
+    drain_thread.join();
+    try std.testing.expectEqual(Status.canceled, wait_mgr.find(c1).?.status);
+    try std.testing.expectEqual(Status.completed, wait_mgr.find(c2).?.status);
+}
+
+test "agent scheduler fairness across roots and reserved interactive capacity under fan-out" {
+    const io = std.testing.io;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = "/tmp/tokencode-agents-fair-base";
+    fsutil.removeTree(io, base);
+    fsutil.makePath(io, base);
+    defer fsutil.removeTree(io, base);
+    fsutil.writeFile(io, a, std.fs.path.join(a, &.{ base, "x.txt" }) catch "", "x\n", null) catch {};
+    const reg = try DefinitionRegistry.builtin(a);
+    const read_def = Definition{
+        .name = "reader",
+        .tools = &READ_TOOLS,
+        .permission = .read_only,
+        .workspace_mode = .shared_read_only,
+        .budget = .{ .tokens = 50, .cost_usd = 0.1, .turns = 1, .tools = 2 },
+    };
+    const parent_def = Definition{
+        .name = "parent",
+        .tools = &READ_TOOLS,
+        .permission = .read_only,
+        .workspace_mode = .shared_read_only,
+        .allow_spawn = true,
+        .max_depth = 2,
+        .max_children = 2,
+        .budget = .{ .tokens = 100, .cost_usd = 1.0, .turns = 2, .tools = 10 },
+    };
+
+    // Deterministic round-robin service across independent roots (max_active=1).
+    const state1 = "/tmp/tokencode-agents-fair-state1";
+    fsutil.removeTree(io, state1);
+    defer fsutil.removeTree(io, state1);
+    var fair = try Manager.init(io, a, state1, base, reg, .{
+        .max_agents = 16,
+        .max_depth = 3,
+        .max_children = 4,
+        .max_active = 1,
+        .provider_limit = 1,
+        .interactive_reserved = 0,
+    }, .{ .tokens = 100_000, .cost_usd = 100, .turns = 1000, .tools = 1000 });
+    const pa = switch (fair.spawnCustom(null, parent_def, "parent A", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const ca = switch (fair.spawnCustom(pa, read_def, "child A", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const pb = switch (fair.spawnCustom(null, parent_def, "parent B", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const cb = switch (fair.spawnCustom(pb, read_def, "child B", .{})) {
+        .ok => |id| id,
+        .err => return error.TestUnexpectedResult,
+    };
+    const OrderCtx = struct {
+        order: [8][]const u8 = undefined,
+        len: usize = 0,
+        fn run(ctx: *anyopaque, mgr: *Manager, id: []const u8) ExecResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = mgr;
+            if (self.len < self.order.len) {
+                self.order[self.len] = id;
+                self.len += 1;
+            }
+            return .{ .outcome = .completed, .summary = "ok" };
+        }
+    };
+    var oc = OrderCtx{};
+    _ = fair.drain(.{ .ctx = @ptrCast(&oc), .run = OrderCtx.run }, 20);
+    try std.testing.expectEqual(@as(usize, 4), oc.len);
+    try std.testing.expect(std.mem.eql(u8, oc.order[0], ca));
+    try std.testing.expect(std.mem.eql(u8, oc.order[1], cb));
+    try std.testing.expect(std.mem.eql(u8, oc.order[2], pa));
+    try std.testing.expect(std.mem.eql(u8, oc.order[3], pb));
+
+    // 64-agent batch fan-out with 8 worker slots: batch is capped at 7 to reserve one slot for an
+    // interactive agent that arrives mid-run and starts before the batch drains.
+    const state2 = "/tmp/tokencode-agents-fair-state2";
+    fsutil.removeTree(io, state2);
+    defer fsutil.removeTree(io, state2);
+    var mgr = try Manager.init(io, a, state2, base, reg, .{
+        .max_agents = 80,
+        .max_depth = 1,
+        .max_children = 0,
+        .max_active = 8,
+        .provider_limit = 8,
+        .tool_limit = 8,
+        .interactive_reserved = 1,
+    }, .{ .tokens = 1_000_000, .cost_usd = 1000, .turns = 100_000, .tools = 100_000 });
+    for (0..64) |i| {
+        switch (mgr.spawnCustom(null, read_def, std.fmt.allocPrint(a, "batch {d}", .{i}) catch "batch", .{})) {
+            .ok => {},
+            .err => return error.TestUnexpectedResult,
+        }
+    }
+    const FanCtx = struct {
+        io: Io,
+        mutex: std.Io.Mutex = .init,
+        cond: std.Io.Condition = .init,
+        release_batch: bool = false,
+        batch_started: std.atomic.Value(usize) = .init(0),
+        batch_done: std.atomic.Value(usize) = .init(0),
+        interactive_started: std.atomic.Value(bool) = .init(false),
+        interactive_at_batch_done: std.atomic.Value(usize) = .init(999),
+        active: usize = 0,
+        max_active: usize = 0,
+        batch_active: usize = 0,
+        max_batch_active: usize = 0,
+        fn run(ctx: *anyopaque, mgr2: *Manager, id: []const u8) ExecResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const inter = mgr2.isInteractive(id);
+            self.mutex.lockUncancelable(self.io);
+            self.active += 1;
+            if (self.active > self.max_active) self.max_active = self.active;
+            if (!inter) {
+                self.batch_active += 1;
+                if (self.batch_active > self.max_batch_active) self.max_batch_active = self.batch_active;
+                _ = self.batch_started.fetchAdd(1, .acq_rel);
+                while (!self.release_batch) self.cond.waitUncancelable(self.io, &self.mutex);
+            } else {
+                self.interactive_started.store(true, .release);
+                _ = self.interactive_at_batch_done.cmpxchgStrong(999, self.batch_done.load(.acquire), .release, .monotonic);
+            }
+            self.mutex.unlock(self.io);
+            self.mutex.lockUncancelable(self.io);
+            self.active -= 1;
+            if (!inter) self.batch_active -= 1;
+            self.mutex.unlock(self.io);
+            if (!inter) _ = self.batch_done.fetchAdd(1, .release);
+            return .{ .outcome = .completed, .summary = "ok" };
+        }
+    };
+    var fan = FanCtx{ .io = io };
+    const DrainThread = struct {
+        fn run(m: *Manager, ex: Executor) void {
+            _ = m.drain(ex, 10_000);
+        }
+    };
+    var drain_thread = try std.Thread.spawn(.{}, DrainThread.run, .{ &mgr, Executor{ .ctx = @ptrCast(&fan), .run = FanCtx.run } });
+    var spun: usize = 0;
+    while (fan.batch_started.load(.acquire) < 7 and spun < 1000) : (spun += 1) io.sleep(.fromMilliseconds(1), .awake) catch {};
+    try std.testing.expectEqual(@as(usize, 7), fan.batch_started.load(.acquire));
+    switch (mgr.spawnCustom(null, read_def, "interactive request", .{ .interactive = true })) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    spun = 0;
+    while (!fan.interactive_started.load(.acquire) and spun < 1000) : (spun += 1) io.sleep(.fromMilliseconds(1), .awake) catch {};
+    try std.testing.expect(fan.interactive_started.load(.acquire));
+    fan.mutex.lockUncancelable(io);
+    fan.release_batch = true;
+    fan.cond.broadcast(io);
+    fan.mutex.unlock(io);
+    drain_thread.join();
+    try std.testing.expectEqual(@as(usize, 0), fan.interactive_at_batch_done.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 64), fan.batch_done.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 7), fan.max_batch_active);
+    try std.testing.expectEqual(@as(usize, 8), fan.max_active);
+    var completed: usize = 0;
+    for (mgr.records.items) |r| {
+        if (r.status == .completed) completed += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 65), completed);
 }

@@ -22,6 +22,7 @@ const workflow = @import("workflow.zig");
 const config_mod = @import("config.zig");
 const sandbox = @import("sandbox.zig");
 const permissions = @import("permissions.zig");
+const scheduler = @import("scheduler.zig");
 
 pub const VERSION = "0.1.1";
 pub const PROTOCOL_VERSION = "1.0";
@@ -69,14 +70,23 @@ pub fn capabilitiesJ(a: Allocator) !J {
 }
 
 var sdk_io: Io = undefined;
-var sdk_notify_enabled: bool = false;
+var sdk_notify_enabled = std.atomic.Value(bool).init(false);
+var sdk_stream_mutex: Io.Mutex = .init;
+var sdk_stream_file: ?Io.File = null;
 fn coreIo() Io {
     return sdk_io;
 }
 
+fn writeStreamLine(io: Io, file: Io.File, line: []const u8) void {
+    sdk_stream_mutex.lockUncancelable(io);
+    defer sdk_stream_mutex.unlock(io);
+    file.writeStreamingAll(io, line) catch return;
+    file.writeStreamingAll(io, "\n") catch {};
+}
+
 fn emitRpcNotification(method: []const u8, params: J) void {
-    if (!sdk_notify_enabled) return;
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    if (!sdk_notify_enabled.load(.acquire)) return;
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var o = JS.obj();
@@ -85,8 +95,8 @@ fn emitRpcNotification(method: []const u8, params: J) void {
     JS.put(a, &o, "params", params) catch return;
     const line = JS.compact(a, o) catch return;
     const io = sdk_io;
-    Io.File.stdout().writeStreamingAll(io, line) catch return;
-    Io.File.stdout().writeStreamingAll(io, "\n") catch {};
+    const file = sdk_stream_file orelse Io.File.stdout();
+    writeStreamLine(io, file, line);
 }
 
 fn sdkObserver(_: *anyopaque, kind: []const u8, data: J) void {
@@ -652,36 +662,296 @@ pub fn handleLine(io: Io, a: Allocator, line: []const u8, state: *StdioState) ?J
     return rpcResponse(a, id, res);
 }
 
-pub fn runStdio(io: Io, a: Allocator) i32 {
+pub const StdioHandlerFn = *const fn (ctx: ?*anyopaque, io: Io, a: Allocator, method: []const u8, params: J) CallResult;
+
+pub const StdioOptions = struct {
+    /// Optional file paths for hermetic tests; defaults are stdin/stdout.
+    in_path: ?[]const u8 = null,
+    out_path: ?[]const u8 = null,
+    /// Bounded concurrent request handlers.
+    max_in_flight: usize = 16,
+    /// Bounded pending queue; the reader blocks (backpressure) when full.
+    queue_capacity: usize = 64,
+    /// Grace period for in-flight requests to drain after shutdown/EOF before cancellation.
+    drain_timeout_ms: u64 = 5000,
+    /// Test/embedding hook; null uses the built-in `dispatch`.
+    handler: ?StdioHandlerFn = null,
+    handler_ctx: ?*anyopaque = null,
+};
+
+const ServerHandler = struct {
+    func: StdioHandlerFn,
+    ctx: ?*anyopaque,
+};
+
+const ServerJob = struct {
+    arena: std.heap.ArenaAllocator,
+    method: []const u8,
+    params: J,
+    id: J,
+    has_id: bool,
+    key: []const u8 = "",
+    cancel: std.atomic.Value(bool) = .init(false),
+};
+
+const ServerShared = struct {
+    io: Io,
+    out: Io.File,
+    mutex: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    queue: std.ArrayList(*ServerJob) = .empty,
+    active: std.StringHashMapUnmanaged(*ServerJob) = .empty,
+    active_jobs: usize = 0,
+    queue_cap: usize = 64,
+    reader_done: bool = false,
+    stopping: bool = false,
+    drain_timeout_ms: u64 = 5000,
+    handler: ?ServerHandler = null,
+
+    fn sendLine(self: *ServerShared, line: []const u8) void {
+        // Share the process-level stream lock with notification emission so protocol lines
+        // can never interleave on stdout.
+        writeStreamLine(self.io, self.out, line);
+    }
+
+    fn sendResponse(self: *ServerShared, a: Allocator, id: J, result: CallResult) void {
+        const resp = rpcResponse(a, id, result);
+        const line = JS.compact(a, resp) catch return;
+        self.sendLine(line);
+    }
+
+    fn cancelByKey(self: *ServerShared, key: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        if (self.active.get(key)) |job| job.cancel.store(true, .release);
+        self.mutex.unlock(self.io);
+    }
+
+    fn waitWorkers(self: *ServerShared) void {
+        self.mutex.lockUncancelable(self.io);
+        self.reader_done = true;
+        self.cond.broadcast(self.io);
+        const timeout_s = @as(f64, @floatFromInt(self.drain_timeout_ms)) / 1000.0;
+        const deadline = core.now() + timeout_s;
+        while (self.active_jobs > 0 and core.now() < deadline) {
+            self.mutex.unlock(self.io);
+            self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            self.mutex.lockUncancelable(self.io);
+        }
+        if (self.active_jobs > 0) {
+            // Grace period expired: request cancellation of every queued/running job and wait
+            // for handlers to observe their per-request token and return cleanly.
+            var it = self.active.iterator();
+            while (it.next()) |e| e.value_ptr.*.cancel.store(true, .release);
+            self.cond.broadcast(self.io);
+            while (self.active_jobs > 0) {
+                self.mutex.unlock(self.io);
+                self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+                self.mutex.lockUncancelable(self.io);
+            }
+        }
+        self.stopping = true;
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+    }
+};
+
+fn serverWorker(shared: *ServerShared) void {
+    const io = shared.io;
+    while (true) {
+        shared.mutex.lockUncancelable(io);
+        while (shared.queue.items.len == 0 and !shared.reader_done and !shared.stopping) {
+            shared.cond.waitUncancelable(io, &shared.mutex);
+        }
+        if (shared.queue.items.len == 0) {
+            shared.mutex.unlock(io);
+            return;
+        }
+        const job = shared.queue.orderedRemove(0);
+        shared.mutex.unlock(io);
+        const ja = job.arena.allocator();
+        var res: CallResult = undefined;
+        if (job.cancel.load(.acquire) or core.cancel_requested.load(.acquire)) {
+            res = .{ .err = .{ .code = -32800, .message = "request cancelled" } };
+        } else {
+            core.setRequestCancel(&job.cancel);
+            res = if (shared.handler) |h| h.func(h.ctx, io, ja, job.method, job.params) else dispatch(io, ja, job.method, job.params);
+            core.setRequestCancel(null);
+            if (job.cancel.load(.acquire) or core.cancel_requested.load(.acquire)) res = .{ .err = .{ .code = -32800, .message = "request cancelled" } };
+        }
+        if (job.has_id) shared.sendResponse(ja, job.id, res);
+        shared.mutex.lockUncancelable(io);
+        if (job.key.len != 0) _ = shared.active.remove(job.key);
+        if (shared.active_jobs > 0) shared.active_jobs -= 1;
+        shared.cond.broadcast(io);
+        shared.mutex.unlock(io);
+        job.arena.deinit();
+        std.heap.c_allocator.destroy(job);
+    }
+}
+
+const ShutdownRequest = struct {
+    arena: std.heap.ArenaAllocator,
+    has_id: bool,
+    id: J,
+};
+
+fn destroyShutdown(req: *ShutdownRequest) void {
+    req.arena.deinit();
+}
+
+fn serverReadFailure(shared: *ServerShared, msg: []const u8) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    shared.sendResponse(a, .null, .{ .err = .{ .code = -32700, .message = msg } });
+}
+
+pub fn runStdioWith(io: Io, a: Allocator, options: StdioOptions) i32 {
+    const in_file: Io.File = if (options.in_path) |p|
+        Io.Dir.cwd().openFile(io, p, .{}) catch return 1
+    else
+        Io.File.stdin();
+    defer if (options.in_path != null) in_file.close(io);
+    const out_file: Io.File = if (options.out_path) |p|
+        Io.Dir.cwd().createFile(io, p, .{ .truncate = true }) catch return 1
+    else
+        Io.File.stdout();
+    defer if (options.out_path != null) out_file.close(io);
+
+    var shared = ServerShared{
+        .io = io,
+        .out = out_file,
+        .queue_cap = @max(1, options.queue_capacity),
+        .drain_timeout_ms = options.drain_timeout_ms,
+        .handler = if (options.handler) |h| .{ .func = h, .ctx = options.handler_ctx } else null,
+    };
     sdk_io = io;
-    sdk_notify_enabled = true;
-    defer sdk_notify_enabled = false;
-    var state = StdioState{};
-    const stdin = Io.File.stdin();
+    sdk_notify_enabled.store(true, .release);
+    sdk_stream_mutex.lockUncancelable(io);
+    sdk_stream_file = out_file;
+    sdk_stream_mutex.unlock(io);
+    defer {
+        sdk_notify_enabled.store(false, .release);
+        sdk_stream_mutex.lockUncancelable(io);
+        sdk_stream_file = null;
+        sdk_stream_mutex.unlock(io);
+        shared.queue.deinit(std.heap.c_allocator);
+        shared.active.deinit(std.heap.c_allocator);
+    }
+
+    const worker_cap = 64;
+    const n_workers = @min(@max(1, options.max_in_flight), worker_cap);
+    var threads: [worker_cap]std.Thread = undefined;
+    var spawned: usize = 0;
+    for (0..n_workers) |_| {
+        threads[spawned] = std.Thread.spawn(.{}, serverWorker, .{&shared}) catch break;
+        spawned += 1;
+    }
+    if (spawned == 0) return 1;
+    defer for (threads[0..spawned]) |t| t.join();
+
     const rbuf = a.alloc(u8, MAX_LINE + 2) catch return 1;
     defer a.free(rbuf);
-    var reader = stdin.reader(io, rbuf);
-    var stdout = Io.File.stdout();
+    var reader = in_file.reader(io, rbuf);
+    var shutdown: ?ShutdownRequest = null;
+    defer if (shutdown) |*s| destroyShutdown(s);
+
     while (true) {
         const maybe_line = reader.interface.takeDelimiter('\n') catch |e| {
-            const resp = if (e == error.StreamTooLong) rpcError(a, .null, -32700, "request line too long") else rpcError(a, .null, -32700, "read error");
-            const out = JS.compact(a, resp) catch "{}";
-            stdout.writeStreamingAll(io, out) catch {};
-            stdout.writeStreamingAll(io, "\n") catch {};
+            if (e == error.StreamTooLong) serverReadFailure(&shared, "request line too long") else serverReadFailure(&shared, "read error");
             break;
         };
         const line = maybe_line orelse break;
         const trimmed = std.mem.trim(u8, line, " \t\r\n");
-        if (trimmed.len != 0) {
-            if (handleLine(io, a, line, &state)) |resp| {
-                const out = JS.compact(a, resp) catch "{}";
-                stdout.writeStreamingAll(io, out) catch {};
-                stdout.writeStreamingAll(io, "\n") catch {};
-            }
+        if (trimmed.len == 0) continue;
+
+        var line_arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        const ja = line_arena.allocator();
+        const parsed = JS.parse(ja, trimmed) catch {
+            shared.sendResponse(ja, .null, .{ .err = .{ .code = -32700, .message = "parse error" } });
+            line_arena.deinit();
+            continue;
+        };
+        if (parsed != .object) {
+            shared.sendResponse(ja, .null, .{ .err = .{ .code = -32600, .message = "invalid request" } });
+            line_arena.deinit();
+            continue;
         }
-        if (state.shutdown) return 0;
+        const has_id = JS.get(parsed, "id") != null;
+        const id: J = JS.get(parsed, "id") orelse .null;
+        const version_ok = std.mem.eql(u8, JS.string(parsed, "jsonrpc") orelse "", "2.0");
+        const method_opt = JS.string(parsed, "method");
+        if (!version_ok or method_opt == null) {
+            if (has_id) shared.sendResponse(ja, id, .{ .err = .{ .code = -32600, .message = if (!version_ok) "jsonrpc must be \"2.0\"" else "missing method" } });
+            line_arena.deinit();
+            continue;
+        }
+        const method = method_opt.?;
+        const params = JS.get(parsed, "params") orelse JS.obj();
+        if (std.mem.eql(u8, method, "notifications/cancelled") or std.mem.eql(u8, method, "$/cancelRequest")) {
+            const cancel_id = JS.get(params, "requestId") orelse JS.get(params, "id");
+            if (cancel_id) |cid| {
+                if (JS.compact(ja, cid)) |key| shared.cancelByKey(key) else |_| {}
+            }
+            line_arena.deinit();
+            continue;
+        }
+        if (std.mem.eql(u8, method, "shutdown")) {
+            shutdown = .{ .arena = line_arena, .has_id = has_id, .id = id };
+            break;
+        }
+        const job = std.heap.c_allocator.create(ServerJob) catch {
+            line_arena.deinit();
+            return 1;
+        };
+        job.* = .{
+            .arena = line_arena,
+            .method = method,
+            .params = params,
+            .id = id,
+            .has_id = has_id,
+        };
+        // Bounded pending queue: block the reader (transport backpressure) when full.
+        shared.mutex.lockUncancelable(io);
+        while (shared.queue.items.len >= shared.queue_cap and !shared.stopping) {
+            shared.cond.waitUncancelable(io, &shared.mutex);
+        }
+        if (shared.stopping) {
+            shared.mutex.unlock(io);
+            job.arena.deinit();
+            std.heap.c_allocator.destroy(job);
+            break;
+        }
+        if (has_id) {
+            job.key = JS.compact(job.arena.allocator(), id) catch "";
+            if (job.key.len != 0) shared.active.put(std.heap.c_allocator, job.key, job) catch {};
+        }
+        shared.queue.append(std.heap.c_allocator, job) catch {
+            if (job.key.len != 0) _ = shared.active.remove(job.key);
+            shared.mutex.unlock(io);
+            job.arena.deinit();
+            std.heap.c_allocator.destroy(job);
+            break;
+        };
+        shared.active_jobs += 1;
+        shared.cond.signal(io);
+        shared.mutex.unlock(io);
+    }
+
+    // Shutdown/EOF: drain bounded workers, then cancel anything still outstanding.
+    shared.waitWorkers();
+    for (threads[0..spawned]) |t| t.join();
+    spawned = 0;
+    if (shutdown) |*s| {
+        var ok_obj = JS.obj();
+        JS.putBool(s.arena.allocator(), &ok_obj, "ok", true) catch {};
+        if (s.has_id) shared.sendResponse(s.arena.allocator(), s.id, .{ .ok = ok_obj });
     }
     return 0;
+}
+
+pub fn runStdio(io: Io, a: Allocator) i32 {
+    return runStdioWith(io, a, .{});
 }
 
 pub fn callJson(io: Io, a: Allocator, method: []const u8, params_json: []const u8) ![]u8 {
@@ -784,4 +1054,239 @@ test "SDK session lifecycle, tools, feature gating and agent spawn" {
     const can = dispatch(io, a, "agent.cancel", cp);
     try std.testing.expect(can == .ok);
     try std.testing.expectEqualStrings("canceled", JS.string(can.ok, "status").?);
+}
+
+test "stdio JSON-RPC handles concurrent requests, notifications/cancelled and ordered shutdown" {
+    const io = std.testing.io;
+    core.clear();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const in_path = "/tmp/tokencode-sdk-stdio-conc-in.jsonl";
+    const out_path = "/tmp/tokencode-sdk-stdio-conc-out.jsonl";
+    defer fsutil.removeFile(io, in_path);
+    defer fsutil.removeFile(io, out_path);
+
+    const Handler = struct {
+        io: Io,
+        mutex: Io.Mutex = .init,
+        active: usize = 0,
+        max_active: usize = 0,
+        echos: std.atomic.Value(usize) = .init(0),
+        fn handle(ctx: ?*anyopaque, io2: Io, alloc: Allocator, method: []const u8, params: J) CallResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, method, "test.wait")) {
+                var spin: usize = 0;
+                while (spin < 1000 and !core.requested()) : (spin += 1) {
+                    io2.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                return ok(JS.obj());
+            }
+            if (std.mem.eql(u8, method, "test.echo")) {
+                _ = self.echos.fetchAdd(1, .acq_rel);
+                self.mutex.lockUncancelable(io2);
+                self.active += 1;
+                if (self.active > self.max_active) self.max_active = self.active;
+                // Barrier: both concurrent echo handlers must be active together before either
+                // returns, proving real request concurrency deterministically.
+                var spin: usize = 0;
+                while (self.active < 2 and spin < 300) : (spin += 1) {
+                    self.mutex.unlock(io2);
+                    io2.sleep(.fromMilliseconds(1), .awake) catch {};
+                    self.mutex.lockUncancelable(io2);
+                }
+                if (self.active > 0) self.active -= 1;
+                self.mutex.unlock(io2);
+                var o = JS.obj();
+                JS.put(alloc, &o, "v", JS.get(params, "v") orelse .null) catch {};
+                return ok(o);
+            }
+            return errFmt(alloc, -32601, "unknown test method", .{});
+        }
+    };
+    var handler = Handler{ .io = io };
+    const input =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"test.wait\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"test.echo\",\"params\":{\"v\":\"hello\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"test.echo\",\"params\":{\"v\":\"world\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"reason\":\"user\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":\"w2\",\"method\":\"test.wait\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":\"w2\"}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"shutdown\"}\n";
+    fsutil.writeFile(io, a, in_path, input, null) catch return error.TestUnexpectedResult;
+    const rc = runStdioWith(io, a, .{
+        .in_path = in_path,
+        .out_path = out_path,
+        .max_in_flight = 2,
+        .queue_capacity = 4,
+        .drain_timeout_ms = 500,
+        .handler = Handler.handle,
+        .handler_ctx = @ptrCast(&handler),
+    });
+    try std.testing.expectEqual(@as(i32, 0), rc);
+    try std.testing.expectEqual(@as(usize, 2), handler.echos.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), handler.max_active);
+    const raw = fsutil.readFileNoLimit(io, a, out_path) orelse "";
+    var seen_wait1 = false;
+    var seen_wait2 = false;
+    var seen_echo2 = false;
+    var seen_echo3 = false;
+    var seen_shutdown = false;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r\n");
+        if (t.len == 0) continue;
+        const msg = JS.parseMaybe(a, t) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("2.0", JS.string(msg, "jsonrpc").?);
+        const idv = JS.get(msg, "id") orelse return error.TestUnexpectedResult;
+        if (idv == .integer and idv.integer == 1) {
+            const err = JS.get(msg, "error") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(i64, -32800), JS.intField(err, "code"));
+            seen_wait1 = true;
+        } else if (idv == .string and std.mem.eql(u8, idv.string, "w2")) {
+            const err = JS.get(msg, "error") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(i64, -32800), JS.intField(err, "code"));
+            seen_wait2 = true;
+        } else if (idv == .integer and idv.integer == 2) {
+            const res = JS.get(msg, "result") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("hello", JS.string(res, "v").?);
+            seen_echo2 = true;
+        } else if (idv == .integer and idv.integer == 3) {
+            const res = JS.get(msg, "result") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings("world", JS.string(res, "v").?);
+            seen_echo3 = true;
+        } else if (idv == .integer and idv.integer == 4) {
+            try std.testing.expect(JS.truthy(JS.get(JS.get(msg, "result").?, "ok").?));
+            seen_shutdown = true;
+        }
+    }
+    try std.testing.expect(seen_wait1 and seen_wait2 and seen_echo2 and seen_echo3 and seen_shutdown);
+}
+
+test "stdio JSON-RPC bounds workers and cancels slow requests after shutdown grace" {
+    const io = std.testing.io;
+    core.clear();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const in_path = "/tmp/tokencode-sdk-stdio-drain-in.jsonl";
+    const out_path = "/tmp/tokencode-sdk-stdio-drain-out.jsonl";
+    defer fsutil.removeFile(io, in_path);
+    defer fsutil.removeFile(io, out_path);
+
+    const Handler = struct {
+        io: Io,
+        mutex: Io.Mutex = .init,
+        active: usize = 0,
+        max_active: usize = 0,
+        quick: bool = false,
+        total: std.atomic.Value(usize) = .init(0),
+        fn handle(ctx: ?*anyopaque, io2: Io, alloc: Allocator, method: []const u8, params: J) CallResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            _ = method;
+            _ = self.io;
+            _ = self.total.fetchAdd(1, .acq_rel);
+            self.mutex.lockUncancelable(io2);
+            self.active += 1;
+            if (self.active > self.max_active) self.max_active = self.active;
+            self.mutex.unlock(io2);
+            if (self.quick) {
+                io2.sleep(.fromMilliseconds(6), .awake) catch {};
+            } else {
+                var spin: usize = 0;
+                while (spin < 500 and !core.requested()) : (spin += 1) {
+                    io2.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+            }
+            self.mutex.lockUncancelable(io2);
+            if (self.active > 0) self.active -= 1;
+            self.mutex.unlock(io2);
+            var o = JS.obj();
+            JS.put(alloc, &o, "n", JS.get(params, "n") orelse .null) catch {};
+            return ok(o);
+        }
+    };
+
+    // 8 quick requests with 2 workers and a 2-slot queue: all complete, no more than 2 at once.
+    var quick = Handler{ .io = io, .quick = true };
+    var qinput: std.ArrayList(u8) = .empty;
+    defer qinput.deinit(std.testing.allocator);
+    for (1..9) |i| {
+        var req_o = JS.obj();
+        JS.putStr(a, &req_o, "jsonrpc", "2.0") catch {};
+        JS.putInt(a, &req_o, "id", @intCast(i)) catch {};
+        JS.putStr(a, &req_o, "method", "test.slow") catch {};
+        var req_p = JS.obj();
+        JS.putInt(a, &req_p, "n", @intCast(i)) catch {};
+        JS.put(a, &req_o, "params", req_p) catch {};
+        const line = JS.compact(a, req_o) catch "";
+        qinput.appendSlice(std.testing.allocator, line) catch {};
+        qinput.append(std.testing.allocator, '\n') catch {};
+    }
+    qinput.appendSlice(std.testing.allocator, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"shutdown\"}\n") catch {};
+    fsutil.writeFile(io, a, in_path, qinput.items, null) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i32, 0), runStdioWith(io, a, .{
+        .in_path = in_path,
+        .out_path = out_path,
+        .max_in_flight = 2,
+        .queue_capacity = 2,
+        .drain_timeout_ms = 500,
+        .handler = Handler.handle,
+        .handler_ctx = @ptrCast(&quick),
+    }));
+    try std.testing.expectEqual(@as(usize, 8), quick.total.load(.acquire));
+    try std.testing.expect(quick.max_active <= 2);
+    try std.testing.expectEqual(@as(usize, 2), quick.max_active);
+    const qraw = fsutil.readFileNoLimit(io, a, out_path) orelse "";
+    var qcount: usize = 0;
+    var qit = std.mem.splitScalar(u8, qraw, '\n');
+    while (qit.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r\n");
+        if (t.len == 0) continue;
+        const msg = JS.parseMaybe(a, t) orelse return error.TestUnexpectedResult;
+        qcount += 1;
+        if (JS.intField(msg, "id") == 9) {
+            try std.testing.expect(JS.truthy(JS.get(JS.get(msg, "result").?, "ok").?));
+        } else {
+            const res = JS.get(msg, "result") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(JS.intField(msg, "id"), JS.intField(res, "n"));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 9), qcount);
+
+    // Three slow requests + shutdown with a short grace: handlers observe their request token,
+    // return, and all responses are written as clean JSON-RPC cancellation errors.
+    var slow = Handler{ .io = io };
+    fsutil.writeFile(io, a, in_path, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"test.slow\"}\n{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"test.slow\"}\n{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"test.slow\"}\n{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"shutdown\"}\n", null) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(i32, 0), runStdioWith(io, a, .{
+        .in_path = in_path,
+        .out_path = out_path,
+        .max_in_flight = 2,
+        .queue_capacity = 8,
+        .drain_timeout_ms = 15,
+        .handler = Handler.handle,
+        .handler_ctx = @ptrCast(&slow),
+    }));
+    // Two handlers were running; the third queued request is canceled before dispatch.
+    try std.testing.expectEqual(@as(usize, 2), slow.total.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), slow.max_active);
+    const sraw = fsutil.readFileNoLimit(io, a, out_path) orelse "";
+    var canceled_count: usize = 0;
+    var shutdown_seen = false;
+    var sit = std.mem.splitScalar(u8, sraw, '\n');
+    while (sit.next()) |line| {
+        const t = std.mem.trim(u8, line, " \t\r\n");
+        if (t.len == 0) continue;
+        const msg = JS.parseMaybe(a, t) orelse return error.TestUnexpectedResult;
+        if (JS.intField(msg, "id") == 14) {
+            try std.testing.expect(JS.truthy(JS.get(JS.get(msg, "result").?, "ok").?));
+            shutdown_seen = true;
+        } else {
+            const err = JS.get(msg, "error") orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(@as(i64, -32800), JS.intField(err, "code"));
+            canceled_count += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 3), canceled_count);
+    try std.testing.expect(shutdown_seen);
 }

@@ -2,7 +2,7 @@
 
 ## Layers
 
-- **Core primitives**: `core.zig` (time, UUID/hash/random, cancellation flag + SIGINT, atomic helpers), `json.zig`
+- **Core primitives**: `core.zig` (time, UUID/hash/random, global + thread-local request cancellation, SIGINT, atomic helpers), `json.zig`, `scheduler.zig` (bounded `concurrentMap` and mutex-serialized `LockedAllocator` for shared arenas),
   (dynamic JSON with insertion-ordered objects, deep clone, Python-compatible `json.dumps` styles), `fsutil.zig`
   (atomic temp+rename writes, FreeHand JSON files, advisory file locks via `Io.Dir` file locking, tree copy/remove).
 - **Domain**: `config.zig` (typed defaults/overlay preserving unknown keys), `conversation` model lives in
@@ -22,7 +22,7 @@
   record bound by SHA-256 to session+agent+tool+canonical arguments. TUI prompts synchronously; headless/web/SDK wait
   on the broker while `approvals` CLI, legacy `/api/approvals`, API v1 `/api/v1/approvals`, or `/approval.js` resolve it.
   `agents.zig` intersects child/racer definition policies (declared tools/read-only/permissions) before workspace creation.
-- **Phase 8-10 extensions (opt-in)**: `features.zig` gates; `tools.zig` typed built-ins/MCP registry;
+- **Phase 8-10 extensions (opt-in)**: `features.zig` gates (including `parallel_read`); `scheduler.zig` bounded task/allocator helpers; `tools.zig` typed built-ins/MCP registry;
   `sandbox.zig` Linux Landlock/seccomp wrapper; `gitutil.zig` hardened Git; `agents.zig` bounded logical agent manager,
   hierarchical budgets, mailboxes, workspace bindings/leases, sidecar recovery; `race.zig` worktree racers, validation,
   blind judge, selection, safe apply/rollback; `workflow.zig` trusted v1 JSON runner with journal/resume; `sdk.zig`
@@ -49,7 +49,35 @@ and are guarded by `std.Io.Mutex`; each connection task owns a private arena tha
   requests and between stream chunks. MCP stdio/daemon/HTTP reads poll with deadlines. Retry loops use the configured
   retry budgets/limits and backoff.
 - Web turn workers run as separate `tokencode _turn` child processes, giving each turn its own cancellation flag and
-  session lock; interrupt signals the child's process group.
+  session lock; interrupt signals the child's process group. SDK stdio requests run in bounded worker threads with a
+  thread-local request token (`core.request_cancel`) layered under the global cancellation flag.
+
+## Concurrency and scheduling
+
+- `src/scheduler.zig`: `LockedAllocator` serializes an otherwise non-thread-safe allocator (arenas) with an `Io.Mutex`
+  for the manager/race/SDK worker tasks; `concurrentMap` runs a bounded window of `Io.concurrent` tasks and stores
+  per-index results so callers commit in deterministic call order. No task model uses thread-per-logical-agent.
+- `agents.Manager`: all state is guarded by `Io.Mutex` + `Io.Condition`; a drain spawns at most `Limits.max_active`
+  worker threads (also capped by `provider_limit`) from a fixed slot pool. `wait` outcomes release the slot and requeue
+  the record with a new FIFO sequence; descendants settle before ancestors; roots are served round-robin with FIFO
+  order within a root; `interactive_reserved` keeps batch runs at `max_active - reserved` so `SpawnOptions.interactive`
+  agents can use reserved capacity immediately. `Limits.tool_limit` is a manager-wide permit count exposed to tools;
+  cancellation while running is finalized deterministically when the executor returns; persisted non-terminal records
+  recover as `interrupted` and never auto-run.
+- `race.zig`: `racer_concurrency` (auto `min(racer_count, 4)`, max 8) and `validation_concurrency` (1..8) bound task
+  windows; worker results are committed by the coordinator in racer/check order and validation artifacts use per-racer
+  directories. The target repository lock is held only while adding/removing worktrees, so multiple races can execute
+  concurrently against one repository; the real backend allocates through `LockedAllocator`.
+- `parallel_read` (opt-in feature): only consecutive explicitly-allowed pure reads (`read`, `ls`, `glob`, `grep`,
+  `git_status`, `git_diff`) enter a batch (`parallel_read_limit`), with per-call `c_allocator` arenas copied back into
+  the agent allocator before release. Writes, bash/`git_commit`, MCP tools, invalid calls and ask/deny approvals are
+  serialized barriers; `max_tools_per_turn` caps tool execution per model turn (extra calls receive an error result).
+- SDK stdio server (`sdk.runStdioWith`): bounded worker pool plus bounded pending queue (reader blocks for backpressure),
+  a mutex-protected active request map keyed by canonical JSON id, and per-request cancellation tokens. Workers set
+  `core.request_cancel` thread-local before dispatch; `notifications/cancelled` and `$/cancelRequest` set the active
+  token and handlers observe `core.requested()`; canceled responses use JSON-RPC `-32800`. Shutdown/EOF stops reading,
+  waits a grace period for active/queued work, then requests cancellation of all remaining tokens and waits for clean
+  exit before writing the final shutdown response. Responses/notifications share one output mutex.
 
 ## Persistence and compatibility
 

@@ -86,6 +86,9 @@ pub fn defaultConfig(a: Allocator) !J {
     try JS.putBool(a, &c, "progress_updates", false);
     try JS.putNull(a, &c, "max_output_tokens");
     try JS.putBool(a, &c, "parallel_tool_calls", true);
+    try JS.putBool(a, &c, "parallel_read", false);
+    try JS.putInt(a, &c, "parallel_read_limit", 4);
+    try JS.putInt(a, &c, "max_tools_per_turn", 64);
     try JS.putBool(a, &c, "keep_reasoning_items", true);
     var cmp = JS.obj();
     try JS.putBool(a, &cmp, "enabled", false);
@@ -126,6 +129,9 @@ pub fn defaultConfig(a: Allocator) !J {
     try JS.putStr(a, &doc, "progress_updates", "progress instructions and bounded silence reminders; interactive sessions default to true");
     try JS.putStr(a, &doc, "max_output_tokens", "cap on output tokens per model call; null = no cap");
     try JS.putStr(a, &doc, "parallel_tool_calls", "whether the model may emit several tool calls in one turn (they run in order)");
+    try JS.putStr(a, &doc, "parallel_read", "opt-in: run consecutive read-only typed tools (read/ls/glob/grep/git_status/git_diff) concurrently within a turn; writes, bash and approvals stay serialized barriers");
+    try JS.putStr(a, &doc, "parallel_read_limit", "maximum concurrent parallel_read tool executions per turn (1-8, default 4)");
+    try JS.putStr(a, &doc, "max_tools_per_turn", "maximum tool calls executed per model turn; extra calls receive an error result (1-256, default 64)");
     try JS.putStr(a, &doc, "keep_reasoning_items", "keep encrypted reasoning items in the transcript (continuity of reasoning across turns)");
     try JS.putStr(a, &doc, "workdir", "cwd of bash and the base for relative paths");
     try JS.putStr(a, &doc, "bash_timeout_s", "default seconds before a bash command is killed (bash may pass timeout_s per call)");
