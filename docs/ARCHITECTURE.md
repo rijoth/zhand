@@ -1,0 +1,99 @@
+# Architecture notes
+
+## Layers
+
+- **Core primitives**: `core.zig` (time, UUID/hash/random, cancellation flag + SIGINT, atomic helpers), `json.zig`
+  (dynamic JSON with insertion-ordered objects, deep clone, Python-compatible `json.dumps` styles), `fsutil.zig`
+  (atomic temp+rename writes, FreeHand JSON files, advisory file locks via `Io.Dir` file locking, tree copy/remove).
+- **Domain**: `config.zig` (typed defaults/overlay preserving unknown keys), `conversation` model lives in
+  `transcript.zig`/`compaction.zig` over the dynamic JSON values (provider-native item shapes are preserved losslessly
+  in transcripts), `pricing.zig`, `failures.zig`, `settings.zig`, `session.zig`.
+- **Ports/adapters**: `providers/*` (HTTP transport, SSE, Responses/Anthropic/Chat codecs, converters), `process.zig`
+  (child spawn/wait/timeout/process-group kill), `hooks.zig`, `shellenv.zig`, `mcp.zig` (stdio/HTTP/daemon), `auth.zig`
+  (credential store + OAuth), `models.zig` (catalog cache), `trace.zig` (content-addressed call trace), `snapshots.zig`
+  (Git plumbing outside the project repo), `terminals.zig` (POSIX PTY).
+- **Application/runtime**: `agent.zig` (single-agent turn state machine, recovery, compaction orchestration, editable
+  transcript adoption, bash tool, usage/cost accounting), `commands.zig` (account/session/trace/stats/mcp/web handlers and
+  the hidden `_turn` worker), `suggestions.zig` (`_oneshot`, title cleanup), `web.zig`/`workbench.zig` (local server and
+  workbench operations).
+- **Permissions and approvals**: `permissions.zig` parses trusted layered rules (`global` settings ∩ `session` config
+  ∩ named-agent overrides ∩ agent/definition layers) with monotone intersection and allow < ask < deny precedence.
+  Policy evaluation happens in the agent tool gate before execution; `ask` opens a short-lived file-backed approval
+  record bound by SHA-256 to session+agent+tool+canonical arguments. TUI prompts synchronously; headless/web/SDK wait
+  on the broker while `approvals` CLI, legacy `/api/approvals`, API v1 `/api/v1/approvals`, or `/approval.js` resolve it.
+  `agents.zig` intersects child/racer definition policies (declared tools/read-only/permissions) before workspace creation.
+- **Phase 8-10 extensions (opt-in)**: `features.zig` gates; `tools.zig` typed built-ins/MCP registry;
+  `sandbox.zig` Linux Landlock/seccomp wrapper; `gitutil.zig` hardened Git; `agents.zig` bounded logical agent manager,
+  hierarchical budgets, mailboxes, workspace bindings/leases, sidecar recovery; `race.zig` worktree racers, validation,
+  blind judge, selection, safe apply/rollback; `workflow.zig` trusted v1 JSON runner with journal/resume; `sdk.zig`
+  Zig SDK + stdio JSON-RPC; `a2a.zig` A2A card/task store; `adapters.zig` signed webhook verification/replay;
+  `cmd_ext.zig` experimental CLI commands; `c_api.zig` optional C ABI over the SDK.
+- **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` (raw-mode line editor and filtered `/` command menu with Tab
+  completion), `web.zig` + embedded assets under `src/web/` (API v1, resumable SSE, A2A/webhook routes gated off by
+  default).
+
+## Ownership and lifetimes
+
+JSON trees and request/response documents are allocated from an explicit `std.mem.Allocator` (usually a per-request or
+per-agent arena). The agent owns its transcript/meta/config JSON; long-lived file state is written atomically and
+re-read rather than shared by pointer. Shared web-hub event strings and session pid maps use `std.heap.c_allocator`
+and are guarded by `std.Io.Mutex`; each connection task owns a private arena that is freed when the task returns.
+
+## Effects, deadlines, cancellation
+
+- Process execution uses a new process group (`pgid = 0`) and a polling `waitpid` loop that checks the global
+  cancellation flag and a deadline, then sends SIGKILL to `-pid` and reaps. The bash tool streams combined output into a
+  spool file and reads a bounded 4 MB head/tail window.
+- `core.sleep` sleeps in 50 ms slices so SIGINT wakes waits (retries, empty-reply backoff, setup polls).
+- HTTP requests are synchronous over `std.http.Client` with connection-close semantics; cancellation is checked before
+  requests and between stream chunks. MCP stdio/daemon/HTTP reads poll with deadlines. Retry loops use the configured
+  retry budgets/limits and backoff.
+- Web turn workers run as separate `tokencode _turn` child processes, giving each turn its own cancellation flag and
+  session lock; interrupt signals the child's process group.
+
+## Persistence and compatibility
+
+- `fsutil.writeJson` writes `pyjson.indented` (ensure_ascii=False) plus newline via temp+rename, matching FreeHand's
+  session files; new session `config.json`/`session.json` use indented ASCII like the reference. Settings/auth writes use
+  uniquely named temp files and 0600 for credentials.
+- The call trace stores each distinct JSON value once (`blobs.jsonl`) and reconstructs requests from a frame plus shared
+  item prefixes (`requests.jsonl`), verifying the SHA-256 of Python-default JSON bytes.
+- Compaction cuts only at valid turn boundaries, never between a tool call and result; summaries are validated for
+  completeness, refusal, tool calls, and estimated reduction; originals are archived in `log/outputs/`.
+
+## Security posture
+
+- Path capabilities for workbench file APIs reject absolute paths and `..`, resolve real paths, and require containment
+  inside the workspace root (symlink escapes rejected).
+- Web auth requires the loopback Host header, matching Origin when present, JSON Content-Type for POST, and a
+  constant-time match of the per-process token from an HttpOnly SameSite=Strict cookie or Bearer header. CSP is set on
+  the page/static assets.
+- No Authorization header or OAuth/API key value is written into call traces or session files; MCP header/env expansion
+  happens in memory.
+- `bash` remains unsandboxed under the default `legacy_compat` profile; no sandbox claim is made. Opt-in
+  `sandbox_profile` (`workspace_write`, `read_only`, `strict`) uses Linux Landlock filesystems + TCP/socket seccomp
+  denial + rlimits via hidden `_sandbox_exec`, failing closed if unavailable; other platforms fail closed.
+- Phase 8-10 routes/commands/tools are feature-gated (config keys or `TOKENCODE_*`); API v1 requires `--api-v1`, A2A
+  requires `--a2a`, webhooks require `--webhooks` plus a configured HMAC secret. A2A is behind the same loopback web
+  token/cookie/Bearer auth and Host/Origin checks; its task store enforces owner isolation.
+- Typed tools and race/agent workspaces confine paths to canonical capability roots and reject traversal/symlink escape;
+  agent/race/apply operations acquire exclusive workspace/target leases and roll back failed applies with safeguard
+  backups.
+- Permission rules are trusted config only and never derived from model output, tool results, or MCP descriptors;
+  malformed rules fail closed. Approval files are 0600 with lock-protected atomic updates, redact sensitive argument
+  keys in bounded previews, bind one normalized call and agent/session, expire, and cannot be re-decided once terminal.
+  Diagnostics (`status`, `permissions`, health/permissions routes, SDK/TUI) report profile/source/confinement and
+  masked credential-key state only.
+
+## Phase 0 probe findings (Zig 0.16.0)
+
+- `std.Io`/`std.http.Client` POST + chunked/SSE streaming, GET, response headers, and abrupt close work against loopback
+  servers. Connections are created per request and closed (`keep_alive = false`); response and client objects must be
+  heap-stable because `Request.client` points back at the client.
+- `std.process.spawn` supports pipes, explicit env/cwd, and `pgid = 0` to create a process group on Linux/macOS.
+  `waitpid(WNOHANG)` + `poll` drive timeouts/cancellation; `kill(-pid, SIG)` reaches descendants.
+- POSIX PTYs work via libc `openpty` + `fork`/`setsid`/`TIOCSCTTY`/`execve`; master reads use nonblocking fds + `poll`.
+- Python-compatible JSON formatting differences are isolated in `json.zig` (`dumps` styles, shortest-round-trip float
+  formatting, Unicode/ASCII escaping, indentation).
+- `std.json` dynamic values preserve object insertion order (`StringArrayHashMap`), which is required for byte-compatible
+  session/config/trace files.

@@ -1,0 +1,138 @@
+# Pending tasks
+
+Status legend:
+
+- `[ ]` **TODO** — not started
+- `[~]` **IN PROGRESS** — partially implemented or actively being worked
+- `[!]` **BLOCKED** — needs external tooling, credentials, platform, or decision
+- `[x]` **DONE** — implemented, documented, and covered by tests
+
+Update the checkbox and the **Status** column as work lands; add the date and test/file evidence in the Notes column.
+Reference `docs/PARITY.md` for the current capability/limitation matrix.
+
+## Completed baseline (Phase 8–10 core)
+
+- `[x]` **DONE** — Phase 8 bounded multi-agent runtime (`src/agents.zig`, tests in `src/agents.zig` / `tests/extensions.zig`)
+- `[x]` **DONE** — Phase 9 Git-worktree race engine, validation, blind judge, safe apply (`src/race.zig`)
+- `[x]` **DONE** — Phase 10A typed built-in tools + first-class MCP tool exposure (`src/tools.zig`)
+- `[x]` **DONE** — Phase 10B Linux Landlock/seccomp/rlimit sandbox adapter (`src/sandbox.zig`)
+- `[x]` **DONE** — Phase 10C HTTP API v1, resumable SSE, A2A, SDK/stdio JSON-RPC, C ABI, workflows, signed webhooks
+- `[x]` **DONE** — Full Debug + ReleaseSafe suites: 61/61 tests pass; `zig fmt --check` passes
+- `[x]` **DONE** — Permission engine, approval broker, API/SDK/web/TUI approval surfaces, and diagnostics (T-101..T-105, 2026-12-18; 61/61 tests)
+
+## 1. Permissions, approvals, and policy
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-101 | Implement runtime permission engine: global/session/agent/tool scopes, allow/ask/deny precedence, child/racer policy intersection | `[x]` **DONE** (2026-12-18) | `src/permissions.zig`: trusted `permissions` schema (`default`, `tools`, `mcp`, `agents`) parsed into layered policies; monotone intersection, specificity + deny > ask > allow within a layer; global settings ∩ session config ∩ agent overrides ∩ agent/racer definition allowlists/read-only layers. Malformed policy fails closed; model/tool descriptors never edit policy. Property/unit tests for intersection/precedence and effective scopes; `src/agents.zig` intersects child policies before workspace creation; integration tests in `tests/extensions.zig`. |
+| T-102 | Add approval broker with call-digest binding, expiry, approve/deny/timeout/cancel states | `[x]` **DONE** (2026-12-18) | `src/permissions.zig` file broker under `$FREEHAND_HOME/approvals` (0600 atomic JSON, lock-protected): canonical sorted-key argument normalization, SHA-256 digest over session+agent+tool+args, bounded redacted preview, pending/approved/denied/timed_out/canceled states, single-use terminal transitions, short expiry (`approval_timeout_s`, default 60s), interrupt cancellation, binding re-verification before tool execution. Unit tests cover normalization/binding/reuse/expiry/cancel; fake-model agent tests prove deny/ask/approval end-to-end. |
+| T-103 | Add approval APIs/UI: API v1 `/api/v1/approvals`, web approval dialog, TUI prompt, SDK notifications | `[x]` **DONE** (2026-12-18) | API v1 GET list/detail + POST `/api/v1/approvals/{id}/decision`; legacy web `/api/approvals` routes and embedded `/approval.js` dialog (textContent-only rendering, approve-once/deny); TUI synchronous approval prompt; CLI `permissions` and `approvals list|show|approve|deny|cancel`; SDK `approval.list/get/decide/cancel` + `approval.requested`/`approval.resolved` JSON-RPC notifications and `permissions.effective`; default allow compatibility when no `ask` rule is configured. Tests in `tests/extensions.zig` and unit broker tests. |
+| T-104 | Per-server/per-tool MCP permission rules and approval integration | `[x]` **DONE** (2026-12-18) | `mcp.<server>` scalar or `{default, tools}` rules plus exact `tools["mcp__..."]` rules; no explicit server default means no server-wide grant; descriptor text/names only produce sanitized schemas, never policy. Fake stdio MCP test in `tests/extensions.zig` covers server ask + tool deny, sanitized malicious `../danger` name/description, approval once, and blocked execution. |
+| T-105 | Permission diagnostics in status/health/sandbox reports (effective profile, confinement, policy source) | `[x]` **DONE** (2026-12-18) | Diagnostics JSON (`profile`, `default`, `policy_source`, sources, rule counts, broker/timeout, masked credential key state, nested sandbox confinement report) exposed through `tokencode status`, `tokencode permissions`, `/api/health`, `/api/permissions`, API v1 `/api/v1/health`, `/api/v1/permissions`, SDK capabilities/`permissions.effective`, and TUI `/permissions`; tests assert profile/source/confinement and that secret env/request values never appear. |
+
+## 2. Concurrency and scheduling
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-201 | Bounded concurrent AgentManager execution (logical agents, not thread-per-agent) | `[ ]` **TODO** | Respect `max_active` / provider/tool limits; waiting agents hold no worker permits; deterministic cancellation/recovery. |
+| T-202 | Bounded concurrent racer execution and concurrent validation runs | `[ ]` **TODO** | Preserve per-race caps; freeze/collect artifacts safely; stress tests with multiple races/shared repo lock. |
+| T-203 | Opt-in parallel execution for `parallel_read` tools (`ls`, `glob`, `grep`, `git_status`, `git_diff`, `read`), call-order result commit | `[ ]` **TODO** | Writes/processes/approvals stay serialized barriers; per-turn tool limit. |
+| T-204 | Concurrent stdio JSON-RPC request handling and real `notifications/cancelled` cancellation | `[ ]` **TODO** | Bounded in-flight requests, backpressure, shutdown drains/cancels cleanly. |
+| T-205 | Scheduler fairness/reserved interactive capacity for fan-out load | `[ ]` **TODO** | Add deterministic fairness tests and stress scenario (64 agents, 8 effects). |
+
+## 3. Network tools (`network_tools`)
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-301 | Implement typed `webfetch` behind `network_tools` with URL/SSRF policy | `[ ]` **TODO** | HTTP(S) only by default; reject loopback/private/link-local/metadata addresses; DNS resolve + connect-time checks, redirect revalidation, size/decompression/content-type/time caps, untrusted-content markers. |
+| T-302 | Implement typed `websearch` provider client behind `network_tools` | `[ ]` **TODO** | Auth via auth store/env; configurable provider/endpoint; bounded results; no credential leakage in trace/logs. |
+| T-303 | Network-tool security suite (SSRF, redirects, DNS rebinding, content bombs, wrong content-type, timeouts) | `[ ]` **TODO** | Fake-server tests; verifies legacy/default requests remain unchanged with feature off. |
+| T-304 | Per-domain/network allow rules + approval integration | `[ ]` **TODO** | Enforced in-process for typed tools; unsandboxed bash cannot claim network confinement. |
+
+## 4. MCP hardening
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-401 | Registry revision/prompt fingerprint recording and cache invalidation on server config changes | `[ ]` **TODO** | Record revision in request/prompt fingerprint; refresh within bounded window (currently 10s in-memory cache). |
+| T-402 | MCP reconnect/disconnect/backoff handling and disabled/failed server reporting | `[ ]` **TODO** | Failed servers do not block sessions unless required; surface typed server/tool errors. |
+| T-403 | MCP schema validation/projection limits and malicious descriptor tests | `[ ]` **TODO** | Reject unsupported/oversized schemas; sanitize names; bounded descriptions/results/resources/images. |
+| T-404 | Persistent daemon integration for first-class MCP tools where configured | `[ ]` **TODO** | Reuse daemon socket path/permissions; preserve CLI/daemon behavior. |
+
+## 5. Agents and race engine edge cases
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-501 | Real-provider fake-server end-to-end race test through `race.realBackend` (racers + judge) | `[ ]` **TODO** | Real Git worktrees, tool-using racers, objective checks, blind judge JSON/repair/abstain. |
+| T-502 | Race non-Git copy-fallback workspace adapter with bounded manifest | `[ ]` **TODO** | Reject unsafe/special/symlink/huge workspaces; preserve modes/executable bits where supported. |
+| T-503 | Race apply failure injection and rollback matrix across every apply phase | `[ ]` **TODO** | Crash mid-apply, target moved/dirty, conflict, rollback failure surfacing, idempotent reapply. |
+| T-504 | Multi-judge agreement, deterministic tie policies, and objective weighting policy versioning | `[ ]` **TODO** | Score validation/repair-once already exists; record policy version in decision digest. |
+| T-505 | AgentManager resume policy and orphan process/worktree cleanup with audit | `[ ]` **TODO** | Explicit trusted policy for resume; never auto-execute interrupted children; report cleanup failures/paths. |
+| T-506 | Manager-managed Git worktree binding for agents and nested `spawn_agent` real-turn test | `[ ]` **TODO** | Nested delegation must roll budgets and enforce allow-spawn/depth/tools. |
+| T-507 | Race/agent artifacts retention/GC policy and cleanup CLI commands | `[ ]` **TODO** | Preserve winner/patch/audit evidence; never delete unknown directories. |
+
+## 6. API v1, SSE, A2A
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-601 | Persist bounded SSE event journal across server restarts with resume cursor | `[ ]` **TODO** | Current retention is in-memory 500 events with explicit `resync`; add disk/WAL backing and retention policy. |
+| T-602 | API v1 approval routes and session lifecycle completeness (delete/patch/search/pagination) | `[ ]` **TODO** | Keep `{ok,result|error}` envelope; stable DTO/schema snapshot tests. |
+| T-603 | API v1 rate limiting, request-size/body limits, and structured audit events | `[ ]` **TODO** | Local token auth remains required; no secret leakage. |
+| T-604 | A2A incremental task streaming/subscription and push-notification capability decision | `[ ]` **TODO** | Current `message/stream` emits working + final synchronously; add true incremental events/resubscribe. |
+| T-605 | A2A artifact/file part support with strict size/type/path limits | `[ ]` **TODO** | Reject file/url exfil attempts outside policy; keep text-only fallback safe. |
+| T-606 | Multi-tenant A2A auth mapping and per-tenant quotas/rate limits | `[ ]` **TODO** | Current local web token is a single-tenant boundary; task store already enforces owner isolation. |
+
+## 7. Workflows, webhooks, team adapters
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-701 | Durable approval-gated workflow pause/resume and human input steps | `[ ]` **TODO** | Extend versioned schema without allowing arbitrary code; journal inputs/decisions. |
+| T-702 | Workflow triggers (scheduled/webhook) and bounded concurrency | `[ ]` **TODO** | Trusted config only; caps, cancellation, replay safety. |
+| T-703 | Webhook key rotation/key-id support and delivery retry/outbox audit | `[ ]` **TODO** | Verify by configured key id; preserve timestamp/replay protection. |
+| T-704 | Optional vendor-specific team adapters (out-of-process over SDK/API with signed delivery) | `[ ]` **TODO** | No core vendor dependency; explicit opt-in config. |
+
+## 8. TUI Phase 10D parity
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-801 | Raw-mode editor with history, cursor editing, CJK cell-width layout, bracketed paste | `[ ]` **TODO** | Partial (T-805): raw-mode single-line editing with UTF-8 cursor/backspace/kill and non-TTY fallback landed; history, Ctrl-R, CJK cell-width layout, bracketed paste remain. Preserve functional inline streaming behavior and Ctrl-C semantics. |
+| T-802 | Markdown terminal rendering and tool-result folding/preview | `[ ]` **TODO** | Bounded output; no ANSI injection from tool output. |
+| T-803 | Session/model/effort pickers; image paste/attachments within provider limits | `[ ]` **TODO** | Provider-specific image part formats; bounds/errors surfaced inline. |
+| T-804 | Slash commands `/diff`, `/undo`, Esc-Esc rewind, `/branch`, in-session login/logout | `[ ]` **TODO** | Wire existing snapshot/auth/session services; `/race` picker/review UI. |
+| T-805 | Slash command drop-down in the inline TUI: `/` lists available commands, filters as the person types, ↑↓/Ctrl-P/Ctrl-N navigate, Tab completes, Enter accepts/runs, Esc dismisses | `[x]` **DONE** (2026-12-18) | Shared command catalog in `src/tui_input.zig` also drives `/help`; raw-mode TTY input with plain fallback for pipes; unit tests for filtering/selection/completion/key parsing/rendering and PTY end-to-end test in `tests/conformance.zig` (menu, filter, Tab completion, command run, clean exit). |
+
+## 9. Workbench advanced panels
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-901 | Full Git worktree/PR/merge-back helpers in workbench | `[ ]` **TODO** | Human-only actions; safe path/lease checks; no target corruption. |
+| T-902 | Trash/workspace cleanup flows, connection profile editor UI | `[ ]` **TODO** | Preserve existing legacy routes and auth checks. |
+| T-903 | Model icon generation endpoint, PDF/CSV previews, project search, rewind previews | `[ ]` **TODO** | Bounded reads/render safety; no traversal. |
+| T-904 | Suggestion worker slot orchestration and next-message UI integration | `[ ]` **TODO** | Keep `_oneshot` bounded and opt-in. |
+
+## 10. Sandbox hardening
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-1001 | Broaden network denial to UDP/raw sockets and document exact enforced scope | `[ ]` **TODO** | Current Linux seccomp blocks AF_INET/AF_INET6/AF_PACKET socket creation; verify Landlock TCP rules and residual gaps. |
+| T-1002 | Configurable per-profile temp/read-only path roots instead of shared `/tmp` | `[ ]` **TODO** | Fail closed if allowed root missing/invalid; tests for temp boundaries. |
+| T-1003 | cgroup/namespace isolation where unprivileged and verifiable | `[ ]` **TODO** | Only enable capabilities proven by tests; report confinement honestly. |
+| T-1004 | Process-tree cleanup audit (daemonized descendants, cleanup uncertainty reporting) | `[ ]` **TODO** | Preserve compatibility for timeout/cancel behavior. |
+
+## 11. Testing, hardening, and parity gaps
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-1101 | Add dedicated `test-pty`, `test-security`, `test-stress`, `test-fuzz-smoke` build steps | `[ ]` **TODO** | Promote current PTY/web/sandbox/concurrency checks into dedicated suites. |
+| T-1102 | Fuzz/property suites for JSON/SSE/MCP/A2A/webhook parsers and archive/compaction codecs | `[ ]` **TODO** | Crash-safe fuzz smoke with deterministic seeds. |
+| T-1103 | Crash-injection tests for session/agent/race/workflow journals and lock recovery | `[ ]` **TODO** | No auto-execution of interrupted work; preserve evidence. |
+| T-1104 | Full Markdown export parity and uncommon legacy stats formats | `[ ]` **TODO** | Compare against reference fixtures; keep safe renderer. |
+| T-1105 | Differential conformance checks against `Orig/` for legacy single-agent flags-off behavior | `[ ]` **TODO** | Must remain byte/prompt-compatible with Phase 8–10 disabled. |
+
+## 12. Blocked by external platform/tooling
+
+| ID | Task | Status | Notes / acceptance |
+|---|---|---|---|
+| T-1201 | macOS Seatbelt sandbox adapter + platform security tests | `[!]` **BLOCKED** | Requires macOS runtime/kernel to verify; do not claim confinement without tests. |
+| T-1202 | macOS WKWebView and Android wrapper rebuild/package tests | `[!]` **BLOCKED** | Requires macOS/Xcode and Android SDK/NDK/emulator tooling. |
+| T-1203 | Live provider and real OAuth smoke tests | `[!]` **BLOCKED** | Requires credentials/accounts; protocol coverage remains fake-server/unit based. |
+| T-1204 | Windows first-class port (paths/ACL/locks/ConPTY/Job Objects) | `[!]` **BLOCKED** | Separate platform subproject; current implementation is Unix-first. |

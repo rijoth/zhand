@@ -1,0 +1,187 @@
+//! Core values used everywhere: time, IDs, hashing, randomness, cancellation.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const version = "0.1.1";
+
+// ---- cancellation ------------------------------------------------------------------------------------------- //
+
+pub var cancel_requested = std.atomic.Value(bool).init(false);
+
+pub fn requested() bool {
+    return cancel_requested.load(.acquire);
+}
+
+pub fn request() void {
+    cancel_requested.store(true, .release);
+}
+
+pub fn clear() void {
+    cancel_requested.store(false, .release);
+}
+
+fn sigHandler(_: std.posix.SIG) callconv(.c) void {
+    cancel_requested.store(true, .release);
+}
+
+pub fn installSigint() void {
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = sigHandler },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.INT, &act, null);
+}
+
+/// Sleeps in short slices so Ctrl-C interrupts the wait. False when cancelled.
+pub fn sleep(io: Io, seconds: f64) bool {
+    if (seconds <= 0) return !requested();
+    var left_ns: i64 = @intFromFloat(seconds * 1e9);
+    while (left_ns > 0) {
+        if (requested()) return false;
+        const slice: i64 = @min(left_ns, 50 * std.time.ns_per_ms);
+        io.sleep(.fromNanoseconds(slice), .awake) catch {
+            if (requested()) return false;
+        };
+        left_ns -= slice;
+    }
+    return !requested();
+}
+
+// ---- time --------------------------------------------------------------------------------------------------- //
+
+const timespec = extern struct { tv_sec: c_long, tv_nsec: c_long };
+extern "c" fn clock_gettime(clk_id: c_int, tp: *timespec) c_int;
+
+/// Seconds since the Unix epoch as a float (CLOCK_REALTIME).
+pub fn now() f64 {
+    var ts: timespec = undefined;
+    if (clock_gettime(0, &ts) != 0) return 0;
+    return @as(f64, @floatFromInt(ts.tv_sec)) + @as(f64, @floatFromInt(ts.tv_nsec)) / 1e9;
+}
+
+pub const Tm = extern struct {
+    tm_sec: c_int,
+    tm_min: c_int,
+    tm_hour: c_int,
+    tm_mday: c_int,
+    tm_mon: c_int,
+    tm_year: c_int,
+    tm_wday: c_int,
+    tm_yday: c_int,
+    tm_isdst: c_int,
+    tm_gmtoff: c_long,
+    tm_zone: ?[*:0]const u8,
+};
+
+extern "c" fn localtime_r(timep: *const c_long, result: *Tm) ?*Tm;
+extern "c" fn gmtime_r(timep: *const c_long, result: *Tm) ?*Tm;
+
+pub const LocalTime = struct {
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    gmtoff: i64,
+
+    pub fn compact(self: LocalTime, a: Allocator) ![]u8 {
+        return std.fmt.allocPrint(a, "{d:0>4}{d:0>2}{d:0>2}-{d:0>2}{d:0>2}{d:0>2}", .{ @as(u32, @intCast(@max(self.year, 0))), self.month, self.day, self.hour, self.minute, self.second });
+    }
+
+    pub fn date(self: LocalTime, a: Allocator) ![]u8 {
+        return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}", .{ @as(u32, @intCast(@max(self.year, 0))), self.month, self.day });
+    }
+
+    pub fn minutes(self: LocalTime, a: Allocator) ![]u8 {
+        return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}", .{ @as(u32, @intCast(@max(self.year, 0))), self.month, self.day, self.hour, self.minute });
+    }
+
+    pub fn clock(self: LocalTime, a: Allocator) ![]u8 {
+        return std.fmt.allocPrint(a, "{d:0>2}:{d:0>2}:{d:0>2}", .{ self.hour, self.minute, self.second });
+    }
+
+    pub fn iso(self: LocalTime, a: Allocator) ![]u8 {
+        const off_abs: u32 = @intCast(if (self.gmtoff < 0) -self.gmtoff else self.gmtoff);
+        const h = off_abs / 3600;
+        const m = (off_abs % 3600) / 60;
+        return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}{c}{d:0>2}{d:0>2}", .{
+            @as(u32, @intCast(@max(self.year, 0))),              self.month, self.day, self.hour, self.minute, self.second,
+            if (self.gmtoff < 0) @as(u8, '-') else @as(u8, '+'), h,          m,
+        });
+    }
+};
+
+pub fn localTime(seconds: f64) LocalTime {
+    const secs: c_long = @intFromFloat(@floor(seconds));
+    var tm: Tm = std.mem.zeroes(Tm);
+    _ = localtime_r(&secs, &tm);
+    return .{
+        .year = tm.tm_year + 1900,
+        .month = @intCast(tm.tm_mon + 1),
+        .day = @intCast(tm.tm_mday),
+        .hour = @intCast(tm.tm_hour),
+        .minute = @intCast(tm.tm_min),
+        .second = @intCast(tm.tm_sec),
+        .gmtoff = @intCast(tm.tm_gmtoff),
+    };
+}
+
+pub fn isoUtc(a: Allocator, seconds: f64) ![]u8 {
+    const secs: c_long = @intFromFloat(@floor(seconds));
+    var tm: Tm = std.mem.zeroes(Tm);
+    _ = gmtime_r(&secs, &tm);
+    return std.fmt.allocPrint(a, "{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
+        @as(u32, @intCast(tm.tm_year + 1900)), @as(u32, @intCast(tm.tm_mon + 1)), @as(u32, @intCast(tm.tm_mday)),
+        @as(u32, @intCast(tm.tm_hour)),        @as(u32, @intCast(tm.tm_min)),     @as(u32, @intCast(tm.tm_sec)),
+    });
+}
+
+// ---- hashing & random --------------------------------------------------------------------------------------- //
+
+pub fn sha256Hex(a: Allocator, data: []const u8) ![]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(data, &digest, .{});
+    return std.fmt.allocPrint(a, "{x}", .{digest});
+}
+
+pub fn randomBytes(io: Io, buf: []u8) void {
+    io.random(buf);
+}
+
+pub fn randomHex(io: Io, a: Allocator, n: usize) ![]u8 {
+    const bytes = try a.alloc(u8, n);
+    defer a.free(bytes);
+    io.random(bytes);
+    return std.fmt.allocPrint(a, "{x}", .{bytes});
+}
+
+pub fn uuid4Hex(io: Io, a: Allocator) ![]u8 {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    return std.fmt.allocPrint(a, "{x}", .{bytes});
+}
+
+pub fn dashedUuid(a: Allocator, hex: []const u8) ![]u8 {
+    if (hex.len != 32) return a.dupe(u8, hex);
+    return std.fmt.allocPrint(a, "{s}-{s}-{s}-{s}-{s}", .{ hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32] });
+}
+
+pub fn int(n: anytype) i64 {
+    return @intCast(n);
+}
+
+pub fn addInt(meta: *std.json.Value, a: Allocator, key: []const u8, n: i64) !void {
+    const cur = if (meta.object.get(key)) |v| @import("json.zig").intOf(v) else 0;
+    try meta.object.put(a, key, .{ .integer = cur + n });
+}
+
+pub fn addFloat(meta: *std.json.Value, a: Allocator, key: []const u8, x: f64) !void {
+    const cur = if (meta.object.get(key)) |v| (@import("json.zig").number(v) orelse 0.0) else 0.0;
+    try meta.object.put(a, key, .{ .float = cur + x });
+}

@@ -1,0 +1,195 @@
+# TokenCode (zHand) — native Zig implementation
+
+A native Zig implementation of TokenCode / zHand, following `DESIGN_DOC.MD` and `IMPLEMENTATION_PLAN.MD`.
+TokenCode is a small terminal coding agent: the model receives one editable transcript, one tool (`bash`),
+and one loop. It runs shell commands, edits its own context, and stops by replying without a tool call.
+
+Reference baseline: `Orig/` (TokenCode v0.1.0, Rust port of FreeHand). `Orig/` is never modified.
+
+## Build
+
+Requires Zig 0.16.0 (pinned in `.zig-version`). No third-party Zig packages are used; only libc is linked.
+
+```sh
+zig build                       # build zig-out/bin/tokencode
+zig build test                  # unit + integration + conformance + web + extensions suites (hermetic, no credentials)
+zig build test-unit
+zig build test-integration
+zig build test-conformance
+zig build test-web
+zig build test-extensions
+zig fmt --check build.zig src tests
+```
+
+## Usage
+
+```sh
+tokencode                         # interactive session (starts with MESSAGE if given)
+tokencode -p "fix the tests"      # headless: final reply on stdout, activity on stderr
+tokencode -p "task" --json        # NDJSON schema 1 event stream
+tokencode -p - < task.txt         # read the task from stdin
+tokencode -c                      # continue the most recent session in this directory
+tokencode --resume [ID] [--fork]  # resume/fork a session by ID prefix
+tokencode --provider anthropic --model claude-opus-5-5 -p "..."
+```
+
+Model/profile flags: `--model`, `--effort low|medium|high|xhigh|max`, `--provider openai-responses|anthropic|openai-chat`,
+`--api-base`, `--api-key-env`. Sessions live in `$FREEHAND_HOME` (default `~/.freehand`), in the FreeHand-compatible layout:
+`prompt.md`, `config.json`, `session.json`, `transcript.json`, `task.md`, `messages.json`, `snapshots.json`,
+`log/{journal.jsonl,harness.log,outputs/,result.md}`, `.state/{meta.json,transcript.last_good.json,session.lock}`,
+and the call trace beside the session in `trace/<id>/` (`blobs.jsonl`, `requests.jsonl`).
+
+Subcommands:
+
+| Command | Purpose |
+|---|---|
+| `login [SERVICE]`, `logout [SERVICE]`, `status` | ChatGPT OAuth PKCE loopback sign-in / API keys / credential overview |
+| `models [--provider P] [--sync] [--catalog-url URL]` | List provider models; sync models.json from the provider and models.dev |
+| `sessions [list\|export\|rm] [--all] [--limit N] [-o FILE] [--html] [-y] [ID]` | Session listing, Markdown/HTML export, trash-by-delete |
+| `trace [ID] [--request N] [--verify] [-o FILE]` | Rebuild and verify call-trace requests byte-exactly from hashes |
+| `stats [--days N] [--by-model]` | Token/cost rollups over FreeHand, Codex, and Claude Code logs |
+| `mcp [list\|add\|remove\|tools\|call] ...` | MCP stdio/HTTP servers, tools, calls, persistent Unix-socket daemon |
+| `skills` | Skills visible to a new session in this folder |
+| `web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]` | Local-only browser workbench server (token/cookie auth, SSE, PTY terminals); optional gated API v1/resumable SSE, A2A, signed webhooks |
+| `race start|status|list|apply|cancel|cleanup|recover` | Experimental Phase 9 Git-worktree race engine (enable `race_enabled`/`TOKENCODE_RACE`) |
+| `workflow validate|run|status|list|cancel|resume|recover` | Experimental Phase 10 trusted JSON workflow engine (enable `workflows_enabled`/`TOKENCODE_WORKFLOWS`) |
+| `agents list|spawn|run|status|cancel|recover` | Experimental Phase 8 bounded multi-agent manager (enable `agents_enabled`/`TOKENCODE_AGENTS`) |
+| `permissions [--session DIR] [--agent NAME] [--tool TOOL] [--json]` | Effective permission profile, policy source, approval timeout, confinement, and optional tool decision |
+| `approvals list|show|approve|deny|cancel` | Inspect/resolve pending permission approvals through the shared file broker |
+| `sdk [--stdio]` | Newline-delimited JSON-RPC 2.0 SDK facade (also `_jsonrpc`; Zig module `tokencode` and C ABI library) |
+| `runtime` | Container mode using `$FREEHAND_SESSION` (task.md, crash recording) |
+
+## What is implemented
+
+Core runtime and persistence:
+
+- Typed configuration defaults/overlay with unknown-key preservation and FreeHand/Python-compatible JSON formatting.
+- Three provider profiles over `std.http` + an incremental SSE parser: Responses (including ChatGPT header/flag behavior),
+  Anthropic Messages (stream accumulator, adaptive thinking gates, cache breakpoints, tool input JSON fragments),
+  OpenAI-compatible Chat (vendor reasoning/effort fields, Mistral IDs, OpenRouter caching, streamed tool merging).
+- Failures/retry classification, backoff/budget, transcript recovery (last-good restore, unpaired call repair, image/reasoning strip,
+  compaction on overflow), empty-reply retries, refusal handling, usage/cost accounting with the built-in pricing table,
+  model catalog cache and pricing overrides.
+- Full agent turn loop with editable-transcript adoption (hash check, tail preservation, token re-estimate, viewed-image
+  detection, edit journal/trace/events), progress reminders, status line, max turns/cost, interruption, crash state.
+- `bash` tool: `bash -lc` in configured workdir, own process group, timeout/cancel group kill, full output spooled under
+  `log/outputs/tNNN_cK.txt`, head/tail 4 MB window, middle truncation in transcript, shell environment policy filtering,
+  pre/post hooks.
+- FreeHand-compatible session create/list/find/fork/delete/title, context block (environment, AGENTS/CLAUDE files, trust,
+  skills, MCP note), compaction (prepare/split/summarize/validate/archive), call trace writer/reader/verify,
+  Markdown/HTML export, stats, skills front matter/discovery, MCP context note.
+- Auth store (`auth.json` 0600, host ID, API keys), OAuth PKCE loopback login with state/nonce/ID-token checks,
+  token refresh rotation under a lock, logout revocation, model listing.
+
+Interfaces and tools:
+
+- CLI parser/dispatch, headless text and `--json` schema 1, resume/continue/fork/overrides, stdin task, runtime mode,
+  account/sessions/trace/stats/skills commands, `_oneshot` worker for titles/suggestions.
+- Inline interactive terminal session (functional streaming loop with raw-mode input when on a TTY, tool cards, a `/`
+  command drop-down that lists available commands, filters as you type, and completes with Tab; arrow/Ctrl-P/Ctrl-N
+  selection, Esc dismiss, basic UTF-8 line editing, slash commands for help/status/model/effort/permissions/session/
+  compact/race/quit, queueing and Ctrl-C handling).
+- MCP: stdio JSON-RPC and streamable HTTP transports, handshake, server-request refusal (`-32601`), paginated tools,
+  calls, text/image/audio/resource result handling with image saving, CLI add/list/remove/tools/call, plus a 0600
+  Unix-socket daemon for `--persistent` stdio servers with idle expiry and on-demand startup.
+- Local web server: loopback bind, per-process bearer token + HttpOnly SameSite=Strict cookie, Host/Origin/Content-Type
+  checks, constant-time secret compare, CSP, embedded original browser UI assets (`src/web/` with licenses), API routes
+  for state/projects/sessions/history/titles/flags/delete/config/export/context/events (SSE hello + live turn events),
+  trust/settings, workbench file listing/read/write/mkdir/rename/delete/search, Git status/diff/stage/unstage/discard/
+  commit/push, health/state/skills, and integrated PTY terminals (openpty/fork/exec, scrollback, resize, input, cleanup).
+- Git-backed snapshots outside the project repository: shared per-folder store with alternates, exclusions/large-file
+  skipping, checkpoints, diffs, changes, undo, restore, restore-paths, rewind/restore-to; wired into web turns so changes
+  are reported and undo/restore endpoints operate on real checkpoints.
+- Secret redaction primitives are limited to keeping Authorization headers out of traces/requests; no credentials are
+  written to logs or traces by construction.
+
+## Experimental Phase 8-10 capabilities (opt-in)
+
+All Phase 8-10 surfaces are disabled by default; enabling them does not alter default single-agent prompts or schemas.
+Enable with trusted config keys in `$FREEHAND_HOME/config.json` or environment variables:
+
+| Capability | Enable with | Interfaces / notes |
+|---|---|---|
+| Permission policy + approvals | trusted `permissions` config (global settings and/or session config; `approval_timeout_s`, default 60s) | Layered policy (`default`, `tools`, `mcp.<server>/tools`, per-agent `agents.<name>` overrides) with monotone intersection and deny > ask > allow precedence; child/racer definitions intersect allowlists and read-only restrictions. `ask` creates a short-lived, SHA-256 call-bound approval record under `$FREEHAND_HOME/approvals`; resolved via TUI prompt, `tokencode approvals`, legacy `/api/approvals`, API v1 `/api/v1/approvals`, web approval dialog, or SDK notifications. No rules = legacy allow compatibility. See schema/tests in `src/permissions.zig`, `tests/extensions.zig`. |
+| Typed tools (`read`, `write`, `edit`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_commit`) | `extended_tools` / `TOKENCODE_EXTENDED_TOOLS` | Normal model tool pipeline with workspace-root confinement, bounded reads/searches, SHA-256 preconditions, hardened Git. |
+| First-class MCP tools | `mcp_tools` / `TOKENCODE_MCP_TOOLS` | Configured MCP servers appear as `mcp__<server>__<tool>` schemas and run through the normal tool pipeline; CLI/daemon unchanged. |
+| Bounded multi-agent runtime | `agents_enabled` / `TOKENCODE_AGENTS` | Trusted definitions (`agent_definitions` settings), isolated workspaces/write leases, hierarchical budgets, bounded mailboxes, cancellation cascade, sidecar recovery; optional `allow_spawn_agent` model tool. |
+| Git-worktree race engine | `race_enabled` / `TOKENCODE_RACE` | `tokencode race start ...`, TUI `/race`, API v1; isolated worktrees, objective checks, blind judging, explicit `race apply ID --yes` with rollback safeguards; no auto-apply. |
+| OS sandbox adapter | `sandbox_profile` (`legacy_compat`, `workspace_write`, `read_only`, `strict`) | Linux Landlock filesystem rules + TCP/socket denial + rlimits through `_sandbox_exec`, fail-closed; default remains explicitly unsandboxed `legacy_compat`. |
+| HTTP API v1 + resumable SSE | `--api-v1` or `api_v1` / `TOKENCODE_API_V1` | Envelope `{ok,result|error}`; sessions/messages with idempotency keys, SSE cursor/resync, agents/race/workflows/RPC routes, health/capabilities/sandbox. |
+| A2A adapter | `--a2a` or `a2a_enabled` / `TOKENCODE_A2A` | Agent Card at `/.well-known/agent-card.json`; JSON-RPC `/a2a`: `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`; local web-token tenant boundary. |
+| Zig SDK / stdio JSON-RPC / C ABI | `sdk` / `_jsonrpc` command; Zig module `tokencode` | `src/sdk.zig`; optional C static/shared libraries and header installed under `zig-out/lib/libtokencode.{a,so}` / `zig-out/include/tokencode.h`. |
+| Workflows + signed webhooks | `workflows_enabled` / `TOKENCODE_WORKFLOWS`; `--webhooks` or `webhooks_enabled` / `TOKENCODE_WEBHOOKS` | Versioned trusted JSON workflows (agent, parallel, branch, retry, caps, journal, resume); generic team webhook adapter with HMAC-SHA256, timestamp window, replay protection, and rate limiting (`webhook_secret` / `TOKENCODE_WEBHOOK_SECRET`). |
+
+See `docs/PARITY.md` for evidence and exact limitations.
+
+## Deliberately not implemented / deferred
+
+These items are proposed or deferred in the plan and are **not** claimed as parity:
+
+- Conditional Phase 10A network tools (`websearch`/`webfetch`) are deferred (no network-tool policy approved).
+- macOS Seatbelt sandbox adapter is deferred; Linux Landlock/seccomp is the implemented adapter and required sandboxed
+  profiles fail closed elsewhere.
+- Full parallel tool-call execution and parallel model scheduling are not implemented (tools are sequential and logical
+  agents use a bounded sequential scheduler).
+- Vendor-specific team/chat adapters are deferred; the generic signed webhook adapter and workflow engine are provided.
+- Full-screen inline TUI with editor history, Ctrl-R, CJK cell layout, pickers, image paste, Markdown rendering in the
+  terminal, and the full original slash-command surface. The current terminal front-end has raw-mode line editing and a
+  filtered `/` command menu with Tab completion, but it is still an inline streaming loop, not a complete port of
+  `Orig/src/tui`.
+- Complete workbench UI parity: the embedded original JS is served and core APIs work, but several advanced panels
+  (full Git worktree/PR helpers, trash/workspace cleanup flows, connection profile editor, model icon generation,
+  PDF preview, CSV preview, project search, shell sharing, rewind previews, suggestion worker slots) return minimal or
+  reduced responses.
+- Codex/Claude-Code log stats cover the main usage shapes; unusual/legacy formats may differ.
+- Snapshot overlap ambiguity checks across sessions and the legacy per-session `snapshots.git` migration details are
+  simplified; the shared store, checkpoints, diffs, undo/restore, and rewind paths are implemented and tested.
+- macOS WKWebView and Android wrapper build scripts are preserved in `Orig/` and were not rebuilt/packaged here.
+- Windows is not supported.
+
+## Layout
+
+```
+build.zig, .zig-version
+src/main.zig, src/lib.zig         entry point and module root
+src/core.zig, env.zig, json.zig   time/ids/random/cancel, environment, JSON + Python-compatible formatting
+src/fsutil.zig, config.zig       atomic files/locks, config schema/defaults
+src/providers.zig, providers/    provider contract, HTTP transport, SSE, Responses/Anthropic/Chat/convert
+src/agent.zig, transcript.zig    agent loop, bash tool, recovery, compaction integration, transcript edits
+src/compaction.zig, pricing.zig  rolling summaries, model rates/costs
+src/session.zig, settings.zig    session layout/context/fork, settings/trust/gateway/new_config
+src/auth.zig, models.zig         credential store/OAuth/refresh, model catalog cache/sync
+src/mcp.zig                      MCP client, CLI, persistent daemon
+src/trace.zig, tracecmd.zig      call trace writer/reader/verify/CLI
+src/export.zig, markdown.zig     timeline export Markdown/HTML, renderer
+src/stats.zig, skills.zig        stats aggregation, skills discovery
+src/connections.zig              service presets and connection profiles
+src/hooks.zig, shellenv.zig      lifecycle hooks, subprocess env policy
+src/process.zig                  polling wait/timeout/process-group cleanup
+src/cli.zig, commands.zig, tui.zig, runargs.zig, suggestions.zig, cliargs.zig
+src/features.zig, permissions.zig, tools.zig, sandbox.zig, gitutil.zig, agents.zig, race.zig, workflow.zig, sdk.zig, a2a.zig, adapters.zig, cmd_ext.zig, c_api.zig
+src/web.zig, workbench.zig, terminals.zig, snapshots.zig, web_assets.zig, src/web/*
+include/tokencode.h                optional C ABI header
+tests/integration.zig, tests/conformance.zig, tests/web.zig, tests/extensions.zig
+src/tests.zig                    unit tests (compiled only in test builds)
+docs/ARCHITECTURE.md, docs/PARITY.md
+```
+
+## Notes on security and compatibility
+
+- Under the default `legacy_compat` profile `bash` runs with the user's full permissions. The trust flag only controls
+  whether project instructions and project skills enter the prompt; it is not a sandbox and is never presented as one.
+  Opt-in `sandbox_profile` values (`workspace_write`, `read_only`, `strict`) use Linux Landlock/seccomp and fail closed if
+  the adapter or helper is unavailable; other platforms are not claimed as sandboxed.
+- The shell environment policy is a convenience for keeping secrets out of command output, not a security boundary.
+- The permission engine defaults to legacy `allow` behavior unless trusted `permissions` rules are configured. Rules
+  live only in `$FREEHAND_HOME/config.json` (global) and session `config.json` (session), with optional named-agent
+  layers; model messages, tool results, MCP descriptors, and approval replies cannot edit policy. Malformed configured
+  policies fail closed. Approval records bind the normalized call, session, and agent and expire after
+  `approval_timeout_s`; they are never reusable across tools or sessions. Diagnostic endpoints expose policy/profile
+  metadata and masked key state only, never credential values.
+- `$FREEHAND_HOME` files follow the FreeHand v1 layout and Python-compatible JSON formatting so sessions remain readable
+  by FreeHand/TokenCode.
+- The web server binds 127.0.0.1 only and requires the per-process token (cookie or bearer) plus matching Host/Origin and
+  JSON Content-Type for changing requests. API v1, A2A, and webhooks are additional opt-in flags; when off their routes
+  return 404 and are not advertised.

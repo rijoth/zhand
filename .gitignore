@@ -1,0 +1,35 @@
+# Zig build artifacts and caches
+.zig-cache/
+zig-cache/
+zig-out/
+.zig/
+
+# Compiled binaries, objects, and libraries
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.dSYM/
+*.gcda
+*.gcno
+*.profraw
+*.profdata
+
+# Editor and OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Original FreeHand license file
+LICENSE-FreeHand

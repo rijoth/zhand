@@ -1,0 +1,107 @@
+# Parity status
+
+Baseline reference: `Orig/` TokenCode v0.1.0 (Rust). Status values: **Done** (implemented and covered by tests/manual
+verification), **Partial** (core exists, some surface/edge behavior reduced), **Deferred/Not implemented** (proposed or
+outside current scope). Every implemented claim below has a test or smoke check in `src/tests.zig`,
+`tests/integration.zig`, `tests/conformance.zig`, `tests/web.zig`, `tests/extensions.zig`, or the manual checks recorded
+in this session.
+
+## Core runtime, tools, providers, recovery
+
+| Area | Status | Evidence / notes |
+|---|---|---|
+| CLI entry, flags, help/version, subcommand dispatch | Done | Parser/validation tests in `tests/conformance.zig`; manual `--version/--help/status/skills/sessions/trace/stats` |
+| Typed conversation/config/JSON v1 codecs | Done | Unit tests for JSON styles, config defaults/unknown keys, transcript edits/images, trace round-trip |
+| Responses provider (SSE, tools, usage, ChatGPT headers) | Done | Provider stream/digest unit tests; integration turns; conformance fake server |
+| Anthropic Messages provider | Done | Stream accumulator test; request params/effort/cache points implemented |
+| OpenAI-compatible Chat provider | Done | Stream merge test; vendor effort/reasoning mapping implemented |
+| Retry/failure classifier/backoff | Done | Classifier/error-text tests; retry loop implemented; local-address refused handling |
+| Bash tool, timeout/cancel process groups, spooling/truncation | Done | Unit bash/timeout/truncation tests; integration tool turn; spool file assertions; sandbox wrapper in `src/sandbox.zig` |
+| Shell env policy + hooks | Done | shellenv unit tests; hooks implementation (pre/post/session) |
+| Editable transcript adoption/recovery | Done | Unit edit adoption test; recovery paths implemented (last-good, pairing, strips, compaction) |
+| Compaction prepare/summarize/archive/validate | Done | Compaction unit tests + end-to-end second-turn compaction integration test |
+| Pricing/accounting/status line | Done | Pricing unit tests; meta/journal assertions |
+| Multi-agent delegation (Phase 8) | Done (experimental) | `src/agents.zig`: trusted definitions, policy intersection, hierarchical budget reservations/rollups, mailboxes, isolated-copy/read-only/worktree bindings, write leases, cancellation cascade, sidecar persistence/recovery, bounded FIFO scheduler, real session-backed executor, optional `spawn_agent` tool gated by `allow_spawn_agent` + feature flag. Tests in `src/agents.zig` (8 tests) and `tests/extensions.zig` SDK/CLI gating; real model execution shares the single-agent engine. |
+| Race engine `/race` (Phase 9) | Done (experimental) | `src/race.zig`: pinned clean Git base, per-racer worktrees, isolated agent runs, patch freeze/digests, objective validation checks with timeouts/logs, shuffled blind labels, judge request/validation/repair/abstain, deterministic selection (ties/low confidence -> `needs_human`), explicit authorized apply with safeguard rollback, idempotent reapply, cancellation flags, cleanup, crash recovery. Real-Git + fake-model tests in `src/race.zig`; CLI `race`, TUI `/race`, API v1 routes, feature gates in `tests/extensions.zig`. |
+
+## Persistence, context, extensions, accounts
+
+| Area | Status | Evidence / notes |
+|---|---|---|
+| Session layout/create/list/find/fork/delete/title | Done | Unit create/fork/context test; web title/delete smoke; CLI sessions list/export |
+| Config/prompt/session/task compatibility & JSON formatting | Done | Byte-style JSON conformance tests; prompt placeholder substitution implemented |
+| `meta.json` counters/hashes/last-good/lock/crash record | Done | Integration run assertions; unit transcript edit; crash/interrupted methods implemented |
+| Transcript edit estimates/viewed images/edit journal+events | Done | Unit viewed-images/estimate tests; agent adoption test |
+| Context block: environment, AGENTS/CLAUDE, trust, skills, MCP note | Done | Unit context/skills/MCP note tests; project trust gate |
+| Skills discovery/front matter/CLI | Done | Front-matter/clip tests, `skills` smoke |
+| Compaction | Done | See above |
+| Trace writer/reader/verify/CLI | Done | Unit byte-exact rebuild test; CLI `trace --verify` and `--request` smoke |
+| Export Markdown/HTML | Partial | Timeline/export tests and working output; Markdown renderer is a safe CommonMark subset rather than full markdown-it parity; export CSS embedded |
+| Stats (FreeHand, Codex, Claude Code) | Partial | Main aggregation formats implemented; unit/smoke tested; uncommon legacy shapes may differ |
+| Auth store, API keys, ChatGPT OAuth PKCE, refresh/lock, logout | Done | Store/API key/refresh/lock code; loopback login implemented; not live-tested against OpenAI |
+| Models listing/catalog sync/models.json cache | Done | Implemented with fake-server-compatible HTTP; CLI `models` path wired |
+| MCP stdio/HTTP CLI, result extraction, daemon | Done | CLI fake-server manual verification; daemon socket mode 0600, persistence, stop; context note unit test |
+| Connections/profiles | Partial | Service presets/identity/default provider save implemented; full connection editor UI reduced |
+
+## Interfaces, web, workbench, platform
+
+| Area | Status | Evidence / notes |
+|---|---|---|
+| Headless `-p` text/stdin/resume/fork/overrides | Done | Conformance text test; integration resume/fork tested; manual run |
+| Headless `--json` schema 1 | Done | Conformance JSON schema/event/result assertions |
+| Runtime container mode | Done | Implemented with crash recording; not separately automated |
+| Account/sessions/trace/stats/skills subcommands | Done | Manual smoke for sessions/export/trace/stats/skills; parser tables shared |
+| Inline TUI | Partial | Functional inline streaming loop with tool cards, slash basics, queue/stop support, and gated `/race` list/status/cancel/apply; raw-mode line input with a filtered `/` command drop-down (↑↓/Ctrl-P/Ctrl-N select, Tab completes, Enter accepts/runs, Esc dismisses) and UTF-8 cursor editing on a TTY (non-TTY fallback preserved); unit tests in `src/tui_input.zig` and PTY coverage in `tests/conformance.zig`; editor history/Ctrl-R, CJK cell-width layout, pickers, bracketed paste and full renderer parity not ported |
+| Web server auth/security/static/CSP | Done | `tests/web.zig` auth matrix, cookies/bearer/Host/Origin/Content-Type/CSP, traversal tests |
+| Web sessions/messages/SSE/title/flags/config/delete/export/context | Done (core) | Live manual flow + web tests; turn worker via `_turn` process; advanced suggestion/rewind preview reduced |
+| Web workbench files/search/git/terminal | Partial | File CRUD/search, Git status/diff/stage/commit/push, PTY terminals tested; many advanced panels reduced |
+| Snapshots/undo/restore/rewind | Done (core) | Real-Git unit test checkpoint/diff/changes/undo; web changes/undo/restore wired; cross-session ambiguity checks simplified |
+| Git flow/worktrees | Partial | Status/diff/git commit/stage/discard/push helpers implemented; worktree/PR/merge-back helpers reduced (race uses its own Git worktree adapter) |
+| Model icons page/API | Partial | Static icons asset served; per-model icon generation endpoint returns empty map |
+| Suggestions/title one-shot | Partial | `_oneshot` worker and title cleanup implemented; next-message slot orchestration simplified |
+| macOS/Android wrappers | Deferred | Original wrappers remain in `Orig/`; not rebuilt or packaged |
+| Windows support | Deferred | Unix-first target per design |
+
+## Phase 8-10 capabilities (opt-in, experimental)
+
+All Phase 8-10 surfaces are disabled by default. Enable with trusted config flags in `$FREEHAND_HOME/config.json`
+(and/or `TOKENCODE_*` environment variables); default single-agent prompts, schemas, and behavior are unchanged when flags
+are off.
+
+| Capability | Status | Evidence / notes |
+|---|---|---|
+| Multi-agent runtime/delegation (Phase 8) | Done (experimental) | `agents_enabled` / `TOKENCODE_AGENTS`; `src/agents.zig` tests + `tests/extensions.zig` gating/SDK; CLI `agents`, API v1 `/api/v1/agents/...`, SDK `agent.*`. Sequential bounded scheduler, no thread per agent; parent/child policy intersection, budget reservations, lease/mailbox/cancel/recovery. |
+| Race engine `/race` (Phase 9) | Done (experimental) | `race_enabled` / `TOKENCODE_RACE`; `src/race.zig` real-Git + blind-judge tests; CLI `race`, TUI `/race`, API v1 `/api/v1/race/...`, SDK `race.*`. Explicit `apply --yes`; never auto-applies. |
+| Typed built-in tools besides bash (`extended_tools`) | Done (experimental) | `extended_tools` / `TOKENCODE_EXTENDED_TOOLS`; `read`, `write`, `edit`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_commit` with root confinement, bounds, SHA preconditions, hardened Git, schema budget; `src/tools.zig` tests, fake-model CLI turn in `tests/extensions.zig`. Conditional `websearch`/`webfetch` remain deferred (network tools not approved). |
+| First-class MCP tool exposure in the model tool registry | Done (experimental) | `mcp_tools` / `TOKENCODE_MCP_TOOLS`; namespaced `mcp__<server>__<tool>` registry projection, bounded schema budget, 10s catalog cache, calls through normal tool pipeline; fake stdio MCP server end-to-end test in `tests/extensions.zig`. Per-server/per-tool rules and approval are enforced by the permission engine (`permissions.mcp` / `permissions.tools`); descriptors never grant policy. |
+| Runtime permission policy + approval broker | Done | `src/permissions.zig`: trusted global/session/agent/tool/MCP scopes, monotone intersection, deny > ask > allow, fail-closed malformed config, child/racer definition intersection before workspace creation; canonical call-digest approval broker under `$FREEHAND_HOME/approvals` with expiry, approve/deny/timeout/cancel states, redacted previews, no terminal reuse. Agent gate wired before execution; default compatibility when no `ask` rule is configured (`approval_timeout_s`, default 60s). API v1 `/api/v1/approvals`, legacy `/api/approvals`, `/approval.js` web dialog, TUI prompt, CLI `permissions`/`approvals`, SDK methods + notifications, TUI `/permissions`; diagnostics in `tokencode status`, health/permissions routes, and `confinement` report with masked credential state only. Tests: policy property/unit/broker tests in `src/permissions.zig`, deny/ask fake-model agent turns, fake MCP malicious-descriptor/server+tool rules, and API/web/CLI diagnostics in `tests/extensions.zig`. |
+| OS sandbox adapters | Partial (Linux done, macOS deferred) | `src/sandbox.zig` + hidden `_sandbox_exec`: Linux Landlock filesystem rules, TCP/socket seccomp denial under `netoff`, rlimits, fail-closed activation, explicit `legacy_compat` unsandboxed reporting; real-kernel write/TCP confinement tests in `tests/extensions.zig`. macOS Seatbelt adapter not available/tested; legacy profile is explicitly unsandboxed. |
+| HTTP API v1 with resumable SSE | Done (experimental) | `--api-v1` or `api_v1`/`TOKENCODE_API_V1`; envelope `{ok,result|error}`, sessions/turns/idempotency keys, context/config/export, RPC bridge, agents/race/workflows routes, health/capabilities/sandbox; resumable SSE with `Last-Event-ID`/`after`, retention-window gap detection, explicit `resync` + state/history, cursor-ahead handling, keepalive, bounded wait. Tests in `tests/extensions.zig` (disabled 404, idempotency, SSE resync). |
+| A2A endpoint | Done (experimental, core) | `--a2a` or `a2a_enabled`/`TOKENCODE_A2A`; pinned A2A 0.3.0 agent card `/.well-known/agent-card.json`, JSON-RPC `/a2a`: `message/send`, `message/stream` (SSE), `tasks/get`, `tasks/cancel`, `tasks/subscribe/resubscribe` snapshot; text-only part validation, bounded task store, owner isolation, cancellation through web turn worker. Single local web-token tenant boundary; tests `src/a2a.zig` + `tests/extensions.zig`. |
+| Zig SDK / JSON-RPC / C ABI | Done | Public `tokencode` Zig module (`src/sdk.zig` `dispatch`/`Client`/`callJson`), newline-delimited stdio JSON-RPC 2.0 (`tokencode sdk` / `_jsonrpc`) with framing errors, notifications, shutdown, feature-gated services; optional C ABI static/shared libraries (`zig-out/lib/libtokencode.a`, `libtokencode.so`) and `zig-out/include/tokencode.h` (`tokencode_call_json`/`tokencode_free`/version); tests `src/sdk.zig`, `tests/extensions.zig` CLI+SDK same-outcome. |
+| Workflows/team adapters | Done (core, experimental) | `workflows_enabled` / `TOKENCODE_WORKFLOWS`; `src/workflow.zig`; trusted versioned JSON (v1 only, no arbitrary code): agent, parallel, branch predicates, retry, goto with cycle detection, unique IDs/unknown-key rejection, workflow/step budgets, max_steps/max_agents, cancellation flag, durable run journal, resume without rerunning completed steps, recovery. CLI `workflow`, API v1, SDK `workflow.*`; tests `src/workflow.zig` + real Agent-runner CLI test in `tests/extensions.zig`. Generic team webhook adapter: `--webhooks`/`webhooks_enabled`, HMAC-SHA256 signature, timestamp skew window, replay/event-id protection, bounded store, rate limit, ping/message events (`src/adapters.zig`, tests). Vendor-specific chat adapters remain optional/deferred. |
+
+## Known limitations
+
+- Web UI advanced panel parity leans on the original embedded JS; endpoints not listed above return minimal JSON and may
+  show empty states.
+- TUI is intentionally minimal compared with `Orig/src/tui`: raw-mode editing and the filtered `/` command menu with
+  Tab completion are present, but there is no history/Ctrl-R, cell-width editor layout, picker UI, or Markdown preview;
+  slash coverage beyond help/status/model/effort/permissions/session/compact/race/quit remains partial.
+- Live network/API providers and real OAuth were not exercised here (no credentials); protocols are covered by fakes,
+  unit tests, and stream fixtures.
+- OS sandbox enforcement is implemented only for Linux Landlock/seccomp; macOS Seatbelt is deferred and unsupported
+  platforms fail closed for sandboxed profiles. `legacy_compat` remains explicitly unsandboxed.
+- `websearch`/`webfetch` network tools are deferred (the runtime permission policy exists, but no typed network tool is approved); network access under unsandboxed
+  profiles remains user-equivalent.
+- `zig build test-pty`, `test-security`, `test-stress`, `test-fuzz-smoke` dedicated steps are not created; PTY behavior
+  is covered inside `test-web`, sandbox security inside `test-extensions`, and concurrency/isolation via deterministic
+  unit tests rather than long stress/fuzz campaigns.
+- Multi-agent/race/workflow scheduling is deterministic and sequential with bounded logical task counts (no thread per
+  agent); throughput parallelism across model requests is not implemented.
+- A2A streaming emits working and final task events synchronously; full incremental task subscription streams and push
+  notifications are not implemented. The A2A adapter uses the local web-token single-tenant auth boundary.
+- API v1 SSE retention is in-memory (latest 500 hub events) and explicitly resyncs on gaps/restarts rather than
+  replaying unbounded history.
+- Vendor-specific team/chat integrations are not built; the generic signed webhook adapter and workflow engine are the
+  extension points.
