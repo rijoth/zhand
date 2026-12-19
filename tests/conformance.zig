@@ -378,6 +378,10 @@ const PtyProc = struct {
 
 /// Spawns the zhand binary on a fresh PTY with a 100-column terminal.
 fn spawnPtyTui(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_args: []const []const u8) !PtyProc {
+    return spawnPtyTuiEnv(a, home, work, extra_args, &.{});
+}
+
+fn spawnPtyTuiEnv(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_args: []const []const u8, extra_env: []const [2][]const u8) !PtyProc {
     var master: c_int = 0;
     var slave: c_int = 0;
     if (openpty(&master, &slave, null, null, null) != 0) return error.SkipZigTest;
@@ -394,6 +398,7 @@ fn spawnPtyTui(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_a
     try env_map.put("HOME", home);
     try env_map.put("FREEHAND_HOME", home);
     try env_map.put("TERM", "xterm-256color");
+    for (extra_env) |kv| try env_map.put(kv[0], kv[1]);
     var envp_list: std.ArrayList(?[*:0]const u8) = .empty;
     for (env_map.keys(), env_map.values()) |k, v| {
         const line = try a.dupeZ(u8, try std.fmt.allocPrint(a, "{s}={s}", .{ k, v }));
@@ -804,8 +809,12 @@ test "interactive TUI history, Ctrl-R, bracketed paste, CJK, images, secret logi
     try ptyExpect(pty.master, &buf, a, "› /status", mark, 3000);
     mark = buf.items.len;
     ptySend(pty.master, "\x03\x12stat");
-    try ptyExpect(pty.master, &buf, a, "(reverse-i-search)`stat", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "Search what you sent", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "filter:", mark, 3000);
     try ptyExpect(pty.master, &buf, a, "/status", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "› /status", mark, 3000);
     mark = buf.items.len;
     ptySend(pty.master, "\r");
     try ptyExpect(pty.master, &buf, a, "[harness] turn 0", mark, 5000);
@@ -1070,6 +1079,15 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[31m") == null);
     const change_path = try std.fs.path.join(a, &.{ work, "change.txt" });
     try std.testing.expect(tk.fsutil.exists(io, change_path));
+
+    // Ctrl-O reprints the last tool's full output, not just the folded preview.
+    mark = buf.items.len;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x0f");
+    try ptyExpect(pty.master, &buf, a, "second", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "third", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
 
     mark = buf.items.len;
     ptySend(pty.master, "/diff\r");
@@ -1355,6 +1373,143 @@ test "interactive TUI @ shows project file/folder completion drop-down" {
 
     ptySend(pty.master, "\x03");
     ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "interactive TUI keyboard shortcuts match Orig" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-keys-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-keys-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    const editor_script = try std.fs.path.join(a, &.{ home, "editor.sh" });
+    try tk.fsutil.writeFile(io, a, editor_script, "#!/bin/sh\nprintf 'edited by editor\\n' > \"$1\"\n", 0o755);
+
+    var pty = try spawnPtyTuiEnv(a, home, work, &.{}, &[_][2][]const u8{.{ "VISUAL", editor_script }});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // Ctrl-R with nothing sent flashes instead of opening an empty picker.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x12");
+    try ptyExpect(pty.master, &buf, a, "Nothing sent yet", mark, 3000);
+
+    // ? toggles the shortcut panel; Esc closes it without arming a clear.
+    mark = buf.items.len;
+    ptySend(pty.master, "?");
+    try ptyExpect(pty.master, &buf, a, "alt+enter", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "new line", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "ctrl+o", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "ctrl+z", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "\\ enter", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 3000);
+
+    // Alt-Enter and Ctrl-J insert new lines; Ctrl-C clears the multi-line draft.
+    mark = buf.items.len;
+    ptySend(pty.master, "alpha");
+    try ptyExpect(pty.master, &buf, a, "alpha", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b\rbeta");
+    try ptyExpect(pty.master, &buf, a, "beta", mark, 3000);
+    {
+        const frame = try lastFrame(a, buf.items, mark);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "alpha") != null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "beta") != null);
+    }
+    mark = buf.items.len;
+    ptySend(pty.master, "\x0agamma");
+    try ptyExpect(pty.master, &buf, a, "gamma", mark, 3000);
+    {
+        const frame = try lastFrame(a, buf.items, mark);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "beta") != null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "gamma") != null);
+    }
+    mark = buf.items.len;
+    ptySend(pty.master, "\x03");
+    try ptyExpect(pty.master, &buf, a, "Cleared · ↑ brings it back", mark, 3000);
+
+    // A trailing backslash continues the line instead of submitting.
+    mark = buf.items.len;
+    ptySend(pty.master, "one\\");
+    ptySend(pty.master, "\r");
+    ptySend(pty.master, "two");
+    try ptyExpect(pty.master, &buf, a, "two", mark, 3000);
+    {
+        const frame = try lastFrame(a, buf.items, mark);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "two") != null);
+    }
+    ptySend(pty.master, "\x03");
+
+    // Ctrl-D deletes at the cursor; double Esc clears and history recalls the draft.
+    mark = buf.items.len;
+    ptySend(pty.master, "ab\x1b[D\x04");
+    try ptyExpect(pty.master, &buf, a, "a", mark, 3000);
+    ptySend(pty.master, "\x03");
+    mark = buf.items.len;
+    ptySend(pty.master, "draft text");
+    try ptyExpect(pty.master, &buf, a, "draft text", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "Esc again to clear the input", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "Cleared · ↑ brings it back", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[A");
+    try ptyExpect(pty.master, &buf, a, "› draft text", mark, 3000);
+    ptySend(pty.master, "\x03");
+
+    // Ctrl-G edits the message in $VISUAL.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x07");
+    try ptyExpect(pty.master, &buf, a, "edited by editor", mark, 5000);
+    ptySend(pty.master, "\x03");
+
+    // Alt-P opens the model picker; Esc cancels back to the prompt.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1bp");
+    try ptyExpect(pty.master, &buf, a, "Choose a model", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 3000);
+
+    // Ctrl-L redraws the idle region.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x0c");
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 3000);
+
+    // ! runs a shell command and shares it; !! keeps the output private.
+    mark = buf.items.len;
+    ptySend(pty.master, "!printf 'shell-hello\\n'\r");
+    try ptyExpect(pty.master, &buf, a, "shell-hello", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "The model will see this output with your next message", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "!!printf 'private-hello\\n'\r");
+    try ptyExpect(pty.master, &buf, a, "private-hello", mark, 5000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "The model will see") == null);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
+
+    // Ctrl-C on an empty input asks for a second press, then quits.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x03");
+    try ptyExpect(pty.master, &buf, a, "Press Ctrl-C again to quit", mark, 3000);
+    ptySend(pty.master, "\x03");
     const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
     pty.reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code);

@@ -163,6 +163,9 @@ const TuiCtx = struct {
     agent: ?*agent_mod.Agent = null,
     tool_label: ?[]u8 = null,
     tool_started: f64 = 0,
+    /// The last tool's header and full sanitized output, for ctrl+o.
+    last_output_head: ?[]u8 = null,
+    last_output_body: ?[]u8 = null,
 
     fn init(io: Io, a: Allocator) TuiCtx {
         return .{ .io = io, .a = a };
@@ -173,6 +176,8 @@ const TuiCtx = struct {
         self.discardDrafts();
         self.freeCommits();
         self.clearTool();
+        if (self.last_output_head) |h| self.a.free(h);
+        if (self.last_output_body) |b| self.a.free(b);
         self.commit_lines.deinit(self.a);
         self.partial.deinit(self.a);
         self.summary.deinit(self.a);
@@ -204,6 +209,34 @@ const TuiCtx = struct {
     fn freeCommits(self: *TuiCtx) void {
         for (self.commit_lines.items) |line| self.a.free(line);
         self.commit_lines.clearRetainingCapacity();
+    }
+
+    /// ctrl+o: reprint the last tool's header and full bounded output.
+    fn expandLast(self: *TuiCtx) void {
+        const head = self.last_output_head orelse return;
+        const body = self.last_output_body orelse "";
+        writeOut(self.io, "\n");
+        writeOut(self.io, head);
+        writeOut(self.io, "\n");
+        const trimmed = std.mem.trimEnd(u8, body, "\r\n");
+        if (trimmed.len == 0) {
+            writeOut(self.io, "  (no output)\n");
+            return;
+        }
+        var it = std.mem.splitScalar(u8, trimmed, '\n');
+        var count: usize = 0;
+        var more = false;
+        while (it.next()) |line| {
+            if (count >= 2000) {
+                more = true;
+                break;
+            }
+            writeOut(self.io, "  ");
+            writeOut(self.io, line);
+            writeOut(self.io, "\n");
+            count += 1;
+        }
+        if (more) writeOut(self.io, "  … more lines\n");
     }
 
     fn queueCommitLine(self: *TuiCtx, line: []const u8) void {
@@ -651,11 +684,21 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
         if (tui_render.oneLine(tc.a, cmd, cols - 4)) |label| {
             tc.tool_label = label;
         } else |_| {}
+        if (tc.last_output_head) |old| tc.a.free(old);
+        tc.last_output_head = std.fmt.allocPrint(tc.a, "● {s}", .{safe}) catch null;
+        if (tc.last_output_body) |old| {
+            tc.a.free(old);
+            tc.last_output_body = null;
+        }
         tc.gap();
         tc.emitCommitLine(false, "● ", safe);
         tc.printed = true;
     } else if (std.mem.eql(u8, kind, "tool_end")) {
         const result = JS.string(data, "result") orelse "";
+        if (tui_render.sanitize(tc.a, result[0..@min(result.len, MAX_TUI_BLOCK_BYTES)], MAX_TUI_BLOCK_BYTES)) |clean| {
+            if (tc.last_output_body) |old| tc.a.free(old);
+            tc.last_output_body = clean;
+        } else |_| {}
         const preview = tui_render.foldToolPreview(tc.a, result, cols - 4) catch return;
         defer tc.a.free(preview);
         tc.phase = .thinking;
@@ -1521,7 +1564,7 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
             writeOut(io, line);
         }
         writeOut(io, "Type a message and press Enter. / opens commands (Tab completes, ↑↓ selects, Esc closes).\n");
-        writeOut(io, "Keys: ↑/↓ history · Ctrl-R reverse search · bracketed paste · Ctrl-C clears/interrupts · Esc-Esc rewinds last turn.\n");
+        writeOut(io, "Keys: ↑/↓ history (or move between lines) · Alt/Ctrl/Shift-Enter or Ctrl-J new line · Ctrl-R search sent history · Alt-P model · Ctrl-G $EDITOR · Ctrl-O full tool output · Ctrl-L redraw · Ctrl-Z suspend · Ctrl-C clears/again quits · Ctrl-D quits · Esc again clears or rewinds.\n");
         writeOut(io, "Images: paste a PNG/JPEG/GIF/WebP path or use /attach PATH (up to 8 per message).\n");
         return .handled;
     }
@@ -1684,6 +1727,113 @@ fn rewindLastTurn(ui: *UiCtx) void {
     ui.prefill.* = prev;
 }
 
+fn tailChars(a: Allocator, s: []const u8, limit: usize) ![]u8 {
+    if (limit == 0 or s.len == 0) return a.dupe(u8, "");
+    var i = s.len;
+    var n: usize = 0;
+    while (i > 0 and n < limit) : (n += 1) {
+        var start = i - 1;
+        while (start > 0 and (s[start] & 0xc0) == 0x80) start -= 1;
+        i = start;
+    }
+    return a.dupe(u8, s[i..]);
+}
+
+/// `!command` runs in the user's shell; `!!command` keeps the output private. A shared command
+/// is added to the transcript as context-only text, like Orig's `Cmd::Share`.
+fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const share = !std.mem.startsWith(u8, trimmed, "!!");
+    const body = if (share) trimmed[1..] else trimmed[2..];
+    const command = std.mem.trim(u8, body, " \t\r\n");
+    if (command.len == 0) return;
+    const configured = ui.agent.cfg.number("tool_output_max_chars") orelse 40000.0;
+    const max_chars: usize = if (configured <= 0) 40000 else @intFromFloat(@min(configured, 1_000_000));
+    const capture = @min(max_chars *| 4 +| 65536, 4_000_000);
+    const shell_path: []const u8 = if (fsutil.exists(io, "/bin/bash")) "/bin/bash" else "/bin/sh";
+
+    writeOut(io, "\n ! ");
+    writeSanitizedLine(io, a, true, command, 4096);
+    const res_opt = std.process.run(a, io, .{
+        .argv = &.{ shell_path, "-lc", command },
+        .cwd = .{ .path = ui.workdir() },
+        .stdout_limit = .limited(capture),
+        .stderr_limit = .limited(capture),
+    }) catch |e| {
+        const msg = std.fmt.allocPrint(a, "  cannot run shell: {s}\n", .{@errorName(e)}) catch "  cannot run shell\n";
+        writeSanitizedLine(io, a, true, msg, 2048);
+        return;
+    };
+    const res = res_opt;
+    defer a.free(res.stdout);
+    defer a.free(res.stderr);
+    const out_owned = core.lossyUtf8(a, res.stdout) catch null;
+    defer if (out_owned) |s| a.free(s);
+    const err_owned = core.lossyUtf8(a, res.stderr) catch null;
+    defer if (err_owned) |s| a.free(s);
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(a);
+    combined.appendSlice(a, out_owned orelse "") catch {};
+    combined.appendSlice(a, err_owned orelse "") catch {};
+    const rc: i32 = switch (res.term) {
+        .exited => |code| @intCast(code),
+        else => -1,
+    };
+
+    var display_owned: ?[]u8 = null;
+    defer if (display_owned) |d| a.free(d);
+    const total_chars = countCodepoints(combined.items);
+    const output_text: []const u8 = if (total_chars > max_chars) blk: {
+        const head = takeChars(a, combined.items, max_chars / 2) catch break :blk combined.items;
+        defer a.free(head);
+        const tail = tailChars(a, combined.items, max_chars - max_chars / 2) catch break :blk combined.items;
+        defer a.free(tail);
+        const omitted = total_chars - max_chars;
+        const marked = std.fmt.allocPrint(a, "{s}\n…[{d} characters omitted]…\n{s}", .{ head, omitted, tail }) catch break :blk combined.items;
+        display_owned = marked;
+        break :blk marked;
+    } else combined.items;
+
+    const trimmed_out = std.mem.trimEnd(u8, output_text, "\r\n");
+    const keep: usize = @max(tui_input.terminalSize().rows -| 12, 20);
+    var line_count: usize = if (trimmed_out.len == 0) 0 else 1;
+    if (trimmed_out.len > 0) line_count += std.mem.count(u8, trimmed_out, "\n");
+    if (line_count > keep) {
+        const skipped = line_count - keep;
+        const msg = std.fmt.allocPrint(a, "     … {d} earlier lines\n", .{skipped}) catch "";
+        writeOut(io, msg);
+        var it = std.mem.splitScalar(u8, trimmed_out, '\n');
+        var idx: usize = 0;
+        while (it.next()) |line| {
+            if (idx >= skipped) {
+                writeOut(io, "     ");
+                writeSanitizedLine(io, a, true, line, 8192);
+            }
+            idx += 1;
+        }
+    } else if (trimmed_out.len > 0) {
+        var it = std.mem.splitScalar(u8, trimmed_out, '\n');
+        while (it.next()) |line| {
+            writeOut(io, "     ");
+            writeSanitizedLine(io, a, true, line, 8192);
+        }
+    }
+    if (rc != 0) {
+        const msg = std.fmt.allocPrint(a, "  exit {d}\n", .{rc}) catch "";
+        writeOut(io, msg);
+    }
+    if (share) {
+        const shared = std.fmt.allocPrint(a, "I ran this command myself:\n$ {s}\n{s}\n[exit {d}]", .{ command, trimmed_out, rc }) catch null;
+        if (shared) |sh| {
+            defer a.free(sh);
+            ui.agent.addUserContext(sh);
+        }
+        writeOut(io, "The model will see this output with your next message (!! runs without sharing).\n");
+    }
+    writeOut(io, "\n");
+}
+
 pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
     core.installSigint();
     const cwd = std.process.currentPathAlloc(io, a) catch ".";
@@ -1796,11 +1946,24 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                     rewindLastTurn(&ui);
                     continue;
                 },
+                .model_picker => {
+                    pickModel(&ui);
+                    continue;
+                },
+                .expand_last => {
+                    tctx.expandLast();
+                    continue;
+                },
                 .line => |m| message = m,
             }
         }
         const trimmed = std.mem.trim(u8, message, " \t\r\n");
         if (trimmed.len == 0 and attachments.items.len == 0) continue;
+
+        if (message.len > 0 and !std.ascii.isWhitespace(message[0]) and trimmed.len > 0 and trimmed[0] == '!') {
+            runUserShell(&ui, trimmed);
+            continue;
+        }
 
         if (trimmed.len > 0 and trimmed[0] == '/') {
             switch (handleSlash(&ui, trimmed)) {

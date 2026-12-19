@@ -9,6 +9,7 @@ const env = @import("env.zig");
 const render = @import("tui_render.zig");
 const core = @import("core.zig");
 const gitutil = @import("gitutil.zig");
+const fsutil = @import("fsutil.zig");
 
 pub const MAX_INPUT_BYTES: usize = 65536;
 pub const MAX_HISTORY: usize = 200;
@@ -40,6 +41,27 @@ pub const COMMANDS = [_]Command{
     .{ .name = "/logout", .description = "sign out or remove a saved API key", .takes_arg = true },
     .{ .name = "/quit", .description = "leave the session (also /exit)" },
 };
+
+/// Orig's shortcut list, shown below the input while `?` help is open.
+pub const SHORTCUTS = [_][2][]const u8{
+    .{ "/", "commands" },
+    .{ "@", "mention a file" },
+    .{ "!", "shell command" },
+    .{ "enter", "send" },
+    .{ "alt+enter", "new line" },
+    .{ "↑ ↓", "history" },
+    .{ "ctrl+r", "search history" },
+    .{ "ctrl+g", "edit in $EDITOR" },
+    .{ "alt+p", "switch model" },
+    .{ "esc", "stop the model" },
+    .{ "ctrl+o", "command output" },
+    .{ "ctrl+l", "redraw" },
+    .{ "ctrl+z", "suspend" },
+    .{ "ctrl+c", "clear, or stop" },
+    .{ "ctrl+d", "quit" },
+    .{ "\\ enter", "new line" },
+};
+pub const INPUT_ROWS: usize = 10;
 
 pub const MENU_ROWS: usize = 8;
 
@@ -448,10 +470,20 @@ pub const Menu = struct {
     }
 };
 
-/// The single-line input buffer: bytes with a UTF-8 boundary cursor.
+pub const Row = struct { start: usize, end: usize };
+pub const Layout = struct { rows: []Row, cursor_row: usize, cursor_col: usize };
+
+fn isWordChar(cp: u21) bool {
+    if (cp < 0x80) return std.ascii.isAlphanumeric(@intCast(cp));
+    return true;
+}
+
+/// The multi-line input buffer: bytes with a UTF-8 boundary cursor, wrapped rows for display
+/// and Up/Down, and line-scoped Home/End/kill (Orig's `Editor`).
 pub const LineEditor = struct {
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
+    goal: ?usize = null,
 
     pub fn deinit(self: *LineEditor, a: Allocator) void {
         self.text.deinit(a);
@@ -460,6 +492,7 @@ pub const LineEditor = struct {
     pub fn clear(self: *LineEditor) void {
         self.text.clearRetainingCapacity();
         self.cursor = 0;
+        self.goal = null;
     }
 
     pub fn set(self: *LineEditor, a: Allocator, s: []const u8) !void {
@@ -479,12 +512,20 @@ pub const LineEditor = struct {
         if (n == 0) return;
         try self.text.insertSlice(a, self.cursor, s[0..n]);
         self.cursor += n;
+        self.goal = null;
     }
 
     pub fn replaceRange(self: *LineEditor, a: Allocator, start: usize, stop: usize, s: []const u8) !void {
         const stop_clamped = @max(stop, start);
         try self.text.replaceRange(a, start, stop_clamped - start, s);
         self.cursor = start + s.len;
+        self.goal = null;
+    }
+
+    pub fn cut(self: *LineEditor, start: usize, stop: usize) void {
+        self.text.replaceRangeAssumeCapacity(start, stop - start, "");
+        self.cursor = start;
+        self.goal = null;
     }
 
     pub fn backspace(self: *LineEditor) void {
@@ -492,70 +533,236 @@ pub const LineEditor = struct {
         const start = prevBoundary(self.text.items, self.cursor);
         self.text.replaceRangeAssumeCapacity(start, self.cursor - start, "");
         self.cursor = start;
+        self.goal = null;
     }
 
     pub fn delete(self: *LineEditor) void {
         if (self.cursor >= self.text.items.len) return;
         const stop = nextBoundary(self.text.items, self.cursor);
         self.text.replaceRangeAssumeCapacity(self.cursor, stop - self.cursor, "");
+        self.goal = null;
+    }
+
+    fn lineStart(self: *const LineEditor) usize {
+        if (std.mem.lastIndexOfScalar(u8, self.text.items[0..self.cursor], '\n')) |i| return i + 1;
+        return 0;
+    }
+
+    fn lineEnd(self: *const LineEditor) usize {
+        if (std.mem.indexOfScalarPos(u8, self.text.items, self.cursor, '\n')) |i| return i;
+        return self.text.items.len;
+    }
+
+    fn wordStart(self: *const LineEditor) usize {
+        var i = self.cursor;
+        while (i > 0) {
+            const start = prevBoundary(self.text.items, i);
+            const cp = std.unicode.utf8Decode(self.text.items[start..i]) catch 0xfffd;
+            if (isWordChar(cp)) break;
+            i = start;
+        }
+        while (i > 0) {
+            const start = prevBoundary(self.text.items, i);
+            const cp = std.unicode.utf8Decode(self.text.items[start..i]) catch 0xfffd;
+            if (!isWordChar(cp)) break;
+            i = start;
+        }
+        return i;
+    }
+
+    fn wordEnd(self: *const LineEditor) usize {
+        var i = self.cursor;
+        while (i < self.text.items.len) {
+            const stop = nextBoundary(self.text.items, i);
+            const cp = std.unicode.utf8Decode(self.text.items[i..stop]) catch 0xfffd;
+            if (isWordChar(cp)) break;
+            i = stop;
+        }
+        while (i < self.text.items.len) {
+            const stop = nextBoundary(self.text.items, i);
+            const cp = std.unicode.utf8Decode(self.text.items[i..stop]) catch 0xfffd;
+            if (!isWordChar(cp)) break;
+            i = stop;
+        }
+        return i;
+    }
+
+    pub fn wordLeft(self: *LineEditor) void {
+        self.cursor = self.wordStart();
+        self.goal = null;
+    }
+
+    pub fn wordRight(self: *LineEditor) void {
+        self.cursor = self.wordEnd();
+        self.goal = null;
     }
 
     pub fn deleteWordBefore(self: *LineEditor) void {
-        var i = self.cursor;
-        while (i > 0 and std.ascii.isWhitespace(self.text.items[i - 1])) i -= 1;
-        while (i > 0 and !std.ascii.isWhitespace(self.text.items[i - 1])) i -= 1;
-        self.text.replaceRangeAssumeCapacity(i, self.cursor - i, "");
-        self.cursor = i;
+        const start = self.wordStart();
+        self.text.replaceRangeAssumeCapacity(start, self.cursor - start, "");
+        self.cursor = start;
+        self.goal = null;
     }
 
     pub fn killToStart(self: *LineEditor) void {
-        self.text.replaceRangeAssumeCapacity(0, self.cursor, "");
-        self.cursor = 0;
+        const start = self.lineStart();
+        self.text.replaceRangeAssumeCapacity(start, self.cursor - start, "");
+        self.cursor = start;
     }
 
+    /// Ctrl-K: to the end of the line, or the line break itself at its end.
     pub fn killToEnd(self: *LineEditor) void {
-        self.text.shrinkRetainingCapacity(self.cursor);
+        const end0 = self.lineEnd();
+        const end_pos = if (end0 == self.cursor) nextBoundary(self.text.items, end0) else end0;
+        self.text.replaceRangeAssumeCapacity(self.cursor, end_pos - self.cursor, "");
     }
 
     pub fn left(self: *LineEditor) void {
         self.cursor = prevBoundary(self.text.items, self.cursor);
+        self.goal = null;
     }
 
     pub fn right(self: *LineEditor) void {
         self.cursor = nextBoundary(self.text.items, self.cursor);
+        self.goal = null;
     }
 
     pub fn home(self: *LineEditor) void {
-        self.cursor = 0;
+        self.cursor = self.lineStart();
+        self.goal = null;
     }
 
     pub fn end(self: *LineEditor) void {
-        self.cursor = self.text.items.len;
+        self.cursor = self.lineEnd();
+        self.goal = null;
+    }
+
+    pub fn cursorCells(self: *const LineEditor) usize {
+        return render.displayWidth(self.text.items[self.lineStart()..self.cursor]);
+    }
+
+    /// The rows the text takes at `cells` wide, and the cursor's (row, column) in them.
+    pub fn layout(self: *const LineEditor, a: Allocator, cells_in: usize) !Layout {
+        const cells = @max(cells_in, 2);
+        var rows: std.ArrayList(Row) = .empty;
+        errdefer rows.deinit(a);
+        var cursor_row: ?usize = null;
+        var cursor_col: usize = 0;
+        var start: usize = 0;
+        while (true) {
+            const nl = std.mem.indexOfScalarPos(u8, self.text.items, start, '\n');
+            const end_of_line = nl orelse self.text.items.len;
+            var row_start = start;
+            var used: usize = 0;
+            var i = start;
+            while (i < end_of_line) {
+                const stop = nextBoundary(self.text.items, i);
+                const cp = std.unicode.utf8Decode(self.text.items[i..stop]) catch 0xfffd;
+                const w = render.cellWidth(cp);
+                if (used + w > cells) {
+                    try rows.append(a, .{ .start = row_start, .end = i });
+                    row_start = i;
+                    used = 0;
+                }
+                if (i == self.cursor) {
+                    cursor_row = rows.items.len;
+                    cursor_col = used;
+                }
+                used += w;
+                i = stop;
+            }
+            if (self.cursor == end_of_line) {
+                if (used >= cells) {
+                    cursor_row = rows.items.len + 1;
+                    cursor_col = 0;
+                } else {
+                    cursor_row = rows.items.len;
+                    cursor_col = used;
+                }
+            }
+            try rows.append(a, .{ .start = row_start, .end = end_of_line });
+            if (cursor_row) |cr| {
+                if (cr == rows.items.len) {
+                    try rows.append(a, .{ .start = end_of_line, .end = end_of_line });
+                }
+            }
+            if (nl == null) break;
+            start = end_of_line + 1;
+        }
+        return .{ .rows = try rows.toOwnedSlice(a), .cursor_row = cursor_row orelse 0, .cursor_col = cursor_col };
+    }
+
+    /// Up or Down one row; false when there is no row that way (so history can take the key).
+    pub fn vertical(self: *LineEditor, down: bool, cells_in: usize) bool {
+        const l = self.layout(std.heap.c_allocator, cells_in) catch return false;
+        defer std.heap.c_allocator.free(l.rows);
+        const target: usize = if (down)
+            l.cursor_row + 1
+        else blk: {
+            if (l.cursor_row == 0) return false;
+            break :blk l.cursor_row - 1;
+        };
+        if (target >= l.rows.len) return false;
+        const row = l.rows[target];
+        const goal = self.goal orelse l.cursor_col;
+        self.goal = goal;
+        var used: usize = 0;
+        var at = row.end;
+        var i = row.start;
+        while (i < row.end) {
+            const stop = nextBoundary(self.text.items, i);
+            const cp = std.unicode.utf8Decode(self.text.items[i..stop]) catch 0xfffd;
+            const w = render.cellWidth(cp);
+            if (used + w > goal) {
+                at = i;
+                break;
+            }
+            used += w;
+            i = stop;
+        }
+        self.cursor = at;
+        return true;
     }
 };
 
 pub const Key = union(enum) {
     char: u21,
     enter,
+    newline,
     tab,
+    backtab,
     backspace,
+    alt_backspace,
     delete,
     escape,
     up,
     down,
     left,
     right,
+    word_left,
+    word_right,
     home,
     end,
+    page_up,
+    page_down,
+    ctrl_a,
+    ctrl_b,
     ctrl_c,
     ctrl_d,
-    ctrl_u,
+    ctrl_e,
+    ctrl_f,
+    ctrl_g,
+    ctrl_h,
     ctrl_k,
-    ctrl_w,
     ctrl_l,
-    ctrl_p,
     ctrl_n,
+    ctrl_o,
+    ctrl_p,
     ctrl_r,
+    ctrl_u,
+    ctrl_w,
+    ctrl_z,
+    alt: u21,
     paste: struct { text: []const u8, truncated: bool = false },
     unknown,
 };
@@ -736,22 +943,25 @@ pub const KeyParser = struct {
             const used = i + 1;
             const final = b[i];
             const params = b[2..i];
-            var first_num: u32 = 0;
-            var ni: usize = 0;
-            while (ni < params.len and params[ni] >= '0' and params[ni] <= '9') : (ni += 1) {
-                first_num = first_num * 10 + (params[ni] - '0');
-            }
+            const first = csiParam(params, 0);
+            const modifier = csiParam(params, 1);
+            const alt_or_ctrl = modifier == 3 or modifier == 5 or modifier == 7;
             return switch (final) {
                 'A' => keyParsed(.up, used),
                 'B' => keyParsed(.down, used),
-                'C' => keyParsed(.right, used),
-                'D' => keyParsed(.left, used),
+                'C' => keyParsed(if (alt_or_ctrl) .word_right else .right, used),
+                'D' => keyParsed(if (alt_or_ctrl) .word_left else .left, used),
                 'H' => keyParsed(.home, used),
                 'F' => keyParsed(.end, used),
-                '~' => switch (first_num) {
+                'Z' => keyParsed(.backtab, used),
+                'u' => if (first == 13) keyParsed(.newline, used) else .{ .skip = used },
+                '~' => switch (first) {
                     1, 7 => keyParsed(.home, used),
                     4, 8 => keyParsed(.end, used),
                     3 => keyParsed(.delete, used),
+                    5 => keyParsed(.page_up, used),
+                    6 => keyParsed(.page_down, used),
+                    27 => if (csiParam(params, 2) == 13) keyParsed(.newline, used) else .{ .skip = used },
                     else => .{ .skip = used },
                 },
                 else => .{ .skip = used },
@@ -769,8 +979,33 @@ pub const KeyParser = struct {
                 else => .{ .skip = 3 },
             };
         }
-        if (b[1] == '\r' or b[1] == '\n') return keyParsed(.enter, 2);
-        if (b[1] >= 0x20 and b[1] <= 0x7e) return .{ .skip = 2 };
+        if (b[1] == ']') {
+            // A terminal's OSC reply (for example a colour query) is never typed input.
+            var end: ?usize = null;
+            for (b, 0..) |ch, idx| {
+                if (ch == 0x07) {
+                    end = idx;
+                    break;
+                }
+                if (ch == 0x1b and idx + 1 < b.len and b[idx + 1] == '\\') {
+                    end = idx + 1;
+                    break;
+                }
+            }
+            if (end) |e| return .{ .skip = e + 1 };
+            if (flush) return .{ .skip = b.len };
+            return .incomplete;
+        }
+        if (b[1] == '\r' or b[1] == '\n') return keyParsed(.newline, 2);
+        if (b[1] == 0x7f or b[1] == 0x08) return keyParsed(.alt_backspace, 2);
+        if (b[1] == 0x1b) return keyParsed(.escape, 1);
+        if (b[1] >= 0x20 and b[1] <= 0x7e) {
+            return switch (b[1]) {
+                'b' => keyParsed(.word_left, 2),
+                'f' => keyParsed(.word_right, 2),
+                else => keyParsed(.{ .alt = b[1] }, 2),
+            };
+        }
         return keyParsed(.escape, 1);
     }
 
@@ -778,19 +1013,28 @@ pub const KeyParser = struct {
         const b = self.buf[0..self.len];
         switch (b[0]) {
             0x1b => return self.parseEscape(flush),
-            '\r', '\n' => return keyParsed(.enter, 1),
+            '\r' => return keyParsed(.enter, 1),
+            '\n' => return keyParsed(.newline, 1),
             '\t' => return keyParsed(.tab, 1),
-            0x7f, 0x08 => return keyParsed(.backspace, 1),
+            0x7f => return keyParsed(.backspace, 1),
+            0x01 => return keyParsed(.ctrl_a, 1),
+            0x02 => return keyParsed(.ctrl_b, 1),
             0x03 => return keyParsed(.ctrl_c, 1),
             0x04 => return keyParsed(.ctrl_d, 1),
+            0x05 => return keyParsed(.ctrl_e, 1),
+            0x06 => return keyParsed(.ctrl_f, 1),
+            0x07 => return keyParsed(.ctrl_g, 1),
+            0x08 => return keyParsed(.ctrl_h, 1),
             0x0b => return keyParsed(.ctrl_k, 1),
             0x0c => return keyParsed(.ctrl_l, 1),
             0x0e => return keyParsed(.ctrl_n, 1),
+            0x0f => return keyParsed(.ctrl_o, 1),
             0x10 => return keyParsed(.ctrl_p, 1),
             0x12 => return keyParsed(.ctrl_r, 1),
             0x15 => return keyParsed(.ctrl_u, 1),
             0x17 => return keyParsed(.ctrl_w, 1),
-            0x00, 0x01, 0x02, 0x05...0x07, 0x0f, 0x11, 0x13, 0x14, 0x16, 0x18...0x1a, 0x1c...0x1f => return .{ .skip = 1 },
+            0x1a => return keyParsed(.ctrl_z, 1),
+            0x00, 0x11, 0x13, 0x14, 0x16, 0x18, 0x19, 0x1c...0x1f => return .{ .skip = 1 },
             0x20...0x7e => return keyParsed(.{ .char = b[0] }, 1),
             else => {
                 const n = std.unicode.utf8ByteSequenceLength(b[0]) catch return .{ .skip = 1 };
@@ -801,6 +1045,25 @@ pub const KeyParser = struct {
         }
     }
 };
+
+fn csiParam(params: []const u8, want: usize) u32 {
+    var index: usize = 0;
+    var value: u32 = 0;
+    for (params) |ch| {
+        if (ch == ';') {
+            if (index == want) return value;
+            index += 1;
+            value = 0;
+        } else if (ch >= '0' and ch <= '9') {
+            value = value * 10 + (ch - '0');
+        } else if (ch == '?' or ch == '>' or ch == '<' or ch == '=') {
+            // Private CSI prefixes are not numeric parameters.
+        } else {
+            value = 0;
+        }
+    }
+    return if (index == want) value else 0;
+}
 
 fn visibleWidth(s: []const u8) usize {
     return render.displayWidth(s);
@@ -1008,61 +1271,45 @@ pub fn renderInputBoxPrompt(a: Allocator, width_in: usize, prompt: []const u8, t
     try render.appendStyled(a, &top, "╮", border, theme);
     try lines.append(a, try top.toOwnedSlice(a));
 
-    var row: std.ArrayList(u8) = .empty;
-    defer row.deinit(a);
-    try render.appendStyled(a, &row, " │ ", border, theme);
-    try row.appendSlice(a, fitted_prompt);
-    const cur = @min(cursor_byte, text.len);
-    var cursor_col: usize = 3 + prompt_w;
-    if (text.len == 0) {
-        const clean_hint = try render.sanitize(a, hint[0..@min(hint.len, 4096)], 4096);
-        defer a.free(clean_hint);
-        const fitted = try render.truncateCells(a, clean_hint, inner, false);
-        defer a.free(fitted);
-        try render.appendStyled(a, &row, fitted, dim, theme);
-        if (render.displayWidth(fitted) < inner) {
-            try appendRepeated(a, &row, " ", inner - render.displayWidth(fitted));
+    var ed = LineEditor{};
+    defer ed.deinit(a);
+    const bounded = text[0..@min(text.len, MAX_INPUT_BYTES)];
+    try ed.set(a, bounded);
+    ed.cursor = @min(cursor_byte, ed.text.items.len);
+    const layout = try ed.layout(a, inner);
+    defer a.free(layout.rows);
+    const first_row = if (layout.cursor_row >= INPUT_ROWS) layout.cursor_row + 1 - INPUT_ROWS else 0;
+    const last_row = @min(first_row + INPUT_ROWS, layout.rows.len);
+
+    for (layout.rows[first_row..last_row], 0..) |r, shown_i| {
+        const absolute = first_row + shown_i;
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(a);
+        try render.appendStyled(a, &row, " │ ", border, theme);
+        if (absolute == 0) {
+            try row.appendSlice(a, fitted_prompt);
+        } else {
+            try appendRepeated(a, &row, " ", prompt_w);
         }
-    } else {
-        const cur_col = render.displayWidth(text[0..cur]);
-        const start_col = if (cur_col >= inner) cur_col - inner + 1 else 0;
-        var col: usize = 0;
-        var at: usize = 0;
-        var visible: std.ArrayList(u8) = .empty;
-        defer visible.deinit(a);
-        while (at < text.len) {
-            const n = nextBoundary(text, at);
-            const cp = std.unicode.utf8Decode(text[at..n]) catch 0;
-            const cw = render.cellWidth(cp);
-            if (cw > 0) {
-                const glyph_start = col;
-                const glyph_end = col + cw;
-                if (glyph_end <= start_col) {
-                    col = glyph_end;
-                    at = n;
-                    continue;
-                }
-                if (glyph_end > start_col + inner) break;
-                if (glyph_start >= start_col) {
-                    try visible.appendSlice(a, text[at..n]);
-                } else {
-                    var fill: usize = 0;
-                    while (fill < glyph_end - start_col) : (fill += 1) try visible.append(a, ' ');
-                }
-                col = glyph_end;
-            }
-            at = n;
+        if (bounded.len == 0 and absolute == 0) {
+            const clean_hint = try render.sanitize(a, hint[0..@min(hint.len, 4096)], 4096);
+            defer a.free(clean_hint);
+            const fitted = try render.truncateCells(a, clean_hint, inner, false);
+            defer a.free(fitted);
+            try render.appendStyled(a, &row, fitted, dim, theme);
+            const hw = render.displayWidth(fitted);
+            if (hw < inner) try appendRepeated(a, &row, " ", inner - hw);
+        } else {
+            const slice = ed.text.items[r.start..r.end];
+            const fitted = try render.truncateCells(a, slice, inner, false);
+            defer a.free(fitted);
+            try render.appendStyled(a, &row, fitted, .{}, theme);
+            const used = render.displayWidth(fitted);
+            if (used < inner) try appendRepeated(a, &row, " ", inner - used);
         }
-        const fitted = try render.truncateCells(a, visible.items, inner, false);
-        defer a.free(fitted);
-        try render.appendStyled(a, &row, fitted, .{}, theme);
-        const used = render.displayWidth(fitted);
-        if (used < inner) try appendRepeated(a, &row, " ", inner - used);
-        const vis_cur = if (cur_col > start_col) @min(cur_col - start_col, inner) else 0;
-        cursor_col = 3 + prompt_w + vis_cur;
+        try render.appendStyled(a, &row, " │", border, theme);
+        try lines.append(a, try row.toOwnedSlice(a));
     }
-    try render.appendStyled(a, &row, " │", border, theme);
-    try lines.append(a, try row.toOwnedSlice(a));
 
     var bottom: std.ArrayList(u8) = .empty;
     defer bottom.deinit(a);
@@ -1071,9 +1318,10 @@ pub fn renderInputBoxPrompt(a: Allocator, width_in: usize, prompt: []const u8, t
     try render.appendStyled(a, &bottom, "╯", border, theme);
     try lines.append(a, try bottom.toOwnedSlice(a));
 
-    return .{ .lines = try lines.toOwnedSlice(a), .cursor_row = 1, .cursor_col = cursor_col };
+    const cursor_row = 1 + (layout.cursor_row - first_row);
+    const cursor_col = 3 + prompt_w + layout.cursor_col;
+    return .{ .lines = try lines.toOwnedSlice(a), .cursor_row = cursor_row, .cursor_col = cursor_col };
 }
-
 pub fn renderInputBox(a: Allocator, width_in: usize, text: []const u8, cursor_byte: usize, hint: []const u8, theme: render.Theme) !InputFrame {
     return renderInputBoxPrompt(a, width_in, "› ", text, cursor_byte, hint, theme);
 }
@@ -1104,6 +1352,10 @@ pub const StatusInfo = struct {
     cost_usd: ?f64 = null,
     /// ChatGPT login cost is an API-price estimate (rendered `≈$0.12`).
     cost_approx: bool = false,
+    /// Short hint or flash message after the model label (`? for shortcuts`, `Cleared · ↑ brings it back`).
+    hint: []const u8 = "",
+    /// Flash messages use the accent colour instead of dim.
+    hint_accent: bool = false,
 };
 
 const STATUS_BAR_CELLS: usize = 16;
@@ -1167,17 +1419,27 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
     defer a.free(model_clean);
     const effort_clean = try render.oneLine(a, if (status.effort.len > 0) status.effort else "None", 4096);
     defer a.free(effort_clean);
-    const left = try std.fmt.allocPrint(a, "  {s} · {s}", .{ model_clean, effort_clean });
-    defer a.free(left);
-    const left_w = render.displayWidth(left);
+    const base = try std.fmt.allocPrint(a, "  {s} · {s}", .{ model_clean, effort_clean });
+    defer a.free(base);
+    const hint_clean = try render.oneLine(a, status.hint[0..@min(status.hint.len, 512)], 512);
+    defer a.free(hint_clean);
+    const with_hint: ?[]u8 = if (hint_clean.len > 0)
+        try std.fmt.allocPrint(a, "{s}   {s}", .{ base, hint_clean })
+    else
+        null;
+    defer if (with_hint) |h| a.free(h);
+    const left_plain_w = render.displayWidth(base);
+    const left_hint_w = if (with_hint) |h| render.displayWidth(h) else left_plain_w;
+    const hint_style = if (status.hint_accent) render.Style{ .fg = .{ .role = .accent } } else render.Style{ .fg = .{ .role = .dim } };
     const dim_style = render.Style{ .fg = .{ .role = .dim } };
 
-    const Choice = struct { bar: usize, with_cost: bool };
+    const Choice = struct { bar: usize, with_cost: bool, with_hint: bool };
     const choices = [_]Choice{
-        .{ .bar = STATUS_BAR_CELLS, .with_cost = true },
-        .{ .bar = 8, .with_cost = true },
-        .{ .bar = 0, .with_cost = true },
-        .{ .bar = 0, .with_cost = false },
+        .{ .bar = STATUS_BAR_CELLS, .with_cost = true, .with_hint = true },
+        .{ .bar = 8, .with_cost = true, .with_hint = true },
+        .{ .bar = 0, .with_cost = true, .with_hint = true },
+        .{ .bar = 0, .with_cost = false, .with_hint = true },
+        .{ .bar = 0, .with_cost = false, .with_hint = false },
     };
 
     var cost_buf: [64]u8 = undefined;
@@ -1190,6 +1452,9 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
 
     for (choices) |choice| {
         if (choice.bar > 0 and status.context_level == null) continue;
+        const show_hint = choice.with_hint and with_hint != null;
+        const left = if (show_hint) with_hint.? else base;
+        const left_w = if (show_hint) left_hint_w else left_plain_w;
         var right_w: usize = 0;
         if (status.context_level) |level| {
             const pct = statusPercent(level);
@@ -1230,17 +1495,74 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
         try right.append(a, ' ');
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
-        try render.appendStyled(a, &out, left, dim_style, theme);
+        if (show_hint) {
+            const base_w = left_plain_w;
+            try render.appendStyled(a, &out, base, dim_style, theme);
+            try render.appendStyled(a, &out, "   ", dim_style, theme);
+            try render.appendStyled(a, &out, hint_clean, hint_style, theme);
+            _ = base_w;
+        } else {
+            try render.appendStyled(a, &out, left, dim_style, theme);
+        }
         for (0..w - used) |_| try out.append(a, ' ');
         try out.appendSlice(a, right.items);
         return out.toOwnedSlice(a);
     }
 
-    const fitted = try render.truncateCells(a, left, w, true);
+    const fitted = try render.truncateCells(a, base, w, true);
     defer a.free(fitted);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     try render.appendStyled(a, &out, fitted, dim_style, theme);
+    return out.toOwnedSlice(a);
+}
+/// Orig's `help_lines`: the shortcut table below the input, in up to three columns.
+pub fn renderHelpLines(a: Allocator, width_in: usize, rows_in: usize, theme: render.Theme) ![][]u8 {
+    const width = @max(width_in, 20);
+    const max_rows = @max(rows_in, 2);
+    var key_w: usize = 0;
+    var what_w: usize = 0;
+    for (SHORTCUTS) |pair| {
+        key_w = @max(key_w, render.displayWidth(pair[0]));
+        what_w = @max(what_w, render.displayWidth(pair[1]));
+    }
+    key_w += 1;
+    what_w += 1;
+    const cols_raw = (width -| 1) / (2 + key_w + what_w);
+    const cols = @min(@max(cols_raw, 1), 3);
+    const per = (SHORTCUTS.len + cols - 1) / cols;
+    const accent_style = render.Style{ .fg = .{ .role = .accent } };
+    const dim_style = render.Style{ .fg = .{ .role = .dim } };
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |line| a.free(line);
+        out.deinit(a);
+    }
+    for (0..@min(per, max_rows)) |r| {
+        var line: std.ArrayList(u8) = .empty;
+        errdefer line.deinit(a);
+        for (0..cols) |col| {
+            const idx = col * per + r;
+            if (idx >= SHORTCUTS.len) break;
+            const pair = SHORTCUTS[idx];
+            try render.appendStyled(a, &line, "  ", .{}, theme);
+            const key_clean = try render.oneLine(a, pair[0], 128);
+            defer a.free(key_clean);
+            const key_fit = try render.truncateCells(a, key_clean, key_w, false);
+            defer a.free(key_fit);
+            try render.appendStyled(a, &line, key_fit, accent_style, theme);
+            const kw = render.displayWidth(key_fit);
+            if (kw < key_w) try appendRepeated(a, &line, " ", key_w - kw);
+            const desc_clean = try render.oneLine(a, pair[1], 256);
+            defer a.free(desc_clean);
+            const desc_fit = try render.truncateCells(a, desc_clean, what_w, false);
+            defer a.free(desc_fit);
+            try render.appendStyled(a, &line, desc_fit, dim_style, theme);
+            const dw = render.displayWidth(desc_fit);
+            if (dw < what_w) try appendRepeated(a, &line, " ", what_w - dw);
+        }
+        try out.append(a, try line.toOwnedSlice(a));
+    }
     return out.toOwnedSlice(a);
 }
 
@@ -1448,53 +1770,253 @@ pub const History = struct {
     }
 };
 
-const SearchState = struct {
-    active: bool = false,
-    query: std.ArrayList(u8) = .empty,
-    before: usize = 0,
-    last_match: ?usize = null,
-    draft: std.ArrayList(u8) = .empty,
-
-    fn deinit(self: *SearchState, a: Allocator) void {
-        self.query.deinit(a);
-        self.draft.deinit(a);
-    }
-
-    fn reset(self: *SearchState) void {
-        self.active = false;
-        self.query.clearRetainingCapacity();
-        self.last_match = null;
-    }
-};
-
 const DrawState = struct {
     screen: Screen = .{},
     theme: render.Theme = .{},
     status: StatusInfo = .{},
+    help: bool = false,
+    flash: std.ArrayList(u8) = .empty,
+    flash_until: f64 = 0,
+    last_escape: f64 = 0,
+    last_ctrl_c: f64 = 0,
+    last_ctrl_d: f64 = 0,
+
+    fn deinit(self: *DrawState, a: Allocator) void {
+        self.flash.deinit(a);
+    }
+
+    fn setFlash(self: *DrawState, a: Allocator, text: []const u8, secs: f64) void {
+        self.flash.clearRetainingCapacity();
+        self.flash.appendSlice(a, text[0..@min(text.len, 512)]) catch {};
+        self.flash_until = core.now() + secs;
+    }
+
+    fn activeFlash(self: *const DrawState) ?[]const u8 {
+        if (self.flash.items.len > 0 and core.now() < self.flash_until) return self.flash.items;
+        return null;
+    }
 };
 
-fn redraw(io: Io, prompt_base: []const u8, editor: *const LineEditor, menu: *const Menu, search: *const SearchState, state: *DrawState) void {
+const HistoryPicker = struct {
+    active: bool = false,
+    rows: [MAX_HISTORY]usize = undefined,
+    rows_len: usize = 0,
+    filter: std.ArrayList(u8) = .empty,
+    at: usize = 0,
+
+    fn deinit(self: *HistoryPicker, a: Allocator) void {
+        self.filter.deinit(a);
+    }
+
+    fn open(self: *HistoryPicker, history: *const History) bool {
+        self.rows_len = 0;
+        self.filter.clearRetainingCapacity();
+        self.at = 0;
+        var i = history.len();
+        while (i > 0) {
+            i -= 1;
+            const entry = history.entry(i);
+            var duplicate = false;
+            for (self.rows[0..self.rows_len]) |old| {
+                if (std.mem.eql(u8, history.entry(old), entry)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate and self.rows_len < MAX_HISTORY) {
+                self.rows[self.rows_len] = i;
+                self.rows_len += 1;
+            }
+        }
+        self.active = self.rows_len > 0;
+        if (self.active) self.at = self.rows[0];
+        return self.active;
+    }
+
+    fn close(self: *HistoryPicker) void {
+        self.active = false;
+        self.rows_len = 0;
+        self.filter.clearRetainingCapacity();
+        self.at = 0;
+    }
+
+    fn shownRows(self: *const HistoryPicker, history: *const History, out: *[MAX_HISTORY]usize) usize {
+        if (self.filter.items.len == 0) {
+            @memcpy(out[0..self.rows_len], self.rows[0..self.rows_len]);
+            return self.rows_len;
+        }
+        var n: usize = 0;
+        for (self.rows[0..self.rows_len]) |row_idx| {
+            if (containsIgnoreCase(history.entry(row_idx), self.filter.items)) {
+                out[n] = row_idx;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    fn hasSelection(self: *const HistoryPicker, history: *const History) bool {
+        var shown: [MAX_HISTORY]usize = undefined;
+        const n = self.shownRows(history, &shown);
+        for (shown[0..n]) |row_idx| {
+            if (row_idx == self.at) return true;
+        }
+        return false;
+    }
+
+    fn ensureAt(self: *HistoryPicker, history: *const History) void {
+        if (self.hasSelection(history)) return;
+        var shown: [MAX_HISTORY]usize = undefined;
+        const n = self.shownRows(history, &shown);
+        if (n > 0) self.at = shown[0];
+    }
+
+    fn selected(self: *const HistoryPicker, history: *const History) ?[]const u8 {
+        var shown: [MAX_HISTORY]usize = undefined;
+        const n = self.shownRows(history, &shown);
+        for (shown[0..n]) |hist_idx| {
+            if (hist_idx == self.at) return history.entry(hist_idx);
+        }
+        return null;
+    }
+
+    fn move(self: *HistoryPicker, history: *const History, delta: isize) void {
+        var shown: [MAX_HISTORY]usize = undefined;
+        const n = self.shownRows(history, &shown);
+        if (n == 0) return;
+        var pos: usize = 0;
+        for (shown[0..n], 0..) |row_idx, i| {
+            if (row_idx == self.at) {
+                pos = i;
+                break;
+            }
+        }
+        const next: usize = if (delta < 0)
+            (if (pos == 0) n - 1 else pos - 1)
+        else
+            (pos + 1) % n;
+        self.at = shown[next];
+    }
+};
+
+fn renderHistoryPickerLines(ar: Allocator, picker: *const HistoryPicker, history: *const History, width_in: usize, height_in: usize, theme: render.Theme) ![]const []const u8 {
+    const width = @max(width_in, 20);
+    const height = @max(height_in, 6);
+    const accent = render.Style{ .fg = .{ .role = .accent } };
+    const accent_bold = render.Style{ .fg = .{ .role = .accent }, .bold = true };
+    const dim = render.Style{ .fg = .{ .role = .dim } };
+    const faint = render.Style{ .fg = .{ .role = .faint } };
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(ar);
+
+    var title_line: std.ArrayList(u8) = .empty;
+    try render.appendStyled(ar, &title_line, "  ", .{}, theme);
+    const title = try render.oneLine(ar, "Search what you sent", width -| 2);
+    defer ar.free(title);
+    try render.appendStyled(ar, &title_line, title, .{ .bold = true }, theme);
+    try out.append(ar, try title_line.toOwnedSlice(ar));
+
+    var subtitle_line: std.ArrayList(u8) = .empty;
+    try render.appendStyled(ar, &subtitle_line, "  ", .{}, theme);
+    const subtitle = try render.oneLine(ar, "Type to filter · Enter puts it in the input", width -| 2);
+    defer ar.free(subtitle);
+    try render.appendStyled(ar, &subtitle_line, subtitle, dim, theme);
+    try out.append(ar, try subtitle_line.toOwnedSlice(ar));
+    try out.append(ar, "");
+
+    var shown: [MAX_HISTORY]usize = undefined;
+    const n = picker.shownRows(history, &shown);
+    var pos: usize = 0;
+    for (shown[0..n], 0..) |row_idx, i| {
+        if (row_idx == picker.at) {
+            pos = i;
+            break;
+        }
+    }
+    const max_rows = @min(@max(height -| 9, 3), 12);
+    const start = if (n > max_rows) @min(if (pos > max_rows / 2) pos - max_rows / 2 else 0, n - max_rows) else 0;
+    const end = @min(start + max_rows, n);
+    const label_w = @min(@max(width -| 8, 8), 44);
+    for (shown[start..end]) |hist_idx| {
+        const entry = history.entry(hist_idx);
+        const first_end = std.mem.indexOfScalar(u8, entry, '\n') orelse entry.len;
+        const first = entry[0..@min(first_end, 200 * 4)];
+        const clean = try render.oneLine(ar, first, label_w);
+        defer ar.free(clean);
+        const label = try render.truncateCells(ar, clean, label_w -| 1, true);
+        defer ar.free(label);
+        var row: std.ArrayList(u8) = .empty;
+        const selected = hist_idx == picker.at;
+        try render.appendStyled(ar, &row, if (selected) " ❯ " else "   ", if (selected) accent else .{}, theme);
+        try render.appendStyled(ar, &row, label, if (selected) accent_bold else .{}, theme);
+        const lw = render.displayWidth(label);
+        const pad = if (label_w > lw + 1) label_w - lw else 1;
+        try appendRepeated(ar, &row, " ", pad);
+        const detail = if (std.mem.count(u8, entry, "\n") > 0)
+            try std.fmt.allocPrint(ar, "+{d} lines", .{std.mem.count(u8, entry, "\n")})
+        else
+            null;
+        defer if (detail) |d| ar.free(d);
+        if (detail) |d| {
+            const fitted = try render.truncateCells(ar, d, width -| (3 + lw + pad + 1), false);
+            defer ar.free(fitted);
+            try render.appendStyled(ar, &row, fitted, dim, theme);
+        }
+        try out.append(ar, try row.toOwnedSlice(ar));
+    }
+    if (n == 0) {
+        var row: std.ArrayList(u8) = .empty;
+        try render.appendStyled(ar, &row, " ❯ ", accent, theme);
+        try render.appendStyled(ar, &row, "nothing matches", accent, theme);
+        try out.append(ar, try row.toOwnedSlice(ar));
+    }
+    try out.append(ar, "");
+    var foot: std.ArrayList(u8) = .empty;
+    try render.appendStyled(ar, &foot, "  filter: ", faint, theme);
+    const filter_clean = try render.oneLine(ar, picker.filter.items, @max(width -| 30, 8));
+    defer ar.free(filter_clean);
+    try render.appendStyled(ar, &foot, filter_clean, .{}, theme);
+    try render.appendStyled(ar, &foot, "   ↑↓ move · enter picks · esc cancels", faint, theme);
+    try out.append(ar, try foot.toOwnedSlice(ar));
+    return out.toOwnedSlice(ar);
+}
+
+fn redraw(io: Io, prompt_base: []const u8, history: *const History, editor: *const LineEditor, menu: *const Menu, picker: *const HistoryPicker, state: *DrawState) void {
     var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena_state.deinit();
     const ar = arena_state.allocator();
-    var owned_prompt: ?[]u8 = null;
-    const prompt = if (search.active) blk: {
-        owned_prompt = std.fmt.allocPrint(ar, "(reverse-i-search)`{s}': ", .{search.query.items}) catch null;
-        break :blk owned_prompt orelse prompt_base;
-    } else prompt_base;
     const size = terminalSize();
     const width = @max(size.cols, 20);
     const height = @max(size.rows, 6);
     const w = @max(width - 1, 20);
-    const hint = if (search.active) "" else "Ask anything · / commands · @ files";
-    const box = renderInputBoxPrompt(ar, w, prompt, editor.text.items, editor.cursor, hint, state.theme) catch return;
+    if (picker.active) {
+        const lines = renderHistoryPickerLines(ar, picker, history, width, height, state.theme) catch return;
+        const max_rows = @max(height -| 1, 3);
+        const shown = if (lines.len > max_rows) lines[lines.len - max_rows ..] else lines;
+        state.screen.paint(io, &.{}, shown, null);
+        return;
+    }
+    const hint = "Ask anything · / commands · @ files";
+    const box = renderInputBoxPrompt(ar, w, prompt_base, editor.text.items, editor.cursor, hint, state.theme) catch return;
     var live: std.ArrayList([]const u8) = .empty;
     for (box.lines) |line| live.append(ar, line) catch {};
     if (menu.visible()) {
         const menu_lines = renderMenuLines(ar, menu, w, state.theme) catch &[_][]u8{};
         for (menu_lines) |line| live.append(ar, line) catch {};
+    } else if (state.help) {
+        const help_rows = @max(height -| box.lines.len -| 3, 2);
+        const help_lines = renderHelpLines(ar, w, help_rows, state.theme) catch &[_][]u8{};
+        for (help_lines) |line| live.append(ar, line) catch {};
     } else {
-        const footer = renderStatusBar(ar, w, state.status, state.theme) catch null;
+        var status = state.status;
+        if (state.activeFlash()) |flash| {
+            status.hint = flash;
+            status.hint_accent = true;
+        } else {
+            status.hint = "? for shortcuts";
+            status.hint_accent = false;
+        }
+        const footer = renderStatusBar(ar, w, status, state.theme) catch null;
         if (footer) |line| live.append(ar, line) catch {};
     }
     var cursor_row: ?usize = box.cursor_row;
@@ -1509,32 +2031,40 @@ fn redraw(io: Io, prompt_base: []const u8, editor: *const LineEditor, menu: *con
     state.screen.paint(io, &.{}, live_slice, cursor);
 }
 
-fn attemptSearch(a: Allocator, history: *const History, editor: *LineEditor, menu: *Menu, search: *SearchState) void {
-    search.last_match = history.searchReverse(search.query.items, search.before);
-    if (search.last_match) |idx| {
-        editor.set(a, history.entry(idx)) catch return;
-        menu.textChanged(editor.beforeCursor());
+fn handlePickerKey(a: Allocator, history: *const History, editor: *LineEditor, menu: *Menu, picker: *HistoryPicker, key: Key) void {
+    switch (key) {
+        .escape, .ctrl_c => picker.close(),
+        .up, .ctrl_p, .backtab => picker.move(history, -1),
+        .down, .ctrl_n, .tab => picker.move(history, 1),
+        .enter => {
+            if (picker.selected(history)) |entry| {
+                editor.set(a, entry) catch {};
+                menu.textChanged(editor.beforeCursor());
+                picker.close();
+            }
+        },
+        .backspace, .ctrl_h => {
+            if (picker.filter.items.len > 0) {
+                const cut = prevBoundary(picker.filter.items, picker.filter.items.len);
+                picker.filter.shrinkRetainingCapacity(cut);
+                picker.ensureAt(history);
+            }
+        },
+        .char => |cp| {
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &buf) catch 0;
+            if (n > 0) {
+                picker.filter.appendSlice(a, buf[0..n]) catch {};
+                picker.ensureAt(history);
+            }
+        },
+        .paste => |p| {
+            const trimmed = std.mem.trim(u8, p.text, " \t\r\n");
+            picker.filter.appendSlice(a, trimmed[0..@min(trimmed.len, 512)]) catch {};
+            picker.ensureAt(history);
+        },
+        else => {},
     }
-}
-
-fn beginSearch(a: Allocator, history: *const History, editor: *LineEditor, menu: *Menu, search: *SearchState) void {
-    if (!search.active) {
-        search.draft.clearRetainingCapacity();
-        search.draft.appendSlice(a, editor.text.items) catch {};
-        search.query.clearRetainingCapacity();
-        search.before = history.len();
-        search.last_match = null;
-        search.active = true;
-    } else if (search.last_match) |m| {
-        search.before = m;
-    }
-    attemptSearch(a, history, editor, menu, search);
-}
-
-fn cancelSearch(a: Allocator, editor: *LineEditor, menu: *Menu, search: *SearchState) void {
-    editor.set(a, search.draft.items) catch {};
-    search.reset();
-    menu.textChanged(editor.beforeCursor());
 }
 
 const Action = union(enum) { edit, submit: []const u8, eof };
@@ -1607,40 +2137,74 @@ fn handleKey(io: Io, a: Allocator, editor: *LineEditor, menu: *Menu, key: Key) A
                     return .{ .submit = editor.text.items };
                 }
             }
+            const before = editor.beforeCursor();
+            if (before.len > 0 and before[before.len - 1] == '\\') {
+                editor.backspace();
+                editor.insert(a, "\n") catch {};
+                menu.textChanged(editor.beforeCursor());
+                return .edit;
+            }
             return .{ .submit = editor.text.items };
+        },
+        .newline => {
+            editor.insert(a, "\n") catch {};
+            menu.textChanged(editor.beforeCursor());
         },
         .tab => {
             if (menu.visible()) _ = menu.acceptEntry(a, editor, false) catch {};
         },
-        .backspace => {
+        .backspace, .ctrl_h => {
             editor.backspace();
+            menu.textChanged(editor.beforeCursor());
+        },
+        .alt_backspace, .ctrl_w => {
+            editor.deleteWordBefore();
             menu.textChanged(editor.beforeCursor());
         },
         .delete => {
             editor.delete();
             menu.textChanged(editor.beforeCursor());
         },
-        .left => {
+        .left, .ctrl_b => {
             editor.left();
             menu.refresh(editor.beforeCursor());
         },
-        .right => {
+        .right, .ctrl_f => {
             editor.right();
             menu.refresh(editor.beforeCursor());
         },
-        .home => {
+        .word_left => {
+            editor.wordLeft();
+            menu.refresh(editor.beforeCursor());
+        },
+        .word_right => {
+            editor.wordRight();
+            menu.refresh(editor.beforeCursor());
+        },
+        .home, .ctrl_a => {
             editor.home();
             menu.refresh(editor.beforeCursor());
         },
-        .end => {
+        .end, .ctrl_e => {
             editor.end();
             menu.refresh(editor.beforeCursor());
         },
-        .up, .ctrl_p => {
-            if (menu.visible()) menu.up();
+        .ctrl_u => {
+            editor.killToStart();
+            menu.refresh(editor.beforeCursor());
         },
-        .down, .ctrl_n => {
-            if (menu.visible()) menu.down();
+        .ctrl_k => {
+            editor.killToEnd();
+            menu.refresh(editor.beforeCursor());
+        },
+        .ctrl_l => {
+            stdoutWrite(io, "\x1b[2J\x1b[H");
+        },
+        .paste => |p| {
+            const norm = normalizePaste(a, p.text) catch "";
+            editor.insert(a, norm) catch {};
+            menu.textChanged(editor.beforeCursor());
+            if (p.truncated) stdoutWrite(io, "\r\x1b[K  [pasted text truncated to 16384 bytes]\n");
         },
         .escape => {
             if (menu.visible()) menu.close();
@@ -1656,28 +2220,12 @@ fn handleKey(io: Io, a: Allocator, editor: *LineEditor, menu: *Menu, key: Key) A
             editor.delete();
             menu.textChanged(editor.beforeCursor());
         },
-        .ctrl_u => {
-            editor.killToStart();
-            menu.refresh(editor.beforeCursor());
+        .up, .down, .ctrl_p, .ctrl_n => {
+            if (menu.visible()) {
+                if (key == .up or key == .ctrl_p) menu.up() else menu.down();
+            }
         },
-        .ctrl_k => {
-            editor.killToEnd();
-            menu.refresh(editor.beforeCursor());
-        },
-        .ctrl_w => {
-            editor.deleteWordBefore();
-            menu.refresh(editor.beforeCursor());
-        },
-        .ctrl_l => {
-            stdoutWrite(io, "\x1b[2J\x1b[H");
-        },
-        .paste => |p| {
-            const norm = normalizePaste(a, p.text) catch "";
-            editor.insert(a, norm) catch {};
-            menu.textChanged(editor.beforeCursor());
-            if (p.truncated) stdoutWrite(io, "\r\x1b[K  [pasted text truncated to 16384 bytes]\n");
-        },
-        .ctrl_r, .unknown => {},
+        else => {},
     }
     return .edit;
 }
@@ -1705,40 +2253,66 @@ fn historyNext(a: Allocator, history: *const History, nav_at: *usize, draft: *co
     menu.textChanged(editor.beforeCursor());
 }
 
-fn handleSearchKey(io: Io, a: Allocator, history: *const History, editor: *LineEditor, menu: *Menu, search: *SearchState, key: Key) Action {
-    _ = io;
-    switch (key) {
-        .char => |cp| {
-            var buf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(cp, &buf) catch 0;
-            if (n > 0) {
-                search.query.appendSlice(a, buf[0..n]) catch {};
-                search.before = history.len();
-                attemptSearch(a, history, editor, menu, search);
-            }
-        },
-        .backspace => {
-            if (search.query.items.len == 0) {
-                cancelSearch(a, editor, menu, search);
-            } else {
-                const start = prevBoundary(search.query.items, search.query.items.len);
-                search.query.shrinkRetainingCapacity(start);
-                search.before = history.len();
-                attemptSearch(a, history, editor, menu, search);
-            }
-        },
-        .ctrl_r => beginSearch(a, history, editor, menu, search),
-        .enter => {
-            search.reset();
-            return .{ .submit = editor.text.items };
-        },
-        .escape, .ctrl_c => cancelSearch(a, editor, menu, search),
-        .ctrl_d => {
-            if (search.query.items.len == 0 and editor.text.items.len == 0) return .eof;
-        },
-        else => {},
+fn clearInput(a: Allocator, history: *History, editor: *LineEditor, menu: *Menu, nav_at: *usize, state: *DrawState) void {
+    history.add(editor.text.items) catch {};
+    editor.clear();
+    menu.textChanged("");
+    nav_at.* = history.len();
+    state.setFlash(a, "Cleared · ↑ brings it back", 2.0);
+}
+
+fn editInEditor(io: Io, a: Allocator, editor: *LineEditor, menu: *Menu, state: *DrawState) void {
+    const rnd_opt = core.randomHex(io, a, 8) catch null;
+    defer if (rnd_opt) |r| a.free(r);
+    const path = std.fmt.allocPrint(a, "{s}/zhand-message-{s}.md", .{ env.getOr("TMPDIR", "/tmp"), rnd_opt orelse "tmp" }) catch {
+        state.setFlash(a, "cannot create a temporary message file", 3.0);
+        return;
+    };
+    defer a.free(path);
+    fsutil.writeFile(io, a, path, editor.text.items, 0o600) catch {
+        state.setFlash(a, "cannot write the temporary message file", 3.0);
+        return;
+    };
+    defer fsutil.removeFile(io, path);
+    const editor_cmd = env.get("VISUAL") orelse env.get("EDITOR") orelse "vi";
+    const shell_cmd = std.fmt.allocPrint(a, "{s} \"$1\"", .{editor_cmd}) catch {
+        state.setFlash(a, "cannot start the editor", 3.0);
+        return;
+    };
+    defer a.free(shell_cmd);
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", shell_cmd, "sh", path },
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    }) catch {
+        var msg_buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "{s} did not save the message", .{editor_cmd}) catch "editor did not save the message";
+        state.setFlash(a, msg, 3.0);
+        return;
+    };
+    const term = child.wait(io) catch {
+        var msg_buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "{s} did not save the message", .{editor_cmd}) catch "editor did not save the message";
+        state.setFlash(a, msg, 3.0);
+        return;
+    };
+    const ok = switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        var msg_buf: [512]u8 = undefined;
+        const msg = std.fmt.bufPrint(&msg_buf, "{s} did not save the message", .{editor_cmd}) catch "editor did not save the message";
+        state.setFlash(a, msg, 3.0);
+        return;
     }
-    return .edit;
+    if (fsutil.readFile(io, a, path, MAX_INPUT_BYTES)) |content| {
+        defer a.free(content);
+        const trimmed = std.mem.trimEnd(u8, content, "\n");
+        editor.set(a, trimmed) catch {};
+        menu.textChanged(editor.beforeCursor());
+    }
 }
 
 fn readPlain(io: Io, a: Allocator, prompt: []const u8) ?[]const u8 {
@@ -1783,6 +2357,8 @@ pub const ReadEvent = union(enum) {
     line: []const u8,
     rewind,
     eof,
+    model_picker,
+    expand_last,
 };
 
 const KeyStep = union(enum) {
@@ -1790,53 +2366,118 @@ const KeyStep = union(enum) {
     submit: []const u8,
     rewind,
     eof,
+    model_picker,
+    expand_last,
+    edit_editor,
+    suspend_process,
 };
 
-fn processTuiKey(io: Io, a: Allocator, history: *const History, editor: *LineEditor, menu: *Menu, search: *SearchState, nav_at: *usize, draft: *std.ArrayList(u8), key: Key, allow_esc_rewind: bool, last_escape: *f64) KeyStep {
-    if (search.active) {
-        return switch (handleSearchKey(io, a, history, editor, menu, search, key)) {
-            .edit => .edit,
-            .submit => |text| .{ .submit = text },
-            .eof => .eof,
-        };
+fn processTuiKey(io: Io, a: Allocator, history: *History, editor: *LineEditor, menu: *Menu, picker: *HistoryPicker, state: *DrawState, nav_at: *usize, draft: *std.ArrayList(u8), key: Key, allow_esc_rewind: bool, cells: usize) KeyStep {
+    if (picker.active) {
+        handlePickerKey(a, history, editor, menu, picker, key);
+        return .edit;
     }
-    if (key == .escape) {
-        if (allow_esc_rewind and !menu.visible() and editor.text.items.len == 0) {
-            const now = core.now();
-            if (last_escape.* > 0 and now - last_escape.* <= 0.8) {
-                last_escape.* = 0;
-                return .rewind;
-            }
-            last_escape.* = now;
+    const now = core.now();
+    const editing = !(key == .escape or key == .ctrl_c or key == .ctrl_d);
+    if (editing) state.last_escape = 0;
+
+    const question_mark = switch (key) {
+        .char => |cp| cp == '?',
+        else => false,
+    };
+    if (question_mark and editor.text.items.len == 0) {
+        state.help = !state.help;
+        menu.close();
+        return .edit;
+    }
+    if (key == .escape and menu.visible()) {
+        menu.close();
+        state.help = false;
+        return .edit;
+    }
+    if (state.help) {
+        if (key == .escape) {
+            state.help = false;
             return .edit;
         }
-        last_escape.* = 0;
-    } else {
-        last_escape.* = 0;
+        if (editing) state.help = false;
     }
+
+    if (key == .escape) {
+        if (state.last_escape > 0 and now - state.last_escape <= 1.0) {
+            state.last_escape = 0;
+            if (editor.text.items.len == 0) {
+                if (allow_esc_rewind) return .rewind;
+                state.setFlash(a, "Rewinding the conversation is not part of zhand yet", 2.5);
+            } else {
+                clearInput(a, history, editor, menu, nav_at, state);
+            }
+            return .edit;
+        }
+        state.last_escape = now;
+        state.setFlash(a, if (editor.text.items.len == 0) "Esc again to rewind" else "Esc again to clear the input", 1.0);
+        return .edit;
+    }
+    if (key == .ctrl_c) {
+        if (editor.text.items.len > 0) {
+            clearInput(a, history, editor, menu, nav_at, state);
+        } else if (state.last_ctrl_c > 0 and now - state.last_ctrl_c <= 1.5) {
+            state.last_ctrl_c = 0;
+            return .eof;
+        } else {
+            state.last_ctrl_c = now;
+            state.setFlash(a, "Press Ctrl-C again to quit", 1.5);
+        }
+        return .edit;
+    }
+    if (key == .ctrl_d) {
+        if (editor.text.items.len > 0) {
+            editor.delete();
+            menu.textChanged(editor.beforeCursor());
+            return .edit;
+        }
+        return .eof;
+    }
+    if (key == .ctrl_r) {
+        if (picker.open(history)) {
+            menu.close();
+            state.help = false;
+        } else state.setFlash(a, "Nothing sent yet", 1.5);
+        return .edit;
+    }
+    if (key == .ctrl_g) return .edit_editor;
+    if (key == .ctrl_z) return .suspend_process;
+    if (key == .ctrl_o) return .expand_last;
     switch (key) {
-        .up, .ctrl_p => {
-            if (!menu.visible()) historyPrevious(a, history, nav_at, draft, editor, menu) else return switch (handleKey(io, a, editor, menu, key)) {
-                .edit => .edit,
-                .submit => |text| .{ .submit = text },
-                .eof => .eof,
-            };
+        .alt => |cp| {
+            if (cp == 'p' or cp == 'P') return .model_picker;
+            return .edit;
         },
-        .down, .ctrl_n => {
-            if (!menu.visible()) historyNext(a, history, nav_at, draft, editor, menu) else return switch (handleKey(io, a, editor, menu, key)) {
-                .edit => .edit,
-                .submit => |text| .{ .submit = text },
-                .eof => .eof,
-            };
-        },
-        .ctrl_r => beginSearch(a, history, editor, menu, search),
-        else => return switch (handleKey(io, a, editor, menu, key)) {
-            .edit => .edit,
-            .submit => |text| .{ .submit = text },
-            .eof => .eof,
-        },
+        else => {},
     }
-    return .edit;
+    if (key == .up or key == .ctrl_p) {
+        if (menu.visible()) {
+            menu.up();
+        } else if (!editor.vertical(false, cells)) {
+            historyPrevious(a, history, nav_at, draft, editor, menu);
+        }
+        return .edit;
+    }
+    if (key == .down or key == .ctrl_n) {
+        if (menu.visible()) {
+            menu.down();
+        } else if (!editor.vertical(true, cells)) {
+            historyNext(a, history, nav_at, draft, editor, menu);
+        }
+        return .edit;
+    }
+    const action = handleKey(io, a, editor, menu, key);
+    if (key == .ctrl_l) state.screen.cursor_row = 0;
+    return switch (action) {
+        .edit => .edit,
+        .submit => |text| .{ .submit = text },
+        .eof => .eof,
+    };
 }
 
 pub const InputStyle = struct {
@@ -1854,7 +2495,7 @@ pub const InputStyle = struct {
 
 fn styleStatus(style: InputStyle) StatusInfo {
     const st = style.status;
-    if (st.model.len > 0 or st.effort.len > 0 or st.context_level != null or st.cost_usd != null) return st;
+    if (st.model.len > 0 or st.effort.len > 0 or st.context_level != null or st.cost_usd != null or st.hint.len > 0) return st;
     return .{ .model = style.model, .effort = style.effort };
 }
 
@@ -1874,6 +2515,10 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
         history.add(line) catch {};
         return .{ .line = line };
     }
+    // Input typed while the previous turn or command was still running is collected by the
+    // terminal in cooked mode, where Enter (CR) is translated to LF. Remember that so a queued
+    // line still submits; deliberate Ctrl-J / LF after the prompt is live inserts a newline.
+    var translate_cooked_newlines = waitReadable(0);
     var raw = RawMode.enter() catch {
         const line = readPlain(io, a, prompt) orelse return .eof;
         history.add(line) catch {};
@@ -1905,17 +2550,26 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
     }
     var menu = Menu{ .files = files_ptr };
     var parser = KeyParser{};
-    var search = SearchState{};
-    defer search.deinit(a);
+    var picker = HistoryPicker{};
+    defer picker.deinit(a);
     var draft: std.ArrayList(u8) = .empty;
     defer draft.deinit(a);
     var state = DrawState{ .theme = style.theme, .status = styleStatus(style) };
+    defer state.deinit(a);
     var nav_at: usize = history.len();
-    var last_escape: f64 = 0;
     var chunk: [256]u8 = undefined;
 
-    redraw(io, prompt, &editor, &menu, &search, &state);
+    redraw(io, prompt, history, &editor, &menu, &picker, &state);
     while (true) {
+        if (state.flash.items.len > 0) {
+            if (!waitReadable(50)) {
+                if (core.now() >= state.flash_until) {
+                    state.flash.clearRetainingCapacity();
+                    redraw(io, prompt, history, &editor, &menu, &picker, &state);
+                }
+                continue;
+            }
+        }
         const n = readBytes(&chunk) orelse {
             state.screen.clear(io);
             return .eof;
@@ -1926,32 +2580,14 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
         }
         parser.feed(chunk[0..n]);
 
-        while (parser.next(false)) |key| {
-            switch (processTuiKey(io, a, history, &editor, &menu, &search, &nav_at, &draft, key, allow_esc_rewind, &last_escape)) {
-                .edit => {
-                    if (key == .ctrl_l) state.screen.cursor_row = 0;
-                },
-                .submit => |text| {
-                    history.add(text) catch {};
-                    state.screen.clear(io);
-                    return .{ .line = finishSubmit(io, a, prompt, text) orelse return .eof };
-                },
-                .rewind => {
-                    state.screen.clear(io);
-                    return .rewind;
-                },
-                .eof => {
-                    state.screen.clear(io);
-                    return .eof;
-                },
-            }
-        }
-        if (parser.pending() and !waitReadable(25)) {
-            while (parser.next(true)) |key| {
-                switch (processTuiKey(io, a, history, &editor, &menu, &search, &nav_at, &draft, key, allow_esc_rewind, &last_escape)) {
-                    .edit => {
-                        if (key == .ctrl_l) state.screen.cursor_row = 0;
-                    },
+        var flush = false;
+        while (true) {
+            const next_key = if (flush) parser.next(true) else parser.next(false);
+            if (next_key) |key_in| {
+                const key: Key = if (translate_cooked_newlines and key_in == .newline) .enter else key_in;
+                const cells = @max(terminalWidth() -| 8, 10);
+                switch (processTuiKey(io, a, history, &editor, &menu, &picker, &state, &nav_at, &draft, key, allow_esc_rewind, cells)) {
+                    .edit => {},
                     .submit => |text| {
                         history.add(text) catch {};
                         state.screen.clear(io);
@@ -1965,10 +2601,44 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
                         state.screen.clear(io);
                         return .eof;
                     },
+                    .model_picker => {
+                        state.screen.clear(io);
+                        return .model_picker;
+                    },
+                    .expand_last => {
+                        state.screen.clear(io);
+                        return .expand_last;
+                    },
+                    .edit_editor => {
+                        state.screen.clear(io);
+                        raw.leave();
+                        editInEditor(io, a, &editor, &menu, &state);
+                        raw = RawMode.enter() catch {
+                            state.screen.clear(io);
+                            return .eof;
+                        };
+                        state.screen = .{};
+                        stdoutWrite(io, "\x1b[?2004h");
+                    },
+                    .suspend_process => {
+                        state.screen.clear(io);
+                        raw.leave();
+                        std.posix.raise(.TSTP) catch {};
+                        raw = RawMode.enter() catch {
+                            state.screen.clear(io);
+                            return .eof;
+                        };
+                        state.screen = .{};
+                        stdoutWrite(io, "\x1b[?2004h");
+                    },
                 }
-            }
+            } else if (!flush and parser.pending() and !waitReadable(25)) {
+                flush = true;
+                continue;
+            } else break;
         }
-        redraw(io, prompt, &editor, &menu, &search, &state);
+        if (translate_cooked_newlines and !parser.pending() and !waitReadable(0)) translate_cooked_newlines = false;
+        redraw(io, prompt, history, &editor, &menu, &picker, &state);
     }
 }
 
@@ -1976,7 +2646,7 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
 pub fn readLineWith(io: Io, a: Allocator, prompt: []const u8, history: *History) ?[]const u8 {
     return switch (readLineEvent(io, a, prompt, history, false, "")) {
         .line => |line| line,
-        .rewind, .eof => null,
+        .rewind, .eof, .model_picker, .expand_last => null,
     };
 }
 
@@ -2020,7 +2690,7 @@ pub fn readSecret(io: Io, a: Allocator, prompt: []const u8) ?[]const u8 {
                     stdoutWrite(io, "*");
                 }
             },
-            .backspace => {
+            .backspace, .ctrl_h => {
                 if (editor.cursor > 0) {
                     editor.backspace();
                     stdoutWrite(io, "\x08 \x08");
@@ -2136,8 +2806,8 @@ const PickerStep = union(enum) { keep, choose: usize, cancel };
 
 fn pickerStep(key: Key, items_len: usize, at: *usize) PickerStep {
     switch (key) {
-        .up, .ctrl_p => at.* = if (at.* == 0) items_len - 1 else at.* - 1,
-        .down, .ctrl_n => at.* = (at.* + 1) % items_len,
+        .up, .ctrl_p, .backtab => at.* = if (at.* == 0) items_len - 1 else at.* - 1,
+        .down, .ctrl_n, .tab => at.* = (at.* + 1) % items_len,
         .home => at.* = 0,
         .end => at.* = items_len - 1,
         .enter => return .{ .choose = at.* },
@@ -2924,4 +3594,242 @@ test "mention menu only opens for an @ word and renders paths/folders safely" {
     defer testing.allocator.free(safe);
     try testing.expect(std.mem.indexOf(u8, safe, "badname.txt") != null);
     try testing.expect(std.mem.indexOf(u8, safe, "31mname") == null);
+}
+
+test "key parser matches Orig newline, word motion, alt and OSC sequences" {
+    var p = KeyParser{};
+    p.feed("a\r");
+    try testing.expectEqual(Key{ .char = 'a' }, p.next(false).?);
+    try testing.expectEqual(Key.enter, p.next(false).?);
+
+    p.feed("\x1b[A\x1b[1;5C\x1b[3~");
+    try testing.expectEqual(Key.up, p.next(false).?);
+    try testing.expectEqual(Key.word_right, p.next(false).?);
+    try testing.expectEqual(Key.delete, p.next(false).?);
+
+    p.feed("\x1b\r\x1b[13;2u\x1b[27;2;13~");
+    try testing.expectEqual(Key.newline, p.next(false).?);
+    try testing.expectEqual(Key.newline, p.next(false).?);
+    try testing.expectEqual(Key.newline, p.next(false).?);
+
+    p.feed("\x1bOD\x1b[1;3D\x1bOC\x1b[1;7C");
+    try testing.expectEqual(Key.left, p.next(false).?);
+    try testing.expectEqual(Key.word_left, p.next(false).?);
+    try testing.expectEqual(Key.right, p.next(false).?);
+    try testing.expectEqual(Key.word_right, p.next(false).?);
+
+    p.feed("\x1b[Z\x1b[5~\x1b[6~");
+    try testing.expectEqual(Key.backtab, p.next(false).?);
+    try testing.expectEqual(Key.page_up, p.next(false).?);
+    try testing.expectEqual(Key.page_down, p.next(false).?);
+
+    p.feed("\x1bb\x1bf\x1b\x7f\x1bp\x1bP");
+    try testing.expectEqual(Key.word_left, p.next(false).?);
+    try testing.expectEqual(Key.word_right, p.next(false).?);
+    try testing.expectEqual(Key.alt_backspace, p.next(false).?);
+    try testing.expectEqual(Key{ .alt = 'p' }, p.next(false).?);
+    try testing.expectEqual(Key{ .alt = 'P' }, p.next(false).?);
+
+    p.feed("\x1b]11;rgb:0/0/0\x07x\x1b]11;rgb:0/0/0\x1b\\y");
+    try testing.expectEqual(Key{ .char = 'x' }, p.next(false).?);
+    try testing.expectEqual(Key{ .char = 'y' }, p.next(false).?);
+
+    p.feed("\x08\x01\x02\x05\x06\x07\x0f\x1a\x0a");
+    try testing.expectEqual(Key.ctrl_h, p.next(false).?);
+    try testing.expectEqual(Key.ctrl_a, p.next(false).?);
+    try testing.expectEqual(Key.ctrl_b, p.next(false).?);
+    try testing.expectEqual(Key.ctrl_e, p.next(false).?);
+    try testing.expectEqual(Key.ctrl_f, p.next(false).?);
+    try testing.expectEqual(Key.ctrl_g, p.next(false).?);
+    try testing.expectEqual(Key.ctrl_o, p.next(false).?);
+    try testing.expectEqual(Key.ctrl_z, p.next(false).?);
+    try testing.expectEqual(Key.newline, p.next(false).?);
+
+    p.feed("\x1b\x1b");
+    try testing.expectEqual(Key.escape, p.next(false).?);
+    try testing.expectEqual(Key.escape, p.next(true).?);
+}
+
+test "line editor matches Orig multiline layout, vertical motion, words and kills" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var e = LineEditor{};
+
+    try e.set(a, "一二三四五");
+    {
+        const l = try e.layout(a, 4);
+        defer a.free(l.rows);
+        try testing.expectEqual(@as(usize, 3), l.rows.len);
+        try testing.expectEqualStrings("五", e.text.items[l.rows[2].start..l.rows[2].end]);
+        try testing.expectEqual(@as(usize, 2), l.cursor_row);
+        try testing.expectEqual(@as(usize, 2), l.cursor_col);
+    }
+    try e.set(a, "abcd");
+    {
+        const l = try e.layout(a, 4);
+        defer a.free(l.rows);
+        try testing.expectEqual(@as(usize, 2), l.rows.len);
+        try testing.expectEqual(@as(usize, 1), l.cursor_row);
+        try testing.expectEqual(@as(usize, 0), l.cursor_col);
+    }
+    try e.set(a, "abcdef\n中文字");
+    try testing.expect(e.vertical(false, 20));
+    try testing.expectEqualStrings("abcdef", e.beforeCursor());
+    try testing.expect(e.vertical(true, 20));
+    try testing.expectEqualStrings("abcdef\n中文字", e.beforeCursor());
+    e.home();
+    e.right();
+    try testing.expect(e.vertical(false, 20));
+    try testing.expectEqualStrings("ab", e.beforeCursor());
+    try testing.expect(!e.vertical(false, 20));
+
+    try e.set(a, "git commit -m");
+    e.deleteWordBefore();
+    try testing.expectEqualStrings("git commit -", e.text.items);
+    e.wordLeft();
+    try testing.expectEqualStrings("git ", e.beforeCursor());
+    e.killToEnd();
+    try testing.expectEqualStrings("git ", e.text.items);
+    e.killToStart();
+    try testing.expectEqualStrings("", e.text.items);
+
+    // Home/End and kills are line-scoped in a multiline buffer.
+    try e.set(a, "one\ntwo\nthree");
+    e.cursor = 5;
+    e.home();
+    try testing.expectEqual(@as(usize, 4), e.cursor);
+    e.end();
+    try testing.expectEqual(@as(usize, 7), e.cursor);
+    try e.set(a, "one\ntwo\nthree");
+    e.cursor = 6;
+    e.killToEnd();
+    try testing.expectEqualStrings("one\ntw\nthree", e.text.items);
+    try e.set(a, "one\ntwo\nthree");
+    e.cursor = 6;
+    e.killToStart();
+    try testing.expectEqualStrings("one\no\nthree", e.text.items);
+}
+
+test "enter continues on a backslash and newline inserts a line" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var editor = LineEditor{};
+    var menu = Menu{};
+    try editor.set(a, "echo \\");
+    const cont = handleKey(testing.io, a, &editor, &menu, .enter);
+    try testing.expect(cont == .edit);
+    try testing.expectEqualStrings("echo \n", editor.text.items);
+    editor.insert(a, "tail") catch unreachable;
+    const act = handleKey(testing.io, a, &editor, &menu, .newline);
+    try testing.expect(act == .edit);
+    try testing.expectEqualStrings("echo \ntail\n", editor.text.items);
+    const sent = handleKey(testing.io, a, &editor, &menu, .enter);
+    switch (sent) {
+        .submit => |text| try testing.expectEqualStrings("echo \ntail\n", text),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "history picker filters, navigates and selects sent input" {
+    const a = testing.allocator;
+    var history = History.init(a);
+    defer history.deinit();
+    try history.add("first");
+    try history.add("second stat");
+    try history.add("first");
+    try history.add("third");
+    var picker = HistoryPicker{};
+    defer picker.deinit(a);
+    try testing.expect(picker.open(&history));
+    try testing.expectEqual(@as(usize, 3), picker.rows_len);
+    try testing.expectEqualStrings("third", history.entry(picker.rows[0]));
+    try testing.expectEqualStrings("first", history.entry(picker.rows[1]));
+    try testing.expectEqualStrings("second stat", history.entry(picker.rows[2]));
+
+    try picker.filter.appendSlice(a, "stat");
+    var shown: [MAX_HISTORY]usize = undefined;
+    try testing.expectEqual(@as(usize, 1), picker.shownRows(&history, &shown));
+    picker.move(&history, 1);
+    try testing.expectEqualStrings("second stat", picker.selected(&history).?);
+    picker.filter.clearRetainingCapacity();
+    picker.move(&history, -1);
+    try testing.expectEqualStrings("first", picker.selected(&history).?);
+    picker.close();
+    try testing.expect(!picker.active);
+}
+
+test "multiline input box, shortcut help and hinted status bar render within width" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const theme = render.Theme{ .mode = .true_color, .dark = true };
+    const text = "first line\nsecond line";
+    const frame = try renderInputBoxPrompt(a, 40, "› ", text, text.len, "", theme);
+    try testing.expectEqual(@as(usize, 4), frame.lines.len);
+    try testing.expectEqual(@as(usize, 2), frame.cursor_row);
+    const all = try std.mem.concat(a, u8, frame.lines);
+    const plain = try render.sanitize(a, all, 4096);
+    try testing.expect(std.mem.indexOf(u8, plain, "first line") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "second line") != null);
+    for (frame.lines) |line| {
+        const clean = try render.sanitize(a, line, 4096);
+        try testing.expect(render.displayWidth(clean) <= 40);
+    }
+
+    const help = try renderHelpLines(a, 80, 12, theme);
+    defer render.freeLines(a, help);
+    var joined: std.ArrayList(u8) = .empty;
+    for (help) |line| try joined.appendSlice(a, line);
+    const help_plain = try render.sanitize(a, joined.items, 8192);
+    for ([_][]const u8{ "alt+enter", "new line", "ctrl+r", "search history", "ctrl+g", "alt+p", "ctrl+o", "ctrl+z", "ctrl+c", "ctrl+d", "\\ enter" }) |needle| {
+        try testing.expect(std.mem.indexOf(u8, help_plain, needle) != null);
+    }
+
+    const status = StatusInfo{ .model = "m", .effort = "high", .hint = "? for shortcuts" };
+    const line = try renderStatusBar(a, 80, status, theme);
+    const status_plain = try render.sanitize(a, line, 4096);
+    try testing.expect(std.mem.indexOf(u8, status_plain, "? for shortcuts") != null);
+    try testing.expectEqual(@as(usize, 80), render.displayWidth(status_plain));
+}
+
+test "handleKey maps Orig navigation, word and kill shortcuts" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var editor = LineEditor{};
+    var menu = Menu{};
+
+    try editor.set(a, "git commit -m");
+    _ = handleKey(testing.io, a, &editor, &menu, .ctrl_w);
+    try testing.expectEqualStrings("git commit -", editor.text.items);
+    _ = handleKey(testing.io, a, &editor, &menu, .ctrl_a);
+    try testing.expectEqual(@as(usize, 0), editor.cursor);
+    _ = handleKey(testing.io, a, &editor, &menu, .word_left);
+    try testing.expectEqual(@as(usize, 0), editor.cursor);
+    _ = handleKey(testing.io, a, &editor, &menu, .word_right);
+    try testing.expectEqual(@as(usize, 3), editor.cursor);
+    _ = handleKey(testing.io, a, &editor, &menu, .ctrl_e);
+    try testing.expectEqual(editor.text.items.len, editor.cursor);
+    _ = handleKey(testing.io, a, &editor, &menu, .alt_backspace);
+    try testing.expectEqualStrings("git ", editor.text.items);
+
+    try editor.set(a, "ab");
+    _ = handleKey(testing.io, a, &editor, &menu, .ctrl_h);
+    try testing.expectEqualStrings("a", editor.text.items);
+    try editor.set(a, "abc def");
+    editor.cursor = 4;
+    _ = handleKey(testing.io, a, &editor, &menu, .ctrl_u);
+    try testing.expectEqualStrings("def", editor.text.items);
+    try editor.set(a, "abc\ndef");
+    editor.cursor = 1;
+    _ = handleKey(testing.io, a, &editor, &menu, .ctrl_k);
+    try testing.expectEqualStrings("a\ndef", editor.text.items);
+    _ = handleKey(testing.io, a, &editor, &menu, .ctrl_b);
+    _ = handleKey(testing.io, a, &editor, &menu, .ctrl_f);
+    _ = handleKey(testing.io, a, &editor, &menu, .home);
+    try testing.expectEqual(@as(usize, 0), editor.cursor);
+    _ = handleKey(testing.io, a, &editor, &menu, .end);
+    try testing.expectEqual(@as(usize, 1), editor.cursor);
 }
