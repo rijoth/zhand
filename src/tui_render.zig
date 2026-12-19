@@ -1463,6 +1463,64 @@ pub fn foldToolPreview(a: Allocator, result: []const u8, max_cells_in: usize) ![
     return truncateCells(a, full, max_cells, true);
 }
 
+/// Keeps the trailing `max_cells` cells of `text` at UTF-8 boundaries.
+fn tailCells(a: Allocator, text: []const u8, max_cells: usize) ![]u8 {
+    if (max_cells == 0) return a.dupe(u8, "");
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(a);
+    var i: usize = 0;
+    while (i < text.len) {
+        try starts.append(a, i);
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        i += @min(len, text.len - i);
+    }
+    var k = starts.items.len;
+    var used: usize = 0;
+    while (k > 0) {
+        const st = starts.items[k - 1];
+        const len = std.unicode.utf8ByteSequenceLength(text[st]) catch 1;
+        if (st + len > text.len) break;
+        const cp = std.unicode.utf8Decode(text[st .. st + len]) catch break;
+        const w = cellWidth(cp);
+        if (used + w > max_cells) break;
+        used += w;
+        k -= 1;
+    }
+    if (k == starts.items.len) return a.dupe(u8, "");
+    return a.dupe(u8, text[starts.items[k]..]);
+}
+
+/// Fits a filesystem path into `max_cells`: the full path when it fits, otherwise an abbreviated
+/// trailing suffix such as `…/Active_Projects/goHand`, keeping the basename's tail at tiny widths.
+pub fn fitPath(a: Allocator, path_in: []const u8, max_cells: usize) ![]u8 {
+    if (max_cells == 0) return a.dupe(u8, "");
+    var path = path_in;
+    while (path.len > 1 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
+    if (path.len == 0) path = "/";
+    if (displayWidth(path) <= max_cells) return a.dupe(u8, path);
+    if (max_cells <= 2) return a.dupe(u8, "…");
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(a);
+    if (path[0] != '/') try starts.append(a, 0);
+    for (path, 0..) |ch, i| {
+        if (ch == '/' and i + 1 < path.len and path[i + 1] != '/') try starts.append(a, i + 1);
+    }
+    var best: ?usize = null;
+    var k = starts.items.len;
+    while (k > 0) {
+        k -= 1;
+        const suffix = path[starts.items[k]..];
+        if (2 + displayWidth(suffix) <= max_cells) {
+            best = starts.items[k];
+        } else break;
+    }
+    if (best) |st| return std.fmt.allocPrint(a, "…/{s}", .{path[st..]});
+    const base = if (starts.items.len > 0) path[starts.items[starts.items.len - 1]..] else path;
+    const tail = try tailCells(a, base, max_cells - 2);
+    defer a.free(tail);
+    return std.fmt.allocPrint(a, "…/{s}", .{tail});
+}
+
 /// Appends `text` wrapped in the SGR style for `style` (with a reset when themed).
 pub fn appendStyled(a: Allocator, out: *std.ArrayList(u8), text: []const u8, style: Style, theme: Theme) !void {
     if (text.len == 0) return;
@@ -1615,6 +1673,187 @@ pub fn pendingPreview(
         out_i += 1;
     }
     return out;
+}
+
+// ---- startup header ---------------------------------------------------------------------------------------- //
+
+/// Metadata shown in the inline startup header above the conversation and composer.
+pub const StartupHeaderInfo = struct {
+    version: []const u8 = "",
+    workspace: []const u8 = "",
+    branch: []const u8 = "",
+    dirty: ?bool = null,
+    model: []const u8 = "",
+    max_tokens: ?u64 = null,
+};
+
+/// Compact five-line ASCII wordmark for `zhand` (24 cells wide).
+const STARTUP_WORDMARK = [_][]const u8{
+    "#### #  #  ##  #  #    #",
+    "   # #  # #  # ## #    #",
+    "  #  #### #### # ## ####",
+    " #   #  # #  # #  # #  #",
+    "#### #  # #  # #  # ####",
+};
+const WORDMARK_CELLS: usize = 24;
+const HEADER_SPLIT_GAP: usize = 4;
+const HEADER_MIN_META_CELLS: usize = 22;
+
+fn appendGroupedDigits(a: Allocator, out: *std.ArrayList(u8), n: u64) !void {
+    var buf: [32]u8 = undefined;
+    const digits = try std.fmt.bufPrint(&buf, "{d}", .{n});
+    for (digits, 0..) |ch, i| {
+        if (i > 0 and (digits.len - i) % 3 == 0) try out.append(a, ',');
+        try out.append(a, ch);
+    }
+}
+
+fn tokenLimitText(a: Allocator, max_tokens: ?u64, max_cells: usize) ![]u8 {
+    const count = max_tokens orelse return truncateCells(a, "max tokens —", max_cells, true);
+    var grouped: std.ArrayList(u8) = .empty;
+    defer grouped.deinit(a);
+    try appendGroupedDigits(a, &grouped, count);
+    const full = try std.fmt.allocPrint(a, "max {s} tokens", .{grouped.items});
+    if (displayWidth(full) <= max_cells) return full;
+    var compact_buf: [32]u8 = undefined;
+    const compact_num = if (count >= 1_000_000_000) blk: {
+        const v = @as(f64, @floatFromInt(count)) / 1_000_000_000.0;
+        break :blk if (v >= 10.0) try std.fmt.bufPrint(&compact_buf, "{d:.0}B", .{v}) else try std.fmt.bufPrint(&compact_buf, "{d:.1}B", .{v});
+    } else if (count >= 1_000_000) blk: {
+        const v = @as(f64, @floatFromInt(count)) / 1_000_000.0;
+        break :blk if (v >= 10.0) try std.fmt.bufPrint(&compact_buf, "{d:.0}M", .{v}) else try std.fmt.bufPrint(&compact_buf, "{d:.1}M", .{v});
+    } else if (count >= 1_000) blk: {
+        const v = @as(f64, @floatFromInt(count)) / 1_000.0;
+        break :blk if (v >= 10.0) try std.fmt.bufPrint(&compact_buf, "{d:.0}k", .{v}) else try std.fmt.bufPrint(&compact_buf, "{d:.1}k", .{v});
+    } else try std.fmt.bufPrint(&compact_buf, "{d}", .{count});
+    const compact = try std.fmt.allocPrint(a, "max {s} tokens", .{compact_num});
+    if (displayWidth(compact) <= max_cells) {
+        a.free(full);
+        return compact;
+    }
+    a.free(compact);
+    defer a.free(full);
+    return truncateCells(a, full, max_cells, true);
+}
+
+fn headerStyledLine(a: Allocator, text: []const u8, style: Style, theme: Theme) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try appendStyled(a, &out, text, style, theme);
+    return out.toOwnedSlice(a);
+}
+
+fn pushHeaderMeta(
+    arena: Allocator,
+    meta: *std.ArrayList([]const u8),
+    raw: []const u8,
+    style: Style,
+    theme: Theme,
+    max_cells: usize,
+) !void {
+    const fitted = if (displayWidth(raw) > max_cells)
+        try truncateCells(arena, raw, max_cells, true)
+    else
+        raw;
+    try meta.append(arena, try headerStyledLine(arena, fitted, style, theme));
+}
+
+/// Renders the inline startup header as styled lines (no trailing newlines). Wide terminals get the
+/// ASCII wordmark split beside a stacked metadata block; medium widths stack the wordmark above
+/// the metadata; tiny widths collapse the wordmark to `zhand v…`. Paths abbreviate from the front
+/// and every line stays within `width_in` cells. No outer borders or background fills are emitted.
+pub fn renderStartupHeader(a: Allocator, width_in: usize, info: StartupHeaderInfo, theme: Theme) ![][]u8 {
+    const width = @max(width_in, 20);
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+
+    const version_clean = try oneLine(ar, info.version[0..@min(info.version.len, 256)], 256);
+    const workspace_clean = try oneLine(ar, info.workspace[0..@min(info.workspace.len, 4096)], 4096);
+    const branch_clean = try oneLine(ar, info.branch[0..@min(info.branch.len, 512)], 512);
+    const model_clean = try oneLine(ar, info.model[0..@min(info.model.len, 512)], 512);
+
+    const split = width >= WORDMARK_CELLS + HEADER_SPLIT_GAP + HEADER_MIN_META_CELLS;
+    const compact = width < WORDMARK_CELLS;
+    const meta_w = if (split) width - WORDMARK_CELLS - HEADER_SPLIT_GAP else width;
+    var meta: std.ArrayList([]const u8) = .empty;
+    defer meta.deinit(ar);
+
+    const version_text = if (version_clean.len > 0)
+        try std.fmt.allocPrint(ar, "v{s}", .{version_clean})
+    else
+        try ar.dupe(u8, "v?");
+    if (!compact) try pushHeaderMeta(ar, &meta, version_text, .{ .bold = true }, theme, meta_w);
+
+    const workspace_text = if (workspace_clean.len > 0) workspace_clean else "—";
+    const workspace_fit = try fitPath(ar, workspace_text, meta_w);
+    try pushHeaderMeta(ar, &meta, workspace_fit, .{}, theme, meta_w);
+
+    if (branch_clean.len > 0) {
+        if (info.dirty) |dirty| {
+            const status = if (dirty) "dirty" else "clean";
+            const suffix = try std.fmt.allocPrint(ar, " · {s}", .{status});
+            const suffix_w = displayWidth(suffix);
+            const line = if (meta_w > suffix_w + 1) blk: {
+                const branch_fit = try truncateCells(ar, branch_clean, meta_w - suffix_w, true);
+                break :blk try std.fmt.allocPrint(ar, "{s}{s}", .{ branch_fit, suffix });
+            } else try truncateCells(ar, status, meta_w, true);
+            const style = Style{ .fg = .{ .role = if (dirty) .warn else .ok } };
+            try pushHeaderMeta(ar, &meta, line, style, theme, meta_w);
+        } else {
+            try pushHeaderMeta(ar, &meta, branch_clean, .{}, theme, meta_w);
+        }
+    }
+
+    const model_text = if (model_clean.len > 0) model_clean else "no model";
+    try pushHeaderMeta(ar, &meta, model_text, .{}, theme, meta_w);
+
+    const tokens_text = try tokenLimitText(ar, info.max_tokens, meta_w);
+    try pushHeaderMeta(ar, &meta, tokens_text, .{ .fg = .{ .role = .dim } }, theme, meta_w);
+
+    const wordmark_style = Style{ .fg = .{ .role = .accent } };
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(ar);
+    if (split) {
+        const rows = @max(STARTUP_WORDMARK.len, meta.items.len);
+        for (0..rows) |row| {
+            var line: std.ArrayList(u8) = .empty;
+            if (row < STARTUP_WORDMARK.len) {
+                try appendStyled(ar, &line, STARTUP_WORDMARK[row], wordmark_style, theme);
+                const pad = WORDMARK_CELLS + HEADER_SPLIT_GAP - displayWidth(STARTUP_WORDMARK[row]);
+                try line.appendNTimes(ar, ' ', pad);
+            } else {
+                try line.appendNTimes(ar, ' ', WORDMARK_CELLS + HEADER_SPLIT_GAP);
+            }
+            if (row < meta.items.len) try line.appendSlice(ar, meta.items[row]);
+            try lines.append(ar, try line.toOwnedSlice(ar));
+        }
+    } else if (!compact) {
+        for (STARTUP_WORDMARK) |row| {
+            try lines.append(ar, try headerStyledLine(ar, row, wordmark_style, theme));
+        }
+        try lines.appendSlice(ar, meta.items);
+    } else {
+        const compact_raw = if (version_clean.len > 0)
+            try std.fmt.allocPrint(ar, "zhand v{s}", .{version_clean})
+        else
+            try ar.dupe(u8, "zhand");
+        const compact_fit = try truncateCells(ar, compact_raw, width, true);
+        try lines.append(ar, try headerStyledLine(ar, compact_fit, .{ .fg = .{ .role = .accent }, .bold = true }, theme));
+        try lines.appendSlice(ar, meta.items);
+    }
+
+    const result = try a.alloc([]u8, lines.items.len);
+    var filled: usize = 0;
+    errdefer {
+        for (result[0..filled]) |l| a.free(l);
+        a.free(result);
+    }
+    for (lines.items) |l| {
+        result[filled] = try a.dupe(u8, l);
+        filled += 1;
+    }
+    return result;
 }
 
 // ---- tests -------------------------------------------------------------------------------------------------- //
@@ -1886,4 +2125,128 @@ test "pending preview wraps, clips, sanitizes and prefixes like Orig" {
     const truncated = try pendingPreview(testing.allocator, &.{}, "partial", true, false, false, 40, 5);
     defer freeLines(testing.allocator, truncated);
     try testing.expectEqualStrings("▌ ● partial …", truncated[0]);
+}
+
+test "startup header renders split wordmark and metadata responsively" {
+    const theme = Theme{ .mode = .true_color, .dark = true };
+    const info = StartupHeaderInfo{
+        .version = "0.1.1",
+        .workspace = "/run/media/rijo/rijoSD/Projects/Active_Projects/goHand",
+        .branch = "main",
+        .dirty = true,
+        .model = "gpt-6-astra",
+        .max_tokens = 100_000,
+    };
+
+    const wide = try renderStartupHeader(testing.allocator, 100, info, theme);
+    defer freeLines(testing.allocator, wide);
+    try testing.expectEqual(@as(usize, 5), wide.len);
+    const wide_plain = try plainJoined(testing.allocator, wide);
+    defer testing.allocator.free(wide_plain);
+    // The left wordmark and right metadata share the same first row.
+    try testing.expect(std.mem.startsWith(u8, wide_plain, "#### #  #  ##  #  #    #"));
+    for (wide) |line| {
+        const clean = try stripEscapes(testing.allocator, line);
+        defer testing.allocator.free(clean);
+        try testing.expect(displayWidth(clean) <= 100);
+    }
+    var it = std.mem.splitScalar(u8, wide_plain, '\n');
+    const r0 = it.next().?;
+    const r1 = it.next().?;
+    const r2 = it.next().?;
+    const r3 = it.next().?;
+    const r4 = it.next().?;
+    try testing.expect(std.mem.indexOf(u8, r0, "v0.1.1") != null);
+    try testing.expect(std.mem.indexOf(u8, r0, "v0.1.1").? == 28);
+    // The full path fits at 100 columns; 24 wordmark + 4 gap leaves 72 cells.
+    try testing.expect(std.mem.indexOf(u8, r1, "/run/media/rijo/rijoSD/Projects/Active_Projects/goHand") != null);
+    try testing.expect(std.mem.indexOf(u8, r2, "main · dirty") != null);
+    try testing.expect(std.mem.indexOf(u8, r3, "gpt-6-astra") != null);
+    try testing.expect(std.mem.indexOf(u8, r4, "max 100,000 tokens") != null);
+    // No borders or background fills, just the ASCII wordmark and plain metadata columns.
+    try testing.expect(std.mem.indexOf(u8, wide_plain, "╭") == null);
+    try testing.expect(std.mem.indexOf(u8, wide_plain, "│") == null);
+
+    // Medium widths stack the wordmark above the metadata and abbreviate the path.
+    const stacked = try renderStartupHeader(testing.allocator, 34, info, theme);
+    defer freeLines(testing.allocator, stacked);
+    try testing.expectEqual(@as(usize, 10), stacked.len);
+    const stacked_plain = try plainJoined(testing.allocator, stacked);
+    defer testing.allocator.free(stacked_plain);
+    try testing.expect(std.mem.indexOf(u8, stacked_plain, "…/") != null);
+    try testing.expect(std.mem.indexOf(u8, stacked_plain, "Active_Projects/goHand") != null);
+    try testing.expect(std.mem.indexOf(u8, stacked_plain, "v0.1.1") != null);
+    try testing.expect(std.mem.indexOf(u8, stacked_plain, "main · dirty") != null);
+    try testing.expect(std.mem.indexOf(u8, stacked_plain, "max 100,000 tokens") != null);
+    for (stacked) |line| {
+        const clean = try stripEscapes(testing.allocator, line);
+        defer testing.allocator.free(clean);
+        try testing.expect(displayWidth(clean) <= 34);
+    }
+
+    // Tiny widths collapse the wordmark to one compact line and truncate every segment.
+    const tiny = try renderStartupHeader(testing.allocator, 20, info, theme);
+    defer freeLines(testing.allocator, tiny);
+    try testing.expectEqual(@as(usize, 5), tiny.len);
+    const tiny_plain = try plainJoined(testing.allocator, tiny);
+    defer testing.allocator.free(tiny_plain);
+    var tiny_it = std.mem.splitScalar(u8, tiny_plain, '\n');
+    try testing.expectEqualStrings("zhand v0.1.1", tiny_it.next().?);
+    try testing.expect(std.mem.indexOf(u8, tiny_plain, "…/") != null);
+    for (tiny) |line| {
+        const clean = try stripEscapes(testing.allocator, line);
+        defer testing.allocator.free(clean);
+        try testing.expect(displayWidth(clean) <= 20);
+    }
+}
+
+test "startup header handles clean git, missing git and sanitized metadata" {
+    const theme = Theme{ .mode = .true_color, .dark = true };
+    const clean = StartupHeaderInfo{
+        .version = "0.1.1",
+        .workspace = "/work/project/",
+        .branch = "feature",
+        .dirty = false,
+        .model = "bad\x1b[31mmodel",
+        .max_tokens = 1_500_000,
+    };
+    const lines = try renderStartupHeader(testing.allocator, 80, clean, theme);
+    defer freeLines(testing.allocator, lines);
+    const plain = try plainJoined(testing.allocator, lines);
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "/work/project\n") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "feature · clean") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "badmodel") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "31m") == null);
+    try testing.expect(std.mem.indexOf(u8, plain, "max 1,500,000 tokens") != null);
+
+    const no_git = StartupHeaderInfo{
+        .version = "0.1.1",
+        .workspace = "/tmp/demo",
+        .model = "m",
+        .max_tokens = null,
+    };
+    const bare = try renderStartupHeader(testing.allocator, 80, no_git, theme);
+    defer freeLines(testing.allocator, bare);
+    // Five wordmark rows stay, with four metadata lines beside them.
+    try testing.expectEqual(@as(usize, 5), bare.len);
+    const bare_plain = try plainJoined(testing.allocator, bare);
+    defer testing.allocator.free(bare_plain);
+    try testing.expect(std.mem.indexOf(u8, bare_plain, "clean") == null);
+    try testing.expect(std.mem.indexOf(u8, bare_plain, "dirty") == null);
+    try testing.expect(std.mem.indexOf(u8, bare_plain, "max tokens —") != null);
+
+    const long = try renderStartupHeader(testing.allocator, 30, .{
+        .version = "0.1.1",
+        .workspace = "/a/very/long/path/that/does/not/fit/anywhere/project",
+        .branch = "a-very-long-branch-name-that-needs-truncation",
+        .dirty = true,
+        .model = "a-very-long-model-name",
+        .max_tokens = 200_000,
+    }, theme);
+    defer freeLines(testing.allocator, long);
+    const long_plain = try plainJoined(testing.allocator, long);
+    defer testing.allocator.free(long_plain);
+    try testing.expect(std.mem.indexOf(u8, long_plain, "dirty") != null);
+    try testing.expect(std.mem.indexOf(u8, long_plain, "…") != null);
 }

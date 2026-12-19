@@ -23,6 +23,7 @@ const providers = @import("providers.zig");
 const commands = @import("commands.zig");
 const tui_input = @import("tui_input.zig");
 const tui_render = @import("tui_render.zig");
+const gitutil = @import("gitutil.zig");
 
 const MAX_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_FILE_BYTES: f64 = 20_000_000.0;
@@ -125,6 +126,49 @@ fn statusFromAgent(ag: *const agent_mod.Agent, fallback_workspace: []const u8) t
     // cannot move the workspace scope shown in the persistent footer.
     st.workspace = if (ag.cfg.text("workdir")) |w| (if (w.len > 0) w else fallback_workspace) else fallback_workspace;
     return st;
+}
+
+fn startupHeaderInfo(io: Io, a: Allocator, ag: *const agent_mod.Agent, cwd: []const u8) tui_render.StartupHeaderInfo {
+    const workdir = ag.cfg.text("workdir") orelse cwd;
+    var branch: []const u8 = "";
+    var dirty: ?bool = null;
+    if (gitutil.repoRoot(io, a, workdir)) |root| {
+        switch (gitutil.ok(io, a, root, &.{ "branch", "--show-current" }, 4096)) {
+            .ok => |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                branch = if (trimmed.len > 0) trimmed else "detached";
+            },
+            .err => {},
+        }
+        dirty = gitutil.isDirty(io, a, root);
+    }
+    var max_tokens: ?u64 = null;
+    if (ag.cfg.number("context_window")) |w| {
+        if (w >= 1.0 and w <= 9_007_199_254_740_992.0) max_tokens = @intFromFloat(w);
+    }
+    return .{
+        .version = agent_mod.VERSION,
+        .workspace = workdir,
+        .branch = branch,
+        .dirty = dirty,
+        .model = ag.cfg.text("model") orelse "",
+        .max_tokens = max_tokens,
+    };
+}
+
+/// Prints the inline startup header once above the scrollback conversation/composer. Metadata is
+/// read from the session config (workdir/model/context window) and Git at startup; child shells
+/// changing directory later do not alter it.
+fn printStartupHeader(io: Io, a: Allocator, ag: *const agent_mod.Agent, cwd: []const u8, theme: tui_render.Theme) void {
+    if (!tui_input.isTty()) return;
+    const info = startupHeaderInfo(io, a, ag, cwd);
+    const width = @max(tui_input.terminalWidth() -| 1, 20);
+    const lines = tui_render.renderStartupHeader(a, width, info, theme) catch return;
+    defer tui_render.freeLines(a, lines);
+    for (lines) |line| {
+        writeOut(io, line);
+        writeOut(io, "\n");
+    }
 }
 
 const TuiCtx = struct {
@@ -1933,6 +1977,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         if (parseThinking(s)) |m| tctx.thinking_mode = m;
     }
     configureAgent(&agent, &tctx);
+    printStartupHeader(io, a, &agent, cwd, tctx.theme);
 
     var history = tui_input.History.init(a);
     defer history.deinit();

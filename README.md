@@ -119,6 +119,10 @@ Interfaces and tools:
   `▌ ●` assistant replies, `▌ $` tool calls, `▌ ◇` reasoning and `  · ` notices; dim tool previews/notices, blank lines
   between turns/blocks, and a blank spacer row above the composer box, with no full-width borders or background tint so
   committed lines stay clean in native scrollback and copy-paste),
+  an inline startup header printed once into scrollback above the conversation and composer: a compact five-line ASCII
+  `zhand` wordmark split beside a metadata block with the version tag, active workspace path, Git branch and clean/dirty
+  status, connected model name, and max session token limit (stacked on medium terminals, collapsed to `zhand v…` with
+  truncated paths/metadata on narrow ones, with no tagline, outer border, or background fill),
   a full-screen in-place live region (synchronized repaint with finished lines committed above it; the Orig-style boxed
   input and status bar stay visible while idle, and during turns the in-progress reply is previewed as plain wrapped
   text above the box with an activity/tool line; the status bar shows model · effort, a compact dim workspace-root

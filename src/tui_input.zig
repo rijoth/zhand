@@ -1431,62 +1431,9 @@ fn statusCostText(buf: []u8, cost_usd: f64, approx: bool) ![]const u8 {
 
 const WORKSPACE_MAX_CELLS: usize = 40;
 
-/// Keeps the trailing `max_cells` cells of `text` at UTF-8 boundaries.
-fn tailCells(a: Allocator, text: []const u8, max_cells: usize) ![]u8 {
-    if (max_cells == 0) return a.dupe(u8, "");
-    var starts: std.ArrayList(usize) = .empty;
-    defer starts.deinit(a);
-    var i: usize = 0;
-    while (i < text.len) {
-        try starts.append(a, i);
-        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
-        i += @min(len, text.len - i);
-    }
-    var k = starts.items.len;
-    var used: usize = 0;
-    while (k > 0) {
-        const st = starts.items[k - 1];
-        const len = std.unicode.utf8ByteSequenceLength(text[st]) catch 1;
-        if (st + len > text.len) break;
-        const cp = std.unicode.utf8Decode(text[st .. st + len]) catch break;
-        const w = render.cellWidth(cp);
-        if (used + w > max_cells) break;
-        used += w;
-        k -= 1;
-    }
-    if (k == starts.items.len) return a.dupe(u8, "");
-    return a.dupe(u8, text[starts.items[k]..]);
-}
-
-/// Fits a workspace path into `max_cells`: the full path when it fits, otherwise an abbreviated
-/// trailing suffix such as `…/Active_Projects/goHand`, keeping the basename's tail at tiny widths.
+/// Fits a workspace path for the footer; shared with the startup header renderer.
 pub fn fitWorkspacePath(a: Allocator, path_in: []const u8, max_cells: usize) ![]u8 {
-    if (max_cells == 0) return a.dupe(u8, "");
-    var path = path_in;
-    while (path.len > 1 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
-    if (path.len == 0) path = "/";
-    if (render.displayWidth(path) <= max_cells) return a.dupe(u8, path);
-    if (max_cells <= 2) return a.dupe(u8, "…");
-    var starts: std.ArrayList(usize) = .empty;
-    defer starts.deinit(a);
-    if (path[0] != '/') try starts.append(a, 0);
-    for (path, 0..) |ch, i| {
-        if (ch == '/' and i + 1 < path.len and path[i + 1] != '/') try starts.append(a, i + 1);
-    }
-    var best: ?usize = null;
-    var k = starts.items.len;
-    while (k > 0) {
-        k -= 1;
-        const suffix = path[starts.items[k]..];
-        if (2 + render.displayWidth(suffix) <= max_cells) {
-            best = starts.items[k];
-        } else break;
-    }
-    if (best) |st| return std.fmt.allocPrint(a, "…/{s}", .{path[st..]});
-    const base = if (starts.items.len > 0) path[starts.items[starts.items.len - 1]..] else path;
-    const tail = try tailCells(a, base, max_cells - 2);
-    defer a.free(tail);
-    return std.fmt.allocPrint(a, "…/{s}", .{tail});
+    return render.fitPath(a, path_in, max_cells);
 }
 
 /// Full-width Orig-style status bar: `  model · effort` left (plus a compact dim workspace path

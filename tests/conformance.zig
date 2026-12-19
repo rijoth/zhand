@@ -1446,6 +1446,57 @@ test "interactive TUI footer keeps the workspace root across shell directory cha
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
+test "interactive TUI startup header shows wordmark, workspace, git state, model and token limit" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-hdr-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-hdr-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    switch (tk.gitutil.ok(io, a, work, &.{ "init", "-q", "-b", "main" }, 4096)) {
+        .ok => {},
+        .err => return error.SkipZigTest,
+    }
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "dirty.txt" }), "changed\n", null);
+    const cfg = "{\"model\":\"header-model\",\"api_base\":\"http://127.0.0.1:9\",\"auth\":\"none\",\"reasoning_effort\":\"max\",\"context_window\":100000}\n";
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    const mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // The header is printed once into scrollback before the live composer box.
+    const header = buf.items;
+    try std.testing.expect(std.mem.indexOf(u8, header, "#### #  #  ##  #  #    #") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "v0.1.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, work) != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "main · dirty") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "header-model") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "max 100,000 tokens") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "╭") != null);
+    const version_at = std.mem.indexOf(u8, header, "v0.1.1") orelse return error.TestUnexpectedResult;
+    const box_at = std.mem.indexOf(u8, header, "╭") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(version_at < box_at);
+    // No heavy outer border wraps the header.
+    const above_box = header[0..box_at];
+    try std.testing.expect(std.mem.indexOf(u8, above_box, "│") == null);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
 test "interactive TUI @ shows project file/folder completion drop-down" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
