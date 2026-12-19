@@ -1,6 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
-const JS = @import("tokencode").json;
+const JS = @import("zhand").json;
 const J = JS.J;
 
 const exe_path = @import("build_options").exe_path;
@@ -82,12 +82,12 @@ test "web server auth matrix, static assets, sessions, workbench files, and path
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-web-home-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-web-work-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, work);
-    @import("tokencode").fsutil.makePath(io, home);
-    @import("tokencode").fsutil.makePath(io, work);
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-web-home-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-web-work-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, work);
+    @import("zhand").fsutil.makePath(io, home);
+    @import("zhand").fsutil.makePath(io, work);
     var stdout_file: Io.File = undefined;
     const started = try startServer(a, io, home, work, &stdout_file);
     defer {
@@ -241,16 +241,16 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-web-home-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-web-work-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, work);
-    @import("tokencode").fsutil.makePath(io, home);
-    @import("tokencode").fsutil.makePath(io, work);
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-web-home-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-web-work-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, work);
+    @import("zhand").fsutil.makePath(io, home);
+    @import("zhand").fsutil.makePath(io, work);
     _ = try runGitTest(a, io, work, &.{ "init", "-q", "-b", "main" });
     _ = try runGitTest(a, io, work, &.{ "config", "user.name", "Test" });
     _ = try runGitTest(a, io, work, &.{ "config", "user.email", "test@example.invalid" });
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), "one\n", null);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), "one\n", null);
     _ = try runGitTest(a, io, work, &.{ "add", "." });
     _ = try runGitTest(a, io, work, &.{ "commit", "-qm", "initial" });
 
@@ -275,7 +275,7 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     try std.testing.expectEqual(@as(u16, 200), r.status);
     const g0 = JS.parseMaybe(a, r.body).?;
     try std.testing.expectEqualStrings("main", JS.string(g0, "branch").?);
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "new.txt" }), "hello\n", null);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "new.txt" }), "hello\n", null);
     r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git?{s}", .{ base, qsession }), cookie);
     const g1 = JS.parseMaybe(a, r.body).?;
     try std.testing.expectEqual(@as(usize, 1), JS.get(g1, "files").?.array.items.len);
@@ -298,7 +298,7 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"worktree-add\",\"branch\":\"fh/task\"}}", .{sid}));
     try std.testing.expectEqual(@as(u16, 409), r.status);
     // Dirty worktree refuses merge-back; commit then merge into main.
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ wt_path, "a.txt" }), "merged\n", null);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ wt_path, "a.txt" }), "merged\n", null);
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"cwd\":\"{s}\",\"action\":\"merge-back\",\"confirm\":true}}", .{ sid, wt_path }));
     try std.testing.expectEqual(@as(u16, 409), r.status);
     _ = try runGitTest(a, io, wt_path, &.{ "add", "." });
@@ -306,7 +306,7 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"cwd\":\"{s}\",\"action\":\"merge-back\",\"confirm\":true}}", .{ sid, wt_path }));
     try std.testing.expectEqual(@as(u16, 200), r.status);
     try std.testing.expect(std.mem.indexOf(u8, r.body, "into") != null);
-    try std.testing.expectEqualStrings("merged\n", @import("tokencode").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), 4096).?);
+    try std.testing.expectEqualStrings("merged\n", @import("zhand").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), 4096).?);
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/git", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"worktree-remove\",\"path\":\"{s}\",\"confirm\":true}}", .{ sid, wt_path }));
     try std.testing.expectEqual(@as(u16, 200), r.status);
 
@@ -315,7 +315,7 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     try std.testing.expectEqual(@as(u16, 200), r.status);
     const wt_sid = try a.dupe(u8, JS.string(JS.parseMaybe(a, r.body).?, "id").?);
     const wt_sess_path = try std.fs.path.join(a, &.{ home, "sessions", wt_sid, "session.json" });
-    const wt_info = @import("tokencode").fsutil.readJson(io, a, wt_sess_path).?;
+    const wt_info = @import("zhand").fsutil.readJson(io, a, wt_sess_path).?;
     const wt2_path = try a.dupe(u8, JS.string(wt_info, "cwd").?);
     try std.testing.expect(JS.get(wt_info, "worktree") != null);
     try std.testing.expectEqualStrings(work, JS.string(wt_info, "project").?);
@@ -344,8 +344,8 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
 
     // Workspaces inventory and guarded cleanup.
     const ws_root = try std.fs.path.join(a, &.{ home, "workspaces", "ws-one" });
-    @import("tokencode").fsutil.makePath(io, ws_root);
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ ws_root, "x.txt" }), "12345", null);
+    @import("zhand").fsutil.makePath(io, ws_root);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ ws_root, "x.txt" }), "12345", null);
     r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/workspaces", .{base}), cookie);
     try std.testing.expectEqual(@as(u16, 200), r.status);
     const ws_data = JS.parseMaybe(a, r.body).?;
@@ -361,7 +361,7 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     try std.testing.expectEqual(@as(u16, 400), r.status);
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/cleanup", .{base}), cookie, base, "{\"id\":\"ws-one\",\"confirm\":\"ws-one\"}");
     try std.testing.expectEqual(@as(u16, 200), r.status);
-    try std.testing.expect(!@import("tokencode").fsutil.exists(io, ws_root));
+    try std.testing.expect(!@import("zhand").fsutil.exists(io, ws_root));
 
     // Advanced settings validation and persistence.
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/advanced", .{base}), cookie, base, "{\"values\":{\"bash_timeout_s\":30,\"unbounded_connection_retries\":false}}");
@@ -377,7 +377,7 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     try std.testing.expectEqual(@as(u16, 400), r.status);
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/endpoint-key", .{base}), cookie, base, "{\"name\":\"CUSTOM_API_KEY\",\"key\":\"secret\"}");
     try std.testing.expectEqual(@as(u16, 200), r.status);
-    try std.testing.expect(std.mem.indexOf(u8, @import("tokencode").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ home, "auth.json" }), 65536).?, "\"CUSTOM_API_KEY\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, @import("zhand").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ home, "auth.json" }), 65536).?, "\"CUSTOM_API_KEY\"") != null);
 
     // Connection profile CRUD and validation.
     r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connections", .{base}), cookie);
@@ -400,6 +400,32 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
         }
     }
     try std.testing.expect(found_conn);
+    // Named provider preset connection: materialized to the protocol kind plus resolved defaults.
+    var saw_vllm_preset = false;
+    for (JS.get(conns0, "presets").?.array.items) |pr| {
+        if (std.mem.eql(u8, JS.string(pr, "id") orelse "", "vllm")) saw_vllm_preset = true;
+    }
+    try std.testing.expect(saw_vllm_preset);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection", .{base}), cookie, base, "{\"name\":\"Gemini\",\"config\":{\"provider\":\"gemini\"},\"key\":null,\"default\":false}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const gem_id = try a.dupe(u8, JS.string(JS.parseMaybe(a, r.body).?, "id").?);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connections", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    const conns_gem = JS.parseMaybe(a, r.body).?;
+    var found_gem = false;
+    for (JS.get(conns_gem, "items").?.array.items) |it| {
+        if (!std.mem.eql(u8, JS.string(it, "id") orelse "", gem_id)) continue;
+        found_gem = true;
+        const gcfg = JS.get(it, "config").?;
+        try std.testing.expectEqualStrings("openai-chat", JS.string(gcfg, "provider").?);
+        try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/openai", JS.string(gcfg, "api_base").?);
+        try std.testing.expectEqualStrings("GEMINI_API_KEY", JS.string(gcfg, "api_key_env").?);
+        try std.testing.expectEqualStrings("gemini-4-neon", JS.string(gcfg, "model").?);
+        try std.testing.expectEqualStrings("GEMINI_API_KEY", JS.string(JS.get(it, "credential").?, "variable").?);
+    }
+    try std.testing.expect(found_gem);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"operation\":\"delete\",\"id\":\"{s}\",\"confirm\":true}}", .{gem_id}));
+    try std.testing.expectEqual(@as(u16, 200), r.status);
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"operation\":\"delete\",\"id\":\"{s}\",\"confirm\":true}}", .{conn_id}));
     try std.testing.expectEqual(@as(u16, 409), r.status);
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/connection-models", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"id\":\"{s}\"}}", .{conn_id}));
@@ -407,9 +433,9 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
 
     // File previews: CSV, PDF, traversal rejection, and no-inline types.
     const csv = "\xef\xbb\xbfname,note\nAlice,\"a,b\"\nBob,\"say \"\"hi\"\"\"\n";
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "data.csv" }), csv, null);
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "doc.pdf" }), "%PDF-1.4\nbody\n", null);
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "fake.pdf" }), "not a pdf", null);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "data.csv" }), csv, null);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "doc.pdf" }), "%PDF-1.4\nbody\n", null);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "fake.pdf" }), "not a pdf", null);
     r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/workbench/file?{s}&path=data.csv", .{ base, qsession }), cookie);
     try std.testing.expectEqual(@as(u16, 200), r.status);
     const csvj = JS.parseMaybe(a, r.body).?;
@@ -451,8 +477,8 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
 
     // Project search, file mentions, and search highlighting.
     const journal_dir = try std.fs.path.join(a, &.{ home, "sessions", sid, "log" });
-    @import("tokencode").fsutil.makePath(io, journal_dir);
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ journal_dir, "journal.jsonl" }), "{\"kind\":\"user\",\"text\":\"find the needle phrase\"}\n", null);
+    @import("zhand").fsutil.makePath(io, journal_dir);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ journal_dir, "journal.jsonl" }), "{\"kind\":\"user\",\"text\":\"find the needle phrase\"}\n", null);
     r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/search?q=needle", .{base}), cookie);
     try std.testing.expectEqual(@as(u16, 200), r.status);
     try std.testing.expect(std.mem.indexOf(u8, r.body, sid) != null);
@@ -463,24 +489,24 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
 
     // Rewind preview and both-file/conversation rewind.
     const sd = try std.fmt.allocPrint(a, "{s}/sessions/{s}", .{ home, sid });
-    const old_home = @import("tokencode").env.test_home_override;
-    @import("tokencode").env.test_home_override = home;
-    var snaps = @import("tokencode").snapshots.Snapshots.create(io, a, sd, work);
+    const old_home = @import("zhand").env.test_home_override;
+    @import("zhand").env.test_home_override = home;
+    var snaps = @import("zhand").snapshots.Snapshots.create(io, a, sd, work);
     const cid = snaps.checkpoint("change a") orelse return error.TestUnexpectedResult;
     const endid = switch (snaps.commit("after")) {
         .ok => |c| c,
         .err => return error.TestUnexpectedResult,
     };
     snaps.finish(cid, endid);
-    @import("tokencode").env.test_home_override = old_home;
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), "changed\n", null);
+    @import("zhand").env.test_home_override = old_home;
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), "changed\n", null);
     var msgs = JS.arr(a);
     var rec = JS.obj();
     JS.putInt(a, &rec, "items", 0) catch {};
     JS.putStr(a, &rec, "commit", cid) catch {};
     JS.putStr(a, &rec, "text", "please change a") catch {};
     msgs.array.append(rec) catch {};
-    if (@import("tokencode").fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ sd, "messages.json" }), msgs)) |_| {} else |_| {}
+    if (@import("zhand").fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ sd, "messages.json" }), msgs)) |_| {} else |_| {}
     var tr = JS.arr(a);
     var um = JS.obj();
     JS.putStr(a, &um, "role", "user") catch {};
@@ -493,8 +519,8 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     tr.array.append(um) catch {};
     var tdoc = JS.obj();
     JS.put(a, &tdoc, "items", tr) catch {};
-    if (@import("tokencode").fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ sd, "transcript.json" }), tdoc)) |_| {} else |_| {}
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ sd, "log", "journal.jsonl" }), "{\"kind\":\"user\",\"text\":\"please change a\"}\n", null);
+    if (@import("zhand").fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ sd, "transcript.json" }), tdoc)) |_| {} else |_| {}
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ sd, "log", "journal.jsonl" }), "{\"kind\":\"user\",\"text\":\"please change a\"}\n", null);
     r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/rewind-preview?n=0", .{ base, sid }), cookie);
     try std.testing.expectEqual(@as(u16, 200), r.status);
     const rp = JS.parseMaybe(a, r.body).?;
@@ -503,13 +529,13 @@ test "workbench advanced panels: git flow, connections, trash/workspaces, previe
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/rewind", .{ base, sid }), cookie, base, "{\"n\":0,\"what\":\"both\"}");
     try std.testing.expectEqual(@as(u16, 200), r.status);
     try std.testing.expect(JS.get(JS.parseMaybe(a, r.body).?, "conversation").?.bool);
-    try std.testing.expectEqualStrings("merged\n", @import("tokencode").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), 4096).?);
+    try std.testing.expectEqualStrings("merged\n", @import("zhand").fsutil.readFile(io, a, try std.fs.path.join(a, &.{ work, "a.txt" }), 4096).?);
 
     // Suggestion route is opt-in, stale-safe, and caches/cancels by turn.
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/config", .{ base, sid }), cookie, base, "{\"key\":\"next_question\",\"value\":true}");
     try std.testing.expectEqual(@as(u16, 200), r.status);
     const marker_path = try std.fs.path.join(a, &.{ sd, ".state", "workbench.json" });
-    try @import("tokencode").fsutil.writeFile(io, a, marker_path, "{\"outcome\":\"replied\",\"turn_id\":\"turn-1\",\"time\":1,\"summary\":\"\"}\n", null);
+    try @import("zhand").fsutil.writeFile(io, a, marker_path, "{\"outcome\":\"replied\",\"turn_id\":\"turn-1\",\"time\":1,\"summary\":\"\"}\n", null);
     r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}", .{ base, sid }), cookie);
     const stj = JS.get(JS.parseMaybe(a, r.body).?, "state").?;
     try std.testing.expectEqualStrings("turn-1", JS.string(stj, "suggestion_turn").?);
@@ -589,14 +615,14 @@ test "suggestion worker returns a ready cached prediction and connection-models 
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const rnd = @import("tokencode").core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-web-home2-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-web-work2-{s}", .{rnd});
-    defer @import("tokencode").fsutil.removeTree(io, home);
-    defer @import("tokencode").fsutil.removeTree(io, work);
-    @import("tokencode").fsutil.makePath(io, home);
-    @import("tokencode").fsutil.makePath(io, work);
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "auth.json" }), "{\"active\":null,\"accounts\":{},\"api_keys\":{\"OPENAI_API_KEY\":\"test-key\"}}\n", null);
+    const rnd = @import("zhand").core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-web-home2-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-web-work2-{s}", .{rnd});
+    defer @import("zhand").fsutil.removeTree(io, home);
+    defer @import("zhand").fsutil.removeTree(io, work);
+    @import("zhand").fsutil.makePath(io, home);
+    @import("zhand").fsutil.makePath(io, work);
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "auth.json" }), "{\"active\":null,\"accounts\":{},\"api_keys\":{\"OPENAI_API_KEY\":\"test-key\"}}\n", null);
 
     // Fake provider: one SSE response for the suggestion's /responses call.
     var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
@@ -626,7 +652,7 @@ test "suggestion worker returns a ready cached prediction and connection-models 
     const sid = try a.dupe(u8, JS.string(JS.parseMaybe(a, r.body).?, "id").?);
     const sd = try std.fmt.allocPrint(a, "{s}/sessions/{s}", .{ home, sid });
     const cfg_path = try std.fs.path.join(a, &.{ sd, "config.json" });
-    var cfg = @import("tokencode").fsutil.readJson(io, a, cfg_path).?;
+    var cfg = @import("zhand").fsutil.readJson(io, a, cfg_path).?;
     try JS.putStr(a, &cfg, "model", "fake-model");
     try JS.putStr(a, &cfg, "provider", "openai-responses");
     try JS.putStr(a, &cfg, "api_base", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port}));
@@ -634,8 +660,8 @@ test "suggestion worker returns a ready cached prediction and connection-models 
     try JS.putStr(a, &cfg, "auth", "api_key");
     try JS.putBool(a, &cfg, "next_question", true);
     try JS.putBool(a, &cfg, "stream", true);
-    if (@import("tokencode").fsutil.writeJson(io, a, cfg_path, cfg)) |_| {} else |_| {}
-    try @import("tokencode").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ sd, ".state", "workbench.json" }), "{\"outcome\":\"replied\",\"turn_id\":\"turn-ready\",\"time\":1,\"summary\":\"\"}\n", null);
+    if (@import("zhand").fsutil.writeJson(io, a, cfg_path, cfg)) |_| {} else |_| {}
+    try @import("zhand").fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ sd, ".state", "workbench.json" }), "{\"outcome\":\"replied\",\"turn_id\":\"turn-ready\",\"time\":1,\"summary\":\"\"}\n", null);
     r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/sessions/{s}/suggestion", .{ base, sid }), cookie, base, "{\"turn\":\"turn-ready\"}");
     try std.testing.expectEqual(@as(u16, 200), r.status);
     var last = JS.parseMaybe(a, r.body).?;

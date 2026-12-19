@@ -292,7 +292,7 @@ fn allowed(hub: *Hub, a: Allocator, req: *const Request, changing: bool) bool {
 }
 
 /// A2A accepts the local web token (cookie/bearer) as the local tenant plus optional per-tenant
-/// bearer tokens mapped by `a2a_tenants` / TOKENCODE_A2A_TENANTS.
+/// bearer tokens mapped by `a2a_tenants` / ZHAND_A2A_TENANTS.
 fn resolveA2AAuth(hub: *Hub, a: Allocator, req: *const Request, changing: bool) ?*const a2a_mod.TenantPolicy {
     if (!ownHost(req, hub.port, a)) return null;
     if (!originAllowed(hub, a, req)) return null;
@@ -306,7 +306,7 @@ fn bodyLimit(st: J) usize {
             if (v == .integer and v.integer > 0) return @intCast(std.math.clamp(v.integer, @as(i64, MIN_BODY_MAX), @as(i64, DEFAULT_BODY_MAX)));
         }
     }
-    for ([_][]const u8{ "TOKENCODE_WEB_BODY_MAX_BYTES", "TOKENCODE_API_BODY_MAX_BYTES" }) |name| {
+    for ([_][]const u8{ "ZHAND_WEB_BODY_MAX_BYTES", "ZHAND_API_BODY_MAX_BYTES" }) |name| {
         if (env.get(name)) |raw| {
             if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| {
                 if (n > 0) return std.math.clamp(n, MIN_BODY_MAX, DEFAULT_BODY_MAX);
@@ -324,7 +324,7 @@ fn apiRateLimit(st: J) u32 {
             if (n > 0) return @intCast(@min(n, @as(i64, 100000)));
         }
     }
-    for ([_][]const u8{ "TOKENCODE_API_RATE_LIMIT", "TOKENCODE_API_RATE_LIMIT_PER_MIN" }) |name| {
+    for ([_][]const u8{ "ZHAND_API_RATE_LIMIT", "ZHAND_API_RATE_LIMIT_PER_MIN" }) |name| {
         if (env.get(name)) |raw| {
             if (std.fmt.parseInt(u32, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| return @min(n, 100000) else |_| {}
         }
@@ -338,7 +338,7 @@ fn journalRetention(st: J) usize {
             if (v == .integer and v.integer > 0) return @intCast(std.math.clamp(v.integer, 1, @as(i64, web_journal.MAX_EVENTS)));
         }
     }
-    for ([_][]const u8{ "TOKENCODE_WEB_SSE_RETENTION", "TOKENCODE_SSE_RETENTION" }) |name| {
+    for ([_][]const u8{ "ZHAND_WEB_SSE_RETENTION", "ZHAND_SSE_RETENTION" }) |name| {
         if (env.get(name)) |raw| {
             if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| {
                 return std.math.clamp(n, 1, web_journal.MAX_EVENTS);
@@ -352,7 +352,7 @@ fn journalMaxBytes(st: J) usize {
     if (JS.get(st, "web_sse_journal_bytes")) |v| {
         if (v == .integer and v.integer > 0) return @intCast(std.math.clamp(v.integer, 64 * 1024, 64 * 1024 * 1024));
     }
-    if (env.get("TOKENCODE_WEB_SSE_JOURNAL_BYTES")) |raw| {
+    if (env.get("ZHAND_WEB_SSE_JOURNAL_BYTES")) |raw| {
         if (std.fmt.parseInt(usize, std.mem.trim(u8, raw, " \t\r\n"), 10)) |n| {
             return std.math.clamp(n, 64 * 1024, 64 * 1024 * 1024);
         } else |_| {}
@@ -892,7 +892,7 @@ fn runTurnProcess(hub: *Hub, sid: []const u8, dir: []const u8, text: []const u8,
     suggestions_mod.cancel(io, a, dir);
     const exe = Io.Dir.cwd().realPathFileAlloc(io, "/proc/self/exe", a) catch return;
     const rnd = core.randomHex(io, a, 6) catch "000000";
-    const err_path = std.fmt.allocPrint(a, "/tmp/tokencode-web-turn-{s}", .{rnd}) catch return;
+    const err_path = std.fmt.allocPrint(a, "/tmp/zhand-web-turn-{s}", .{rnd}) catch return;
     defer fsutil.removeFile(io, err_path);
     const err_file = Io.Dir.cwd().createFile(io, err_path, .{ .truncate = true }) catch return;
     var child = std.process.spawn(io, .{
@@ -1188,7 +1188,7 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
         if (hub.a2a_enabled and is_card_path) {
             const tenant = resolveA2AAuth(hub, a, &req, false) orelse {
                 hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, 0);
-                _ = writeResp(&stream, io, a, .{ .status = 403, .body = "Open TokenCode with the address `tokencode web` printed; this one carries no sign-in.\n", .content_type = "text/plain; charset=utf-8" });
+                _ = writeResp(&stream, io, a, .{ .status = 403, .body = "Open zhand with the address `zhand web` printed; this one carries no sign-in.\n", .content_type = "text/plain; charset=utf-8" });
                 return;
             };
             const base_url = std.fmt.allocPrint(a, "http://127.0.0.1:{d}", .{hub.port}) catch return;
@@ -1201,7 +1201,7 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
             if (std.mem.startsWith(u8, path, "/api/v1/") or std.mem.eql(u8, path, "/a2a") or is_card_path) {
                 hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, 0);
             }
-            _ = writeResp(&stream, io, a, .{ .status = 403, .body = "Open TokenCode with the address `tokencode web` printed; this one carries no sign-in.\n", .content_type = "text/plain; charset=utf-8" });
+            _ = writeResp(&stream, io, a, .{ .status = 403, .body = "Open zhand with the address `zhand web` printed; this one carries no sign-in.\n", .content_type = "text/plain; charset=utf-8" });
             return;
         }
         // Versioned resumable SSE stream (opt-in API v1).
@@ -1291,7 +1291,7 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
             if (!hub.a2a_enabled) {
                 if (resolveA2AAuth(hub, a, &req, true) == null) {
                     hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, req.body.len);
-                    _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from TokenCode's own page."));
+                    _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from zhand's own page."));
                 } else {
                     _ = respondJson(&stream, io, a, errResp(a, 404, "A2A adapter is disabled."));
                 }
@@ -1299,7 +1299,7 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
             }
             const tenant = resolveA2AAuth(hub, a, &req, true) orelse {
                 hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, req.body.len);
-                _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from TokenCode's own page."));
+                _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from zhand's own page."));
                 return;
             };
             if (req.body.len > tenant.max_request_bytes) {
@@ -1334,7 +1334,7 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
             if (std.mem.startsWith(u8, path, "/api/v1/")) {
                 hub.auditEvent(method, path, 403, "unauthorized", "anonymous", "anonymous", 0, req.body.len);
             }
-            _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from TokenCode's own page."));
+            _ = respondJson(&stream, io, a, errResp(a, 403, "This request did not come from zhand's own page."));
             return;
         }
         const parsed_body = parseJsonObject(a, req.body);
@@ -1971,11 +1971,11 @@ fn handleWebhook(hub: *Hub, a: Allocator, req: *const Request, data: J) Resp {
     const now = core.now();
     if (!hub.allowHook(now)) return v1WrapError(a, 429, -32029, "webhook rate limit exceeded");
     const st = settings.loadSettings(io, a);
-    const secret = JS.string(st, "webhook_secret") orelse env.get("TOKENCODE_WEBHOOK_SECRET") orelse "";
+    const secret = JS.string(st, "webhook_secret") orelse env.get("ZHAND_WEBHOOK_SECRET") orelse "";
     if (secret.len == 0) return v1WrapError(a, 503, -32000, "webhook secret is not configured");
-    const ts = headerOf(req, "x-tokencode-timestamp") orelse return v1WrapError(a, 401, -32001, "missing webhook timestamp");
-    const sig = headerOf(req, "x-tokencode-signature") orelse return v1WrapError(a, 401, -32001, "missing webhook signature");
-    const eid = headerOf(req, "x-tokencode-event-id") orelse return v1WrapError(a, 400, -32602, "missing webhook event id");
+    const ts = headerOf(req, "x-zhand-timestamp") orelse return v1WrapError(a, 401, -32001, "missing webhook timestamp");
+    const sig = headerOf(req, "x-zhand-signature") orelse return v1WrapError(a, 401, -32001, "missing webhook signature");
+    const eid = headerOf(req, "x-zhand-event-id") orelse return v1WrapError(a, 400, -32602, "missing webhook event id");
     switch (hub.webhooks.verifyAndAccept(secret, ts, sig, eid, req.body, now)) {
         .ok => {},
         .err => |m| {
@@ -3676,11 +3676,11 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
         if (std.mem.eql(u8, arg, "--port")) {
             i += 1;
             if (i >= args.len) {
-                writeErr(io, "usage: tokencode web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]\ntokencode web: error: argument --port: expected an integer\n");
+                writeErr(io, "usage: zhand web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]\nzhand web: error: argument --port: expected an integer\n");
                 return 2;
             }
             port = std.fmt.parseInt(u16, args[i], 10) catch {
-                writeErr(io, "usage: tokencode web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]\ntokencode web: error: argument --port: expected an integer\n");
+                writeErr(io, "usage: zhand web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]\nzhand web: error: argument --port: expected an integer\n");
                 return 2;
             };
         } else if (std.mem.eql(u8, arg, "--no-open")) {
@@ -3694,10 +3694,10 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
         } else if (std.mem.eql(u8, arg, "--webhooks")) {
             webhooks_flag = true;
         } else if (std.mem.eql(u8, arg, "--background") or std.mem.eql(u8, arg, "--daemon")) {
-            writeErr(io, std.fmt.allocPrint(a, "tokencode web: {s} (the desktop app's background server) is not supported; run `tokencode web` in a terminal.\n", .{arg}) catch "");
+            writeErr(io, std.fmt.allocPrint(a, "zhand web: {s} (the desktop app's background server) is not supported; run `zhand web` in a terminal.\n", .{arg}) catch "");
             return 2;
         } else {
-            writeErr(io, std.fmt.allocPrint(a, "usage: tokencode web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]\ntokencode web: error: unrecognized arguments: {s}\n", .{arg}) catch "");
+            writeErr(io, std.fmt.allocPrint(a, "usage: zhand web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]\nzhand web: error: unrecognized arguments: {s}\n", .{arg}) catch "");
             return 2;
         }
     }
@@ -3720,7 +3720,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
         JS.putStr(a, &o, "version", VERSION) catch {};
         writeOut(io, std.fmt.allocPrint(a, "{s}\n", .{JS.default(a, o) catch "{}"}) catch "");
     } else {
-        writeOut(io, std.fmt.allocPrint(a, "tokencode {s} is at {s}\nIt answers this machine only, and only someone with this address. Ctrl-C stops it.\n", .{ VERSION, url }) catch "");
+        writeOut(io, std.fmt.allocPrint(a, "zhand {s} is at {s}\nIt answers this machine only, and only someone with this address. Ctrl-C stops it.\n", .{ VERSION, url }) catch "");
     }
     if (!no_open and !as_json) {
         const opener: []const u8 = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
@@ -3736,7 +3736,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
     hub.a2a_enabled = a2a_flag or features.enabledJ(boot_settings, .a2a);
     hub.webhooks_enabled = webhooks_flag or features.enabledJ(boot_settings, .webhooks);
     hub.a2a = a2a_mod.Store.init(io, a);
-    hub.a2a_tenants = a2a_mod.TenantRegistry.load(std.heap.c_allocator, boot_settings, token, env.get("TOKENCODE_A2A_TENANTS"));
+    hub.a2a_tenants = a2a_mod.TenantRegistry.load(std.heap.c_allocator, boot_settings, token, env.get("ZHAND_A2A_TENANTS"));
     hub.webhooks = adapters.Store.init(io, a);
     const home = env.freehandHome(a) catch "/tmp";
     const web_dir = std.fs.path.join(a, &.{ home, "web" }) catch "/tmp";
@@ -3745,8 +3745,8 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
         defer a.free(z);
         _ = std.c.chmod(z.ptr, @intCast(0o700));
     } else |_| {}
-    const journal_path = std.fs.path.join(a, &.{ web_dir, "events.jsonl" }) catch "/tmp/tokencode-events.jsonl";
-    const audit_path = std.fs.path.join(a, &.{ web_dir, "audit.jsonl" }) catch "/tmp/tokencode-audit.jsonl";
+    const journal_path = std.fs.path.join(a, &.{ web_dir, "events.jsonl" }) catch "/tmp/zhand-events.jsonl";
+    const audit_path = std.fs.path.join(a, &.{ web_dir, "audit.jsonl" }) catch "/tmp/zhand-audit.jsonl";
     hub.journal = web_journal.EventJournal.init(io, std.heap.c_allocator, journal_path, journalRetention(boot_settings), journalMaxBytes(boot_settings));
     hub.journal.load();
     hub.audit = web_journal.AuditLog.init(io, std.heap.c_allocator, audit_path, web_journal.DEFAULT_AUDIT_ENTRIES, web_journal.DEFAULT_AUDIT_BYTES);

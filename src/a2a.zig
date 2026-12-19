@@ -77,13 +77,13 @@ pub const Task = struct {
 
 pub fn agentCard(a: Allocator, base_url: []const u8) !J {
     var o = JS.obj();
-    try JS.putStr(a, &o, "name", "tokencode");
-    try JS.putStr(a, &o, "description", "Local TokenCode coding agent exposed through the experimental A2A adapter.");
+    try JS.putStr(a, &o, "name", "zhand");
+    try JS.putStr(a, &o, "description", "Local zhand coding agent exposed through the experimental A2A adapter.");
     try JS.putStr(a, &o, "url", try std.fmt.allocPrint(a, "{s}/a2a", .{base_url}));
     try JS.putStr(a, &o, "protocolVersion", A2A_PROTOCOL_VERSION);
     try JS.putStr(a, &o, "version", "0.1.1");
     var provider = JS.obj();
-    try JS.putStr(a, &provider, "organization", "TokenCode");
+    try JS.putStr(a, &provider, "organization", "zhand");
     try JS.putStr(a, &provider, "url", base_url);
     try JS.put(a, &o, "provider", provider);
     var caps = JS.obj();
@@ -823,7 +823,7 @@ test "A2A workspace file confinement, quotas, and tenant token mapping" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = core.randomHex(io, a, 6) catch "000000";
-    const ws = try std.fmt.allocPrint(a, "/tmp/tokencode-a2a-ws-{s}", .{rnd});
+    const ws = try std.fmt.allocPrint(a, "/tmp/zhand-a2a-ws-{s}", .{rnd});
     defer fsutil.removeTree(io, ws);
     fsutil.makePath(io, ws);
     try fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ ws, "note.txt" }), "workspace note", null);

@@ -1,7 +1,7 @@
 const std = @import("std");
-const tokencode = @import("tokencode");
+const zhand = @import("zhand");
 const Io = std.Io;
-const JS = tokencode.json;
+const JS = zhand.json;
 const J = JS.J;
 
 const ServerCtx = struct {
@@ -79,13 +79,13 @@ test "full agent turn: bash tool, spool file, journal, meta, and trace" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-it-home-{s}", .{tokencode.core.randomHex(io, a, 6) catch "000000"});
-    defer tokencode.fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-it-work-{s}", .{tokencode.core.randomHex(io, a, 6) catch "000000"});
-    defer tokencode.fsutil.removeTree(io, work);
-    tokencode.fsutil.makePath(io, work);
-    tokencode.env.test_home_override = home;
-    defer tokencode.env.test_home_override = null;
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-it-home-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-it-work-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, work);
+    zhand.fsutil.makePath(io, work);
+    zhand.env.test_home_override = home;
+    defer zhand.env.test_home_override = null;
 
     const sse1 = try sseToolCall(a);
     const sse2 = try sseReply(a, "Done: hello");
@@ -110,7 +110,7 @@ test "full agent turn: bash tool, spool file, journal, meta, and trace" {
     try JS.putStr(a, &overrides, "model", "fake-model");
     try JS.putStr(a, &overrides, "workdir", work);
     try JS.putInt(a, &overrides, "bash_timeout_s", 10);
-    const created = try tokencode.session.create(io, a, work, false, overrides, true);
+    const created = try zhand.session.create(io, a, work, false, overrides, true);
     const dir = switch (created) {
         .ok => |p| p,
         .err => |m| {
@@ -118,8 +118,8 @@ test "full agent turn: bash tool, spool file, journal, meta, and trace" {
             return error.TestUnexpectedResult;
         },
     };
-    tokencode.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, "task.md" }), "say hello\n", null) catch {};
-    var agent = try tokencode.agent.Agent.init(io, a, dir);
+    zhand.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, "task.md" }), "say hello\n", null) catch {};
+    var agent = try zhand.agent.Agent.init(io, a, dir);
     agent.log_to_stderr = false;
     switch (agent.run()) {
         .rc => |rc| try std.testing.expectEqual(@as(i32, 0), rc),
@@ -140,7 +140,7 @@ test "full agent turn: bash tool, spool file, journal, meta, and trace" {
     try std.testing.expect(JS.truthy(JS.get(agent.meta, "transcript_sha").?));
 
     // Transcript contains the call, its result (with output), and the reply.
-    const transcript = tokencode.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ dir, "transcript.json" })) orelse return error.TestUnexpectedResult;
+    const transcript = zhand.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ dir, "transcript.json" })) orelse return error.TestUnexpectedResult;
     const items = JS.get(transcript, "items").?;
     var saw_output = false;
     var saw_reply = false;
@@ -162,17 +162,17 @@ test "full agent turn: bash tool, spool file, journal, meta, and trace" {
     }
     try std.testing.expect(saw_output and saw_reply);
     const spool = try std.fs.path.join(a, &.{ dir, "log", "outputs", "t001_c1.txt" });
-    const spool_text = tokencode.fsutil.readFileNoLimit(io, a, spool) orelse return error.TestUnexpectedResult;
+    const spool_text = zhand.fsutil.readFileNoLimit(io, a, spool) orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.startsWith(u8, spool_text, "$ echo hello\n"));
     try std.testing.expect(std.mem.indexOf(u8, spool_text, "hello") != null);
-    const journal = tokencode.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" })) orelse "";
+    const journal = zhand.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" })) orelse "";
     try std.testing.expect(std.mem.indexOf(u8, journal, "\"kind\": \"tool_call\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, journal, "\"kind\": \"tool_result\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, journal, "\"kind\": \"assistant\"") != null);
 
     // Trace rebuilds both requests exactly.
-    const tdir = try tokencode.trace.traceDir(a, dir);
-    const reader = try tokencode.trace.Reader.open(io, a, tdir);
+    const tdir = try zhand.trace.traceDir(a, dir);
+    const reader = try zhand.trace.Reader.open(io, a, tdir);
     try std.testing.expectEqual(@as(usize, 2), reader.requests.items.len);
     try std.testing.expect(reader.check(1) and reader.check(2));
     // A second turn on the same session sees the earlier transcript.
@@ -195,18 +195,18 @@ test "agent recovers from an edited transcript" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-it-home2-{s}", .{tokencode.core.randomHex(io, a, 6) catch "000000"});
-    defer tokencode.fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-it-work2-{s}", .{tokencode.core.randomHex(io, a, 6) catch "000000"});
-    defer tokencode.fsutil.removeTree(io, work);
-    tokencode.fsutil.makePath(io, work);
-    tokencode.env.test_home_override = home;
-    defer tokencode.env.test_home_override = null;
-    const d = try std.fmt.allocPrint(a, "/tmp/tokencode-it-agent2-{s}", .{tokencode.core.randomHex(io, a, 6) catch "000000"});
-    defer tokencode.fsutil.removeTree(io, d);
-    var agent = try tokencode.agent.Agent.init(io, a, d);
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-it-home2-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-it-work2-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, work);
+    zhand.fsutil.makePath(io, work);
+    zhand.env.test_home_override = home;
+    defer zhand.env.test_home_override = null;
+    const d = try std.fmt.allocPrint(a, "/tmp/zhand-it-agent2-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, d);
+    var agent = try zhand.agent.Agent.init(io, a, d);
     agent.log_to_stderr = false;
-    agent.items.array.append(try tokencode.providers.userText(a, .responses, "one")) catch {};
+    agent.items.array.append(try zhand.providers.userText(a, .responses, "one")) catch {};
     agent.saveTranscript(true);
     // Edit the file externally: shrink to one assistant note.
     var edited = JS.obj();
@@ -216,7 +216,7 @@ test "agent recovers from an edited transcript" {
     items.array.clearRetainingCapacity();
     try items.array.append(parsed_edit);
     try JS.put(a, &edited, "items", items);
-    _ = try tokencode.fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ d, "transcript.json" }), edited);
+    _ = try zhand.fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ d, "transcript.json" }), edited);
     agent.loadTranscriptIfEdited("between turns");
     try std.testing.expectEqual(@as(usize, 1), agent.items.array.items.len);
     try std.testing.expectEqualStrings("edited", agent.items.array.items[0].object.get("content").?.array.items[0].object.get("text").?.string);
@@ -229,13 +229,13 @@ test "compaction end-to-end archives originals and reduces transcript" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-it-home3-{s}", .{tokencode.core.randomHex(io, a, 6) catch "000000"});
-    defer tokencode.fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-it-work3-{s}", .{tokencode.core.randomHex(io, a, 6) catch "000000"});
-    defer tokencode.fsutil.removeTree(io, work);
-    tokencode.fsutil.makePath(io, work);
-    tokencode.env.test_home_override = home;
-    defer tokencode.env.test_home_override = null;
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-it-home3-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-it-work3-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, work);
+    zhand.fsutil.makePath(io, work);
+    zhand.env.test_home_override = home;
+    defer zhand.env.test_home_override = null;
 
     var s1_buf: std.ArrayList(u8) = .empty;
     defer s1_buf.deinit(a);
@@ -268,13 +268,13 @@ test "compaction end-to-end archives originals and reduces transcript" {
     try JS.putInt(a, &overrides, "bash_timeout_s", 10);
     const compaction_cfg = try JS.parse(a, "{\"enabled\":true,\"threshold_tokens\":400,\"keep_recent_tokens\":1}");
     try JS.put(a, &overrides, "compaction", compaction_cfg);
-    const created = try tokencode.session.create(io, a, work, false, overrides, true);
+    const created = try zhand.session.create(io, a, work, false, overrides, true);
     const dir = switch (created) {
         .ok => |p| p,
         .err => return error.TestUnexpectedResult,
     };
-    tokencode.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, "task.md" }), "first turn\n", null) catch {};
-    var agent = try tokencode.agent.Agent.init(io, a, dir);
+    zhand.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, "task.md" }), "first turn\n", null) catch {};
+    var agent = try zhand.agent.Agent.init(io, a, dir);
     agent.log_to_stderr = false;
     switch (agent.run()) {
         .rc => |rc| try std.testing.expectEqual(@as(i32, 0), rc),
@@ -288,12 +288,12 @@ test "compaction end-to-end archives originals and reduces transcript" {
     try group.await(io);
     try std.testing.expectEqual(@as(usize, 4), ctx.requests.items.len);
     try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[2], "context summarization assistant") != null);
-    const transcript = tokencode.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ dir, "transcript.json" })) orelse return error.TestUnexpectedResult;
+    const transcript = zhand.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ dir, "transcript.json" })) orelse return error.TestUnexpectedResult;
     const items = JS.get(transcript, "items").?;
     const first_text = items.array.items[0].object.get("content").?.array.items[0].object.get("text").?.string;
-    try std.testing.expect(std.mem.startsWith(u8, first_text, tokencode.compaction.PREFIX));
+    try std.testing.expect(std.mem.startsWith(u8, first_text, zhand.compaction.PREFIX));
     try std.testing.expect(std.mem.indexOf(u8, first_text, "short summary") != null);
-    const journal = tokencode.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" })) orelse "";
+    const journal = zhand.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" })) orelse "";
     try std.testing.expect(std.mem.indexOf(u8, journal, "\"kind\": \"compaction\"") != null);
     var found_archive = false;
     const out_dir = try std.fs.path.join(a, &.{ dir, "log", "outputs" });

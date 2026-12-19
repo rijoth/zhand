@@ -2,13 +2,13 @@
 //! recover, and interrupted multi-agent/workflow/race work is never auto-executed.
 const std = @import("std");
 const Io = std.Io;
-const tk = @import("tokencode");
+const tk = @import("zhand");
 const JS = tk.json;
 const J = JS.J;
 
 fn tempRoot(a: std.mem.Allocator, io: Io, label: []const u8) ![]u8 {
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-crash-{s}-{s}", .{ label, rnd });
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-crash-{s}-{s}", .{ label, rnd });
     tk.fsutil.removeTree(io, root);
     tk.fsutil.makePath(io, root);
     return root;

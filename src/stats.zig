@@ -1,4 +1,4 @@
-//! `tokencode stats`: token use over a period, from Freehand sessions and Codex and Claude Code logs.
+//! `zhand stats`: token use over a period, from Freehand sessions and Codex and Claude Code logs.
 
 const std = @import("std");
 const Io = std.Io;
@@ -382,7 +382,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
     var days: f64 = 7.0;
     if (parsed.value("--days")) |text| {
         days = std.fmt.parseFloat(f64, text) catch {
-            std.debug.print("tokencode stats: error: argument --days: invalid float value: '{s}'\n", .{text});
+            std.debug.print("zhand stats: error: argument --days: invalid float value: '{s}'\n", .{text});
             return 2;
         };
     }

@@ -262,135 +262,537 @@ pub fn truncateCells(a: Allocator, text: []const u8, max_cells: usize, ellipsis:
     return out.toOwnedSlice(a);
 }
 
-fn appendCodeFenceLabel(out: *std.ArrayList(u8), a: Allocator, line: []const u8) !void {
-    var label = std.mem.trim(u8, line, " \t");
-    var n: usize = 0;
-    while (n < label.len and (label[n] == '`' or label[n] == '~')) n += 1;
-    label = std.mem.trim(u8, label[n..], " \t");
-    try out.appendSlice(a, "\x1b[2m──");
-    if (label.len != 0) {
-        const clean_label = try sanitize(a, label, 64);
-        defer a.free(clean_label);
-        const safe = try truncateCells(a, clean_label, 40, true);
-        defer a.free(safe);
-        try out.append(a, ' ');
-        try out.appendSlice(a, safe);
+// ---- Orig-compatible terminal palette and style engine ---------------------------------------------------- //
+
+pub const StyleMode = enum { none, basic, indexed, true_color };
+pub const Role = enum { accent, dim, faint, border, link, ok, err, warn, code, add, del };
+pub const Rgb = struct { r: u8, g: u8, b: u8 };
+pub const Color = union(enum) { role: Role, rgb: Rgb };
+pub const Style = struct {
+    fg: ?Color = null,
+    bold: bool = false,
+    dim: bool = false,
+    italic: bool = false,
+    underline: bool = false,
+    strike: bool = false,
+    reverse: bool = false,
+};
+pub const Theme = struct { mode: StyleMode = .true_color, dark: bool = true };
+
+fn rolePair(role: Role) [2]Rgb {
+    return switch (role) {
+        .accent => .{ .{ .r = 0x4e, .g = 0x6e, .b = 0xf2 }, .{ .r = 0x6e, .g = 0x8b, .b = 0xff } },
+        .dim => .{ .{ .r = 0x55, .g = 0x5b, .b = 0x65 }, .{ .r = 0xa2, .g = 0xa7, .b = 0xaf } },
+        .faint => .{ .{ .r = 0x67, .g = 0x6d, .b = 0x77 }, .{ .r = 0x8e, .g = 0x93, .b = 0x9b } },
+        .border => .{ .{ .r = 0xc9, .g = 0xcd, .b = 0xd4 }, .{ .r = 0x44, .g = 0x47, .b = 0x4e } },
+        .link, .code => .{ .{ .r = 0x3d, .g = 0x5c, .b = 0xe0 }, .{ .r = 0x8f, .g = 0xa5, .b = 0xff } },
+        .ok, .add => .{ .{ .r = 0x12, .g = 0x80, .b = 0x5c }, .{ .r = 0x4c, .g = 0xc3, .b = 0x8a } },
+        .err, .del => .{ .{ .r = 0xd9, .g = 0x2d, .b = 0x20 }, .{ .r = 0xff, .g = 0x6b, .b = 0x5e } },
+        .warn => .{ .{ .r = 0xa1, .g = 0x5c, .b = 0x07 }, .{ .r = 0xe5, .g = 0xa4, .b = 0x43 } },
+    };
+}
+
+fn roleRgb(role: Role, dark: bool) Rgb {
+    const p = rolePair(role);
+    return if (dark) p[1] else p[0];
+}
+
+fn basicRoleCode(role: Role) usize {
+    return switch (role) {
+        .accent => 94,
+        .dim, .faint, .border => 90,
+        .link, .code => 34,
+        .ok, .add => 32,
+        .err, .del => 31,
+        .warn => 33,
+    };
+}
+
+fn cube(v: u8) u8 {
+    if (v < 48) return 0;
+    if (v < 115) return 1;
+    return (v - 35) / 40;
+}
+
+fn indexedRgb(c: Rgb) usize {
+    return 16 + 36 * @as(usize, cube(c.r)) + 6 * @as(usize, cube(c.g)) + @as(usize, cube(c.b));
+}
+
+fn basicRgbCode(c: Rgb) usize {
+    if (c.b > 200 and c.r > 0x68) return 95;
+    if (c.b > 200) return 94;
+    if (c.r > c.g and c.r > c.b) return 31;
+    if (c.g > c.r and c.g > c.b) return 32;
+    return 90;
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var same = true;
+        for (needle, 0..) |ch, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(ch)) {
+                same = false;
+                break;
+            }
+        }
+        if (same) return true;
     }
-    try out.appendSlice(a, "──\x1b[0m\n");
-}
-
-fn parseLink(line: []const u8, start: usize) ?struct { label: []const u8, url: []const u8, end: usize } {
-    if (start >= line.len or line[start] != '[') return null;
-    const close = std.mem.indexOfScalarPos(u8, line, start + 1, ']') orelse return null;
-    if (close + 1 >= line.len or line[close + 1] != '(') return null;
-    const end = std.mem.indexOfScalarPos(u8, line, close + 2, ')') orelse return null;
-    return .{ .label = line[start + 1 .. close], .url = std.mem.trim(u8, line[close + 2 .. end], " \t"), .end = end + 1 };
-}
-
-fn safeLinkUrl(url: []const u8) bool {
-    if (url.len == 0) return false;
-    if (std.ascii.startsWithIgnoreCase(url, "http://") or std.ascii.startsWithIgnoreCase(url, "https://") or std.ascii.startsWithIgnoreCase(url, "mailto:")) return true;
     return false;
 }
 
-fn appendInline(out: *std.ArrayList(u8), a: Allocator, line: []const u8, depth: usize) !void {
-    if (depth > 4) {
-        try out.appendSlice(a, line);
+/// Detects the terminal palette the way Orig does: NO_COLOR/dumb, COLORTERM, TERM, and the
+/// `theme` setting / COLORFGBG background when known.
+pub fn detectTheme(theme_setting: ?[]const u8) Theme {
+    const env_mod = @import("env.zig");
+    const no_color = env_mod.get("NO_COLOR") orelse "";
+    const term = env_mod.get("TERM") orelse "";
+    var mode: StyleMode = .basic;
+    if (no_color.len != 0 or std.mem.eql(u8, term, "dumb")) {
+        mode = .none;
+    } else {
+        const colorterm = env_mod.get("COLORTERM") orelse "";
+        if (containsIgnoreCase(colorterm, "truecolor") or containsIgnoreCase(colorterm, "24bit")) {
+            mode = .true_color;
+        } else if (std.mem.indexOf(u8, term, "256") != null) {
+            mode = .indexed;
+        }
+    }
+    var dark = true;
+    var use_bg = true;
+    if (theme_setting) |setting| {
+        if (std.mem.eql(u8, setting, "light")) {
+            dark = false;
+            use_bg = false;
+        } else if (std.mem.eql(u8, setting, "dark")) {
+            dark = true;
+            use_bg = false;
+        }
+    }
+    if (use_bg) {
+        if (env_mod.get("COLORFGBG")) |fgbg| {
+            var last = fgbg;
+            if (std.mem.lastIndexOfScalar(u8, fgbg, ';')) |i| last = fgbg[i + 1 ..];
+            if (std.fmt.parseInt(u8, std.mem.trim(u8, last, " \t"), 10)) |bg| {
+                dark = !(bg == 7 or bg == 15);
+            } else |_| {}
+        }
+    }
+    return .{ .mode = mode, .dark = dark };
+}
+
+fn isPlainStyle(style: Style) bool {
+    return style.fg == null and !style.bold and !style.dim and !style.italic and !style.underline and !style.strike and !style.reverse;
+}
+
+fn colorEql(a: ?Color, b: ?Color) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return switch (a.?) {
+        .role => |ar| switch (b.?) {
+            .role => |br| ar == br,
+            .rgb => false,
+        },
+        .rgb => |ac| switch (b.?) {
+            .rgb => |bc| ac.r == bc.r and ac.g == bc.g and ac.b == bc.b,
+            .role => false,
+        },
+    };
+}
+
+fn styleEql(a: Style, b: Style) bool {
+    return colorEql(a.fg, b.fg) and a.bold == b.bold and a.dim == b.dim and a.italic == b.italic and
+        a.underline == b.underline and a.strike == b.strike and a.reverse == b.reverse;
+}
+
+fn addCode(buf: []u8, pos: *usize, text: []const u8) void {
+    if (text.len == 0) return;
+    if (pos.* > 0) {
+        if (pos.* >= buf.len) return;
+        buf[pos.*] = ';';
+        pos.* += 1;
+    }
+    if (pos.* + text.len > buf.len) return;
+    @memcpy(buf[pos.* .. pos.* + text.len], text);
+    pos.* += text.len;
+}
+
+fn addCodeNum(buf: []u8, pos: *usize, value: usize) void {
+    var tmp: [24]u8 = undefined;
+    const s = std.fmt.bufPrint(&tmp, "{d}", .{value}) catch return;
+    addCode(buf, pos, s);
+}
+
+/// Writes the SGR escape for `style`; returns true when any code was emitted.
+fn appendSgr(a: Allocator, out: *std.ArrayList(u8), style: Style, theme: Theme) !bool {
+    var codes: [160]u8 = undefined;
+    var n: usize = 0;
+    if (style.bold) addCode(&codes, &n, "1");
+    if (style.dim) addCode(&codes, &n, "2");
+    if (style.italic) addCode(&codes, &n, "3");
+    if (style.underline) addCode(&codes, &n, "4");
+    if (style.reverse) addCode(&codes, &n, "7");
+    if (style.strike) addCode(&codes, &n, "9");
+    if (style.fg) |color| {
+        switch (color) {
+            .role => |role| switch (theme.mode) {
+                .none => {},
+                .basic => addCodeNum(&codes, &n, basicRoleCode(role)),
+                .indexed => {
+                    var tmp: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "38;5;{d}", .{indexedRgb(roleRgb(role, theme.dark))}) catch "";
+                    addCode(&codes, &n, s);
+                },
+                .true_color => {
+                    const c = roleRgb(role, theme.dark);
+                    var tmp: [40]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "38;2;{d};{d};{d}", .{ c.r, c.g, c.b }) catch "";
+                    addCode(&codes, &n, s);
+                },
+            },
+            .rgb => |c| switch (theme.mode) {
+                .none => {},
+                .basic => addCodeNum(&codes, &n, basicRgbCode(c)),
+                .indexed => {
+                    var tmp: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "38;5;{d}", .{indexedRgb(c)}) catch "";
+                    addCode(&codes, &n, s);
+                },
+                .true_color => {
+                    var tmp: [40]u8 = undefined;
+                    const s = std.fmt.bufPrint(&tmp, "38;2;{d};{d};{d}", .{ c.r, c.g, c.b }) catch "";
+                    addCode(&codes, &n, s);
+                },
+            },
+        }
+    }
+    if (theme.mode == .none and !style.dim) {
+        if (style.fg) |color| switch (color) {
+            .role => |role| if (role == .dim or role == .faint or role == .border) addCode(&codes, &n, "2"),
+            .rgb => {},
+        };
+    }
+    if (n == 0) return false;
+    try out.appendSlice(a, "\x1b[");
+    try out.appendSlice(a, codes[0..n]);
+    try out.append(a, 'm');
+    return true;
+}
+
+const RenderSpan = struct { text: []const u8, style: Style = .{} };
+const RenderLine = struct {
+    spans: std.ArrayList(RenderSpan) = .empty,
+
+    fn push(self: *RenderLine, a: Allocator, text: []const u8, style: Style) !void {
+        if (text.len == 0) return;
+        try self.spans.append(a, .{ .text = text, .style = style });
+    }
+
+    fn width(self: *const RenderLine) usize {
+        var w: usize = 0;
+        for (self.spans.items) |s| w += displayWidth(s.text);
+        return w;
+    }
+
+    fn clone(self: *const RenderLine, a: Allocator) !RenderLine {
+        var out = RenderLine{};
+        try out.spans.appendSlice(a, self.spans.items);
+        return out;
+    }
+};
+
+fn trimEndLine(line: *RenderLine) void {
+    while (line.spans.items.len > 0) {
+        const idx = line.spans.items.len - 1;
+        const trimmed = std.mem.trimEnd(u8, line.spans.items[idx].text, " ");
+        if (trimmed.len == 0) {
+            _ = line.spans.pop();
+            continue;
+        }
+        line.spans.items[idx].text = trimmed;
+        break;
+    }
+}
+
+fn spacesLine(a: Allocator, n: usize, style: Style) !RenderLine {
+    var line = RenderLine{};
+    if (n > 0) {
+        const buf = try a.alloc(u8, n);
+        @memset(buf, ' ');
+        try line.push(a, buf, style);
+    }
+    return line;
+}
+
+const CLOSING_PUNCT = "，。、；：！？）」』】》〉〕］｝”’…—·％,.;:!?)";
+
+fn pieces(a: Allocator, spans: []const RenderSpan) ![]RenderSpan {
+    var out: std.ArrayList(RenderSpan) = .empty;
+    for (spans) |span| {
+        const text = span.text;
+        var i: usize = 0;
+        var start: usize = 0;
+        var open = false;
+        var kind: u8 = 0;
+        while (i < text.len) {
+            const char_start = i;
+            const b = text[i];
+            const blen = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            const n = @min(blen, text.len - i);
+            const cp: u21 = if (n == blen) (std.unicode.utf8Decode(text[i .. i + n]) catch @as(u21, b)) else @as(u21, b);
+            i += n;
+            const cw = cellWidth(cp);
+            const k: u8 = if (cp == ' ') 1 else if (cw == 2) 2 else 3;
+            const closing = std.mem.indexOf(u8, CLOSING_PUNCT, text[char_start..i]) != null;
+            if (open and (k != kind or k == 2) and !(closing and kind != 1)) {
+                try out.append(a, .{ .text = text[start..char_start], .style = span.style });
+                start = char_start;
+                open = false;
+            }
+            if (!open) {
+                start = char_start;
+                open = true;
+            }
+            if (!closing or kind == 0) kind = k;
+        }
+        if (open) try out.append(a, .{ .text = text[start..], .style = span.style });
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn wrapSpans(a: Allocator, spans: []const RenderSpan, cells_in: usize, first: *const RenderLine, rest: *const RenderLine) ![]RenderLine {
+    const cells = @max(cells_in, 1);
+    const ps = try pieces(a, spans);
+    var lines: std.ArrayList(RenderLine) = .empty;
+    var line = try first.clone(a);
+    var room = cells -| line.width();
+    if (room == 0) room = 1;
+    var used: usize = 0;
+    var fresh = true;
+    for (ps) |piece| {
+        if (std.mem.indexOfScalar(u8, piece.text, '\n') != null) {
+            try lines.append(a, line);
+            line = try rest.clone(a);
+            room = cells -| line.width();
+            if (room == 0) room = 1;
+            used = 0;
+            fresh = true;
+            continue;
+        }
+        const w = displayWidth(piece.text);
+        const space = piece.text.len > 0 and piece.text[0] == ' ';
+        if (space and fresh) continue;
+        if (used + w > room and used > 0) {
+            trimEndLine(&line);
+            try lines.append(a, line);
+            line = try rest.clone(a);
+            room = cells -| line.width();
+            if (room == 0) room = 1;
+            used = 0;
+            if (space) {
+                fresh = true;
+                continue;
+            }
+        }
+        if (w > room) {
+            var j: usize = 0;
+            while (j < piece.text.len) {
+                const blen = std.unicode.utf8ByteSequenceLength(piece.text[j]) catch 1;
+                const n = @min(blen, piece.text.len - j);
+                const cp: u21 = if (n == blen) (std.unicode.utf8Decode(piece.text[j .. j + n]) catch @as(u21, piece.text[j])) else @as(u21, piece.text[j]);
+                const cw = cellWidth(cp);
+                if (used + cw > room and used > 0) {
+                    trimEndLine(&line);
+                    try lines.append(a, line);
+                    line = try rest.clone(a);
+                    room = cells -| line.width();
+                    if (room == 0) room = 1;
+                    used = 0;
+                }
+                try line.push(a, piece.text[j .. j + n], piece.style);
+                used += cw;
+                j += n;
+            }
+        } else {
+            try line.push(a, piece.text, piece.style);
+            used += w;
+        }
+        fresh = false;
+    }
+    trimEndLine(&line);
+    try lines.append(a, line);
+    return lines.toOwnedSlice(a);
+}
+
+const MdLink = struct { label: []const u8, url: []const u8, end: usize };
+
+fn parseMdLink(text: []const u8, start: usize) ?MdLink {
+    if (start >= text.len or text[start] != '[') return null;
+    var close: usize = start + 1;
+    while (close < text.len) : (close += 1) {
+        if (text[close] == ']' and (close == start + 1 or text[close - 1] != '\\')) break;
+    }
+    if (close >= text.len or close + 1 >= text.len or text[close + 1] != '(') return null;
+    const pclose = std.mem.indexOfScalarPos(u8, text, close + 2, ')') orelse return null;
+    var inner = std.mem.trim(u8, text[close + 2 .. pclose], " \t");
+    if (std.mem.indexOfAny(u8, inner, " \t")) |sp| inner = inner[0..sp];
+    if (inner.len >= 2 and ((inner[0] == '<' and inner[inner.len - 1] == '>') or (inner[0] == '"' and inner[inner.len - 1] == '"'))) inner = inner[1 .. inner.len - 1];
+    return .{ .label = text[start + 1 .. close], .url = inner, .end = pclose + 1 };
+}
+
+fn inlineStyle(base: Style, fg: ?Color, bold: bool, italic: bool, underline: bool, strike: bool) Style {
+    var s = base;
+    if (fg) |c| s.fg = c;
+    if (bold) s.bold = true;
+    if (italic) s.italic = true;
+    if (underline) s.underline = true;
+    if (strike) s.strike = true;
+    return s;
+}
+
+fn inlinePush(out: *std.ArrayList(RenderSpan), a: Allocator, text: []const u8, style: Style) !void {
+    if (text.len == 0) return;
+    try out.append(a, .{ .text = text, .style = style });
+}
+
+fn appendInlineSpans(a: Allocator, out: *std.ArrayList(RenderSpan), text: []const u8, base: Style, depth: usize) !void {
+    if (depth > 8) {
+        try inlinePush(out, a, text, base);
         return;
     }
     var i: usize = 0;
-    while (i < line.len) {
-        const c = line[i];
-        if (c == '\\' and i + 1 < line.len and std.mem.indexOfScalar(u8, "\\`*_{}[]()#+-.!~|>", line[i + 1]) != null) {
-            try out.append(a, line[i + 1]);
+    while (i < text.len) {
+        const c = text[i];
+        if (std.mem.indexOfScalar(u8, "\\`![~*_", c) == null) {
+            var j = i + 1;
+            while (j < text.len and std.mem.indexOfScalar(u8, "\\`![~*_", text[j]) == null) j += 1;
+            try inlinePush(out, a, text[i..j], base);
+            i = j;
+            continue;
+        }
+        if (c == '\\' and i + 1 < text.len and std.mem.indexOfScalar(u8, "\\`*_{}[]()#+-.!~|>", text[i + 1]) != null) {
+            try inlinePush(out, a, text[i + 1 .. i + 2], base);
             i += 2;
             continue;
         }
         if (c == '`') {
-            if (std.mem.indexOfScalarPos(u8, line, i + 1, '`')) |end| {
-                try out.appendSlice(a, "\x1b[36m");
-                try out.appendSlice(a, line[i + 1 .. end]);
-                try out.appendSlice(a, "\x1b[0m");
-                i = end + 1;
+            var n: usize = 0;
+            while (i + n < text.len and text[i + n] == '`') n += 1;
+            if (std.mem.indexOfPos(u8, text, i + n, text[i .. i + n])) |end| {
+                try inlinePush(out, a, text[i + n .. end], inlineStyle(base, .{ .role = .code }, false, false, false, false));
+                i = end + n;
                 continue;
             }
         }
-        if (c == '!' and i + 1 < line.len and line[i + 1] == '[') {
-            if (parseLink(line, i + 1)) |l| {
-                try out.appendSlice(a, "\x1b[2m[image: ");
-                try appendInline(out, a, l.label, depth + 1);
-                try out.appendSlice(a, "]\x1b[0m");
+        if (c == '!' and i + 1 < text.len and text[i + 1] == '[') {
+            if (parseMdLink(text, i + 1)) |l| {
+                const dim = inlineStyle(base, .{ .role = .dim }, false, false, false, false);
+                try inlinePush(out, a, "[image: ", dim);
+                try appendInlineSpans(a, out, l.label, dim, depth + 1);
+                try inlinePush(out, a, "]", dim);
                 i = l.end;
                 continue;
             }
         }
         if (c == '[') {
-            if (parseLink(line, i)) |l| {
-                try appendInline(out, a, l.label, depth + 1);
-                if (safeLinkUrl(l.url)) {
-                    const shown = try truncateCells(a, l.url, 60, true);
-                    defer a.free(shown);
-                    try out.appendSlice(a, "\x1b[2m (");
-                    try out.appendSlice(a, shown);
-                    try out.appendSlice(a, ")\x1b[0m");
+            if (parseMdLink(text, i)) |l| {
+                const link_style = inlineStyle(base, .{ .role = .link }, false, false, true, false);
+                try appendInlineSpans(a, out, l.label, link_style, depth + 1);
+                if (l.url.len != 0 and !std.mem.eql(u8, l.label, l.url) and l.url[0] != '#') {
+                    const dim = Style{ .fg = .{ .role = .dim } };
+                    try inlinePush(out, a, " (", dim);
+                    try inlinePush(out, a, l.url, dim);
+                    try inlinePush(out, a, ")", dim);
                 }
                 i = l.end;
                 continue;
             }
         }
-        if (c == '~' and i + 1 < line.len and line[i + 1] == '~') {
-            if (std.mem.indexOfPos(u8, line, i + 2, "~~")) |end| {
-                try out.appendSlice(a, "\x1b[9m");
-                try appendInline(out, a, line[i + 2 .. end], depth + 1);
-                try out.appendSlice(a, "\x1b[0m");
+        if (c == '~' and i + 1 < text.len and text[i + 1] == '~') {
+            const marker = "~~";
+            if (std.mem.indexOfPos(u8, text, i + 2, marker)) |end| {
+                try appendInlineSpans(a, out, text[i + 2 .. end], inlineStyle(base, null, false, false, false, true), depth + 1);
                 i = end + 2;
                 continue;
             }
         }
-        if ((c == '*' and i + 1 < line.len and line[i + 1] == '*') or (c == '_' and i + 1 < line.len and line[i + 1] == '_')) {
-            const marker = line[i .. i + 2];
-            if (std.mem.indexOfPos(u8, line, i + 2, marker)) |end| {
-                try out.appendSlice(a, "\x1b[1m");
-                try appendInline(out, a, line[i + 2 .. end], depth + 1);
-                try out.appendSlice(a, "\x1b[0m");
-                i = end + 2;
-                continue;
+        if (((c == '*' and i + 1 < text.len and text[i + 1] == '*') or (c == '_' and i + 1 < text.len and text[i + 1] == '_'))) {
+            const marker = text[i .. i + 2];
+            if (std.mem.indexOfPos(u8, text, i + 2, marker)) |end| {
+                if (end > i + 2) {
+                    try appendInlineSpans(a, out, text[i + 2 .. end], inlineStyle(base, null, true, false, false, false), depth + 1);
+                    i = end + 2;
+                    continue;
+                }
             }
         }
-        if ((c == '*' or c == '_') and i + 1 < line.len and line[i + 1] != ' ' and (i == 0 or line[i - 1] != ' ')) {
-            const marker = line[i .. i + 1];
-            if (std.mem.indexOfPos(u8, line, i + 1, marker)) |end| {
-                try out.appendSlice(a, "\x1b[3m");
-                try appendInline(out, a, line[i + 1 .. end], depth + 1);
-                try out.appendSlice(a, "\x1b[0m");
-                i = end + 1;
-                continue;
+        if ((c == '*' or c == '_') and i + 1 < text.len and text[i + 1] != ' ' and (i == 0 or text[i - 1] == ' ' or text[i - 1] == '(' or text[i - 1] == '[')) {
+            const marker = text[i .. i + 1];
+            if (std.mem.indexOfPos(u8, text, i + 1, marker)) |end| {
+                if (end > i + 1 and text[end - 1] != ' ') {
+                    try appendInlineSpans(a, out, text[i + 1 .. end], inlineStyle(base, null, false, true, false, false), depth + 1);
+                    i = end + 1;
+                    continue;
+                }
             }
         }
-        if (c == '\\') {
-            try out.append(a, c);
-            i += 1;
-            continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(c) catch 1;
-        const n = @min(len, line.len - i);
-        try out.appendSlice(a, line[i .. i + n]);
+        const blen = std.unicode.utf8ByteSequenceLength(c) catch 1;
+        const n = @min(blen, text.len - i);
+        try inlinePush(out, a, text[i .. i + n], base);
         i += n;
     }
 }
 
-fn leadingHashes(line: []const u8) usize {
-    var n: usize = 0;
-    while (n < line.len and line[n] == '#' and n < 6) n += 1;
-    if (n > 0 and n < line.len and (line[n] == ' ' or line[n] == '\t')) return n;
-    return 0;
+fn inlineLine(a: Allocator, text: []const u8, base: Style) !RenderLine {
+    var spans: std.ArrayList(RenderSpan) = .empty;
+    try appendInlineSpans(a, &spans, text, base, 0);
+    var line = RenderLine{};
+    try line.spans.appendSlice(a, spans.items);
+    return line;
 }
 
-fn isRuleLine(trimmed: []const u8) bool {
-    if (trimmed.len < 3) return false;
+const FenceInfo = struct { ch: u8, len: usize, info: []const u8 };
+
+fn fenceInfo(line: []const u8) ?FenceInfo {
+    const t = std.mem.trimStart(u8, line, " \t");
+    if (t.len < 3 or (t[0] != '`' and t[0] != '~')) return null;
+    const ch = t[0];
+    var n: usize = 0;
+    while (n < t.len and t[n] == ch) n += 1;
+    if (n < 3) return null;
+    const rest = std.mem.trim(u8, t[n..], " \t");
+    var info_end: usize = 0;
+    while (info_end < rest.len and rest[info_end] != ' ' and rest[info_end] != '\t') info_end += 1;
+    return .{ .ch = ch, .len = n, .info = rest[0..info_end] };
+}
+
+fn isFenceClose(line: []const u8, ch: u8) bool {
+    const t = std.mem.trim(u8, line, " \t");
+    if (t.len < 3 or t[0] != ch) return false;
+    var n: usize = 0;
+    while (n < t.len and t[n] == ch) n += 1;
+    if (n < 3) return false;
+    return std.mem.trim(u8, t[n..], " \t").len == 0;
+}
+
+const HeadingInfo = struct { level: u8, content: []const u8 };
+
+fn headingInfo(line: []const u8) ?HeadingInfo {
+    const t = std.mem.trimStart(u8, line, " \t");
+    var n: usize = 0;
+    while (n < t.len and t[n] == '#' and n < 6) n += 1;
+    if (n == 0) return null;
+    if (n < t.len and t[n] != ' ' and t[n] != '\t') return null;
+    return .{ .level = @intCast(n), .content = std.mem.trim(u8, t[n..], " \t") };
+}
+
+fn isRuleLine(line: []const u8) bool {
+    const t = std.mem.trim(u8, line, " \t");
+    if (t.len < 3) return false;
     var marker: u8 = 0;
     var count: usize = 0;
-    for (trimmed) |c| {
+    for (t) |c| {
         if (c == ' ' or c == '\t') continue;
         if (c != '-' and c != '*' and c != '_') return false;
         if (marker == 0) marker = c else if (marker != c) return false;
@@ -399,166 +801,622 @@ fn isRuleLine(trimmed: []const u8) bool {
     return count >= 3;
 }
 
-fn appendRenderedLine(out: *std.ArrayList(u8), a: Allocator, raw_line: []const u8, in_code: *bool, truncated: bool) !void {
-    const line = std.mem.trimEnd(u8, raw_line, " \t");
-    const t = std.mem.trim(u8, line, " \t");
-    if (std.mem.startsWith(u8, t, "```") or std.mem.startsWith(u8, t, "~~~")) {
-        try appendCodeFenceLabel(out, a, t);
-        in_code.* = !in_code.*;
-        return;
-    }
-    if (in_code.*) {
-        try out.appendSlice(a, "  \x1b[36m");
-        try out.appendSlice(a, line);
-        if (truncated) try out.appendSlice(a, " …");
-        try out.appendSlice(a, "\x1b[0m\n");
-        return;
-    }
-    if (isRuleLine(t)) {
-        const n: usize = @min(displayWidth(t), 40);
-        try out.appendSlice(a, "\x1b[2m");
-        var i: usize = 0;
-        while (i < n) : (i += 1) try out.appendSlice(a, "─");
-        try out.appendSlice(a, "\x1b[0m\n");
-        return;
-    }
-    const heading = leadingHashes(line);
-    if (heading > 0) {
-        try out.appendSlice(a, "\x1b[1;36m");
-        const content = std.mem.trim(u8, line[heading..], " \t");
-        try appendInline(out, a, content, 0);
-        if (truncated) try out.appendSlice(a, " …");
-        try out.appendSlice(a, "\x1b[0m\n");
-        return;
-    }
-    if (t.len > 0 and t[0] == '>') {
-        var rest = t;
-        var depth: usize = 0;
-        while (rest.len > 0 and rest[0] == '>') : (depth += 1) {
-            rest = std.mem.trimStart(u8, rest[1..], " \t");
-        }
-        try out.appendSlice(a, "\x1b[2m");
-        var d: usize = 0;
-        while (d < depth) : (d += 1) try out.appendSlice(a, "│ ");
-        try out.appendSlice(a, "\x1b[0m");
-        try appendInline(out, a, rest, 0);
-        if (truncated) try out.appendSlice(a, " …");
-        try out.append(a, '\n');
-        return;
-    }
-    if (line.len >= 2 and (line[0] == '-' or line[0] == '*' or line[0] == '+') and (line[1] == ' ' or line[1] == '\t')) {
-        try out.appendSlice(a, "• ");
-        try appendInline(out, a, std.mem.trimStart(u8, line[2..], " \t"), 0);
-        if (truncated) try out.appendSlice(a, " …");
-        try out.append(a, '\n');
-        return;
-    }
-    // Ordered list item: digits followed by '.' or ')' and a space.
-    var digit_end: usize = 0;
-    while (digit_end < line.len and std.ascii.isDigit(line[digit_end])) digit_end += 1;
-    if (digit_end > 0 and digit_end + 1 < line.len and (line[digit_end] == '.' or line[digit_end] == ')') and (line[digit_end + 1] == ' ' or line[digit_end + 1] == '\t')) {
-        try out.appendSlice(a, "\x1b[1m");
-        try out.appendSlice(a, line[0 .. digit_end + 1]);
-        try out.appendSlice(a, "\x1b[0m ");
-        try appendInline(out, a, std.mem.trimStart(u8, line[digit_end + 2 ..], " \t"), 0);
-        if (truncated) try out.appendSlice(a, " …");
-        try out.append(a, '\n');
-        return;
-    }
-    try appendInline(out, a, line, 0);
-    if (truncated) try out.appendSlice(a, " …");
-    try out.append(a, '\n');
+const ListItemInfo = struct { depth: usize, ordered: bool, number: usize, content: []const u8 };
+
+fn leadingSpaces(line: []const u8) usize {
+    var n: usize = 0;
+    while (n < line.len and line[n] == ' ') n += 1;
+    return n;
 }
 
-/// Incremental line-oriented Markdown renderer. Complete lines emit immediately; an unterminated
-/// final line flushes on `finish`. Output uses only renderer-controlled SGR escapes.
-pub const MarkdownStream = struct {
-    a: Allocator,
-    pending: std.ArrayList(u8) = .empty,
-    max_line: usize = MAX_LINE_BYTES,
-    truncated: bool = false,
-    in_code: bool = false,
-
-    pub fn init(a: Allocator) MarkdownStream {
-        return .{ .a = a };
+fn parseListItem(line: []const u8) ?ListItemInfo {
+    const lead = leadingSpaces(line);
+    if (lead >= line.len) return null;
+    const depth = lead / 2;
+    const rest = line[lead..];
+    if ((rest[0] == '-' or rest[0] == '*' or rest[0] == '+') and (rest.len == 1 or rest[1] == ' ' or rest[1] == '\t')) {
+        const content = if (rest.len > 1) std.mem.trimStart(u8, rest[2..], " \t") else "";
+        return .{ .depth = depth, .ordered = false, .number = 0, .content = content };
     }
-
-    pub fn deinit(self: *MarkdownStream) void {
-        self.pending.deinit(self.a);
+    var d: usize = 0;
+    while (d < rest.len and std.ascii.isDigit(rest[d])) d += 1;
+    if (d > 0 and d + 1 < rest.len and (rest[d] == '.' or rest[d] == ')') and (rest[d + 1] == ' ' or rest[d + 1] == '\t')) {
+        const num = std.fmt.parseInt(usize, rest[0..d], 10) catch 1;
+        return .{ .depth = depth, .ordered = true, .number = num, .content = std.mem.trimStart(u8, rest[d + 2 ..], " \t") };
     }
+    return null;
+}
 
-    pub fn feed(self: *MarkdownStream, bytes: []const u8) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.a);
-        for (bytes) |b| {
-            if (b == '\r') continue;
-            if (b == '\n') {
-                try self.flushLine(&out);
-            } else if (self.pending.items.len < self.max_line) {
-                try self.pending.append(self.a, b);
-            } else {
-                self.truncated = true;
+const TableSep = struct { valid: bool };
+
+fn splitTableRow(a: Allocator, line: []const u8) ![][]const u8 {
+    var cells: std.ArrayList([]const u8) = .empty;
+    var s = std.mem.trim(u8, line, " \t");
+    if (s.len > 0 and s[0] == '|') s = s[1..];
+    if (s.len > 0 and s[s.len - 1] == '|') s = s[0 .. s.len - 1];
+    var it = std.mem.splitScalar(u8, s, '|');
+    while (it.next()) |cell| try cells.append(a, std.mem.trim(u8, cell, " \t"));
+    return cells.toOwnedSlice(a);
+}
+
+fn isTableSeparator(cells: []const []const u8) bool {
+    if (cells.len == 0) return false;
+    for (cells) |cell| {
+        if (cell.len == 0) return false;
+        var dashes: usize = 0;
+        for (cell) |c| {
+            if (c == '-') {
+                dashes += 1;
+            } else if (c != ':' and c != ' ') {
+                return false;
             }
         }
-        return out.toOwnedSlice(self.a);
+        if (dashes == 0) return false;
+    }
+    return true;
+}
+
+fn isTableStart(a: Allocator, lines: []const []const u8, idx: usize) bool {
+    if (idx + 1 >= lines.len) return false;
+    if (std.mem.indexOfScalar(u8, lines[idx], '|') == null) return false;
+    if (std.mem.indexOfScalar(u8, lines[idx + 1], '|') == null and std.mem.indexOfScalar(u8, lines[idx + 1], '-') == null) return false;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    const sep = splitTableRow(ar, lines[idx + 1]) catch return false;
+    return isTableSeparator(sep);
+}
+
+fn appendTruncatedSpan(a: Allocator, line: *RenderLine, text: []const u8, style: Style, room: usize) !void {
+    if (room == 0) return;
+    const total = displayWidth(text);
+    if (total <= room) {
+        try line.push(a, text, style);
+        return;
+    }
+    var used: usize = 0;
+    var i: usize = 0;
+    var cut: usize = 0;
+    while (i < text.len) {
+        const blen = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        const n = @min(blen, text.len - i);
+        const cp: u21 = if (n == blen) (std.unicode.utf8Decode(text[i .. i + n]) catch @as(u21, text[i])) else @as(u21, text[i]);
+        const cw = cellWidth(cp);
+        if (used + cw + 1 > room) break;
+        used += cw;
+        i += n;
+        cut = i;
+    }
+    if (cut > 0) try line.push(a, text[0..cut], style);
+    try line.push(a, "…", style);
+}
+
+fn fitLine(a: Allocator, line: *const RenderLine, cells: usize) !RenderLine {
+    var out = RenderLine{};
+    if (line.width() <= cells) return line.clone(a);
+    var used: usize = 0;
+    for (line.spans.items) |span| {
+        const w = displayWidth(span.text);
+        if (used + w <= cells) {
+            try out.spans.append(a, span);
+            used += w;
+            continue;
+        }
+        const room = cells - used;
+        try appendTruncatedSpan(a, &out, span.text, span.style, room);
+        break;
+    }
+    return out;
+}
+
+const Renderer = struct {
+    ar: Allocator,
+    cells: usize,
+    theme: Theme,
+    out: std.ArrayList(RenderLine) = .empty,
+
+    fn blank(self: *Renderer) !void {
+        try self.out.append(self.ar, RenderLine{});
     }
 
-    fn flushLine(self: *MarkdownStream, out: *std.ArrayList(u8)) !void {
-        const clean = try sanitize(self.a, self.pending.items, self.max_line);
-        defer self.a.free(clean);
-        try appendRenderedLine(out, self.a, clean, &self.in_code, self.truncated);
-        self.pending.clearRetainingCapacity();
-        self.truncated = false;
+    fn appendWrapped(self: *Renderer, spans: []const RenderSpan, first: *const RenderLine, rest: *const RenderLine) !void {
+        const lines = try wrapSpans(self.ar, spans, self.cells, first, rest);
+        for (lines) |line| try self.out.append(self.ar, line);
     }
 
-    pub fn finish(self: *MarkdownStream) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.a);
-        if (self.pending.items.len > 0 or self.truncated) try self.flushLine(&out);
-        return out.toOwnedSlice(self.a);
+    fn paragraph(self: *Renderer, raw_lines: []const []const u8, base: Style, first: *const RenderLine, rest: *const RenderLine) !void {
+        var spans: std.ArrayList(RenderSpan) = .empty;
+        for (raw_lines, 0..) |raw, idx| {
+            var line = raw;
+            var hard = false;
+            if (std.mem.endsWith(u8, line, "  ")) hard = true;
+            line = std.mem.trim(u8, line, " \t");
+            if (!hard and line.len > 0 and line[line.len - 1] == '\\') {
+                hard = true;
+                line = line[0 .. line.len - 1];
+            }
+            try appendInlineSpans(self.ar, &spans, line, base, 0);
+            if (idx + 1 < raw_lines.len) {
+                try spans.append(self.ar, .{ .text = if (hard) "\n" else " ", .style = .{} });
+            }
+        }
+        try self.appendWrapped(spans.items, first, rest);
+        try self.blank();
+    }
+
+    fn heading(self: *Renderer, info: HeadingInfo) !void {
+        var base = Style{ .bold = true };
+        if (info.level == 1) base.underline = true;
+        var spans: std.ArrayList(RenderSpan) = .empty;
+        try appendInlineSpans(self.ar, &spans, info.content, base, 0);
+        const empty = RenderLine{};
+        try self.appendWrapped(spans.items, &empty, &empty);
+        try self.blank();
+    }
+
+    fn rule(self: *Renderer) !void {
+        const n = @min(self.cells, 40);
+        var line = RenderLine{};
+        if (n > 0) {
+            var buf: std.ArrayList(u8) = .empty;
+            for (0..n) |_| try buf.appendSlice(self.ar, "─");
+            try line.push(self.ar, buf.items, Style{ .fg = .{ .role = .faint } });
+        }
+        try self.out.append(self.ar, line);
+        try self.blank();
+    }
+
+    fn codeBlock(self: *Renderer, lang: []const u8, body: []const []const u8) !void {
+        if (lang.len > 0) {
+            var label = RenderLine{};
+            try label.push(self.ar, lang, Style{ .fg = .{ .role = .faint } });
+            try self.out.append(self.ar, label);
+        }
+        const code_style = Style{ .fg = .{ .role = .code } };
+        const prefix = try spacesLine(self.ar, 2, Style{});
+        if (body.len == 0) {
+            try self.out.append(self.ar, prefix);
+        } else {
+            for (body) |raw| {
+                var line = try prefix.clone(self.ar);
+                const room = self.cells -| line.width();
+                if (room == 0 or raw.len == 0) {
+                    try self.out.append(self.ar, line);
+                    continue;
+                }
+                var used: usize = 0;
+                var i: usize = 0;
+                while (i < raw.len) {
+                    const blen = std.unicode.utf8ByteSequenceLength(raw[i]) catch 1;
+                    const n = @min(blen, raw.len - i);
+                    const cp: u21 = if (n == blen) (std.unicode.utf8Decode(raw[i .. i + n]) catch @as(u21, raw[i])) else @as(u21, raw[i]);
+                    const cw = cellWidth(cp);
+                    if (used + cw > room and used > 0) {
+                        try self.out.append(self.ar, line);
+                        line = try prefix.clone(self.ar);
+                        used = 0;
+                    }
+                    try line.push(self.ar, raw[i .. i + n], code_style);
+                    used += cw;
+                    i += n;
+                }
+                try self.out.append(self.ar, line);
+            }
+        }
+        try self.blank();
+    }
+
+    fn quoteLine(self: *Renderer, depth: usize, content: []const u8) !void {
+        var prefix = RenderLine{};
+        const faint = Style{ .fg = .{ .role = .faint } };
+        var d: usize = 0;
+        while (d < depth) : (d += 1) try prefix.push(self.ar, "│ ", faint);
+        const base = Style{ .fg = .{ .role = .dim }, .italic = true };
+        var spans: std.ArrayList(RenderSpan) = .empty;
+        try appendInlineSpans(self.ar, &spans, content, base, 0);
+        try self.appendWrapped(spans.items, &prefix, &prefix);
+    }
+
+    fn listItem(self: *Renderer, item: ListItemInfo, spans: []const RenderSpan) !void {
+        const base_indent = item.depth * 2;
+        var first = try spacesLine(self.ar, base_indent, Style{});
+        if (item.ordered) {
+            const marker = try std.fmt.allocPrint(self.ar, "{d}.", .{item.number});
+            try first.push(self.ar, marker, Style{ .fg = .{ .role = .dim } });
+            try first.push(self.ar, " ", Style{});
+        } else {
+            try first.push(self.ar, "- ", Style{ .fg = .{ .role = .dim } });
+        }
+        const prefix_w = first.width();
+        const rest_w = @max(base_indent + 2, prefix_w);
+        const rest = try spacesLine(self.ar, rest_w, Style{});
+        try self.appendWrapped(spans, &first, &rest);
+    }
+
+    fn tableRow(self: *Renderer, cells: []const RenderLine, widths: []const usize, header: bool) !void {
+        var row = RenderLine{};
+        const faint = Style{ .fg = .{ .role = .faint } };
+        for (widths, 0..) |w, i| {
+            if (i > 0) try row.push(self.ar, " │ ", faint);
+            var cell_line = RenderLine{};
+            if (i < cells.len) cell_line = try fitLine(self.ar, &cells[i], w);
+            const before = row.width();
+            for (cell_line.spans.items) |span| {
+                var st = span.style;
+                if (header) st.bold = true;
+                try row.push(self.ar, span.text, st);
+            }
+            const added = row.width() - before;
+            if (added < w) {
+                const pad = try self.ar.alloc(u8, w - added);
+                @memset(pad, ' ');
+                try row.push(self.ar, pad, Style{});
+            }
+        }
+        trimEndLine(&row);
+        try self.out.append(self.ar, row);
+    }
+
+    fn table(self: *Renderer, lines: []const []const u8, idx: *usize) !void {
+        const start = idx.*;
+        var rows: std.ArrayList([]RenderLine) = .empty;
+        var j = start;
+        while (j < lines.len) {
+            const t = std.mem.trim(u8, lines[j], " \t");
+            if (t.len == 0) break;
+            if (std.mem.indexOfScalar(u8, lines[j], '|') == null) break;
+            const raw_cells = try splitTableRow(self.ar, lines[j]);
+            if (j == start + 1 and isTableSeparator(raw_cells)) {
+                j += 1;
+                continue;
+            }
+            var rendered = try self.ar.alloc(RenderLine, raw_cells.len);
+            for (raw_cells, 0..) |cell, ci| rendered[ci] = try inlineLine(self.ar, cell, Style{});
+            try rows.append(self.ar, rendered);
+            j += 1;
+        }
+        idx.* = j;
+        if (rows.items.len == 0) return;
+        var cols: usize = 0;
+        for (rows.items) |r| cols = @max(cols, r.len);
+        const widths = try self.ar.alloc(usize, cols);
+        for (0..cols) |c| {
+            var maxw: usize = 0;
+            for (rows.items) |r| {
+                if (c < r.len) maxw = @max(maxw, r[c].width());
+            }
+            widths[c] = maxw;
+        }
+        const total = struct {
+            fn f(ws: []const usize) usize {
+                var sum: usize = 0;
+                for (ws) |w| sum += w;
+                if (ws.len > 0) sum += 3 * (ws.len - 1);
+                return sum;
+            }
+        }.f;
+        while (total(widths) > self.cells) {
+            var pick: ?usize = null;
+            var maxw: usize = 6;
+            for (widths, 0..) |w, c| {
+                if (w > maxw) {
+                    maxw = w;
+                    pick = c;
+                }
+            }
+            if (pick == null) break;
+            widths[pick.?] -= 1;
+        }
+        const head_rows: usize = 1;
+        for (rows.items, 0..) |row_cells, ri| {
+            try self.tableRow(row_cells, widths, ri < head_rows);
+            if (ri + 1 == head_rows) {
+                var sep: std.ArrayList(u8) = .empty;
+                for (widths, 0..) |w, c| {
+                    if (c > 0) try sep.appendSlice(self.ar, "─┼─");
+                    for (0..w) |_| try sep.appendSlice(self.ar, "─");
+                }
+                var line = RenderLine{};
+                try line.push(self.ar, sep.items, Style{ .fg = .{ .role = .faint } });
+                try self.out.append(self.ar, line);
+            }
+        }
+        try self.blank();
     }
 };
 
-fn clipAnsi(a: Allocator, bytes: []const u8, max_bytes: usize) ![]u8 {
+fn renderMarkdownInternal(ar: Allocator, clean: []const u8, cells: usize, theme: Theme) ![]RenderLine {
+    var list: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, clean, '\n');
+    while (it.next()) |line| try list.append(ar, line);
+    const lines = list.items;
+    var r = Renderer{ .ar = ar, .cells = @max(cells, 1), .theme = theme };
+    var i: usize = 0;
+    while (i < lines.len) {
+        const line = lines[i];
+        const t = std.mem.trim(u8, line, " \t");
+        if (t.len == 0) {
+            i += 1;
+            continue;
+        }
+        if (fenceInfo(line)) |fi| {
+            i += 1;
+            var body: std.ArrayList([]const u8) = .empty;
+            while (i < lines.len) {
+                if (isFenceClose(lines[i], fi.ch)) {
+                    i += 1;
+                    break;
+                }
+                try body.append(ar, lines[i]);
+                i += 1;
+            }
+            try r.codeBlock(fi.info, body.items);
+            continue;
+        }
+        if (headingInfo(line)) |hi| {
+            try r.heading(hi);
+            i += 1;
+            continue;
+        }
+        if (isRuleLine(t)) {
+            try r.rule();
+            i += 1;
+            continue;
+        }
+        if (t[0] == '>') {
+            while (i < lines.len) {
+                const qt = std.mem.trimStart(u8, lines[i], " \t");
+                if (qt.len == 0 or qt[0] != '>') break;
+                var rest = qt;
+                var depth: usize = 0;
+                while (rest.len > 0 and rest[0] == '>') {
+                    depth += 1;
+                    rest = rest[1..];
+                    if (rest.len > 0 and rest[0] == ' ') rest = rest[1..];
+                }
+                try r.quoteLine(depth, std.mem.trimEnd(u8, rest, " \t"));
+                i += 1;
+            }
+            try r.blank();
+            continue;
+        }
+        if (parseListItem(line) != null) {
+            while (i < lines.len) {
+                const item = parseListItem(lines[i]) orelse break;
+                i += 1;
+                var spans: std.ArrayList(RenderSpan) = .empty;
+                try appendInlineSpans(ar, &spans, item.content, Style{}, 0);
+                while (i < lines.len) {
+                    const nxt = lines[i];
+                    if (std.mem.trim(u8, nxt, " \t").len == 0) break;
+                    if (parseListItem(nxt) != null) break;
+                    const lead = leadingSpaces(nxt);
+                    if (lead <= item.depth * 2) break;
+                    if (fenceInfo(nxt) != null or headingInfo(nxt) != null or isRuleLine(nxt)) break;
+                    try spans.append(ar, .{ .text = " ", .style = .{} });
+                    try appendInlineSpans(ar, &spans, std.mem.trim(u8, nxt, " \t"), Style{}, 0);
+                    i += 1;
+                }
+                try r.listItem(item, spans.items);
+            }
+            try r.blank();
+            continue;
+        }
+        if (isTableStart(ar, lines, i)) {
+            try r.table(lines, &i);
+            continue;
+        }
+        var j = i + 1;
+        while (j < lines.len) {
+            const nj = lines[j];
+            const nt = std.mem.trim(u8, nj, " \t");
+            if (nt.len == 0) break;
+            if (fenceInfo(nj) != null or headingInfo(nj) != null or isRuleLine(nt) or nt[0] == '>' or parseListItem(nj) != null or isTableStart(ar, lines, j)) break;
+            j += 1;
+        }
+        const empty_first = RenderLine{};
+        const empty_rest = RenderLine{};
+        try r.paragraph(lines[i..j], Style{}, &empty_first, &empty_rest);
+        i = j;
+    }
+    while (r.out.items.len > 0 and r.out.items[r.out.items.len - 1].width() == 0) _ = r.out.pop();
+    return r.out.toOwnedSlice(ar);
+}
+
+fn renderLineAnsi(a: Allocator, line: *const RenderLine, theme: Theme) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var active = false;
+    var current = Style{};
+    for (line.spans.items, 0..) |span, idx| {
+        if (idx == 0 or !styleEql(current, span.style)) {
+            if (active) {
+                try out.appendSlice(a, "\x1b[0m");
+                active = false;
+            }
+            active = try appendSgr(a, &out, span.style, theme);
+            current = span.style;
+        }
+        try out.appendSlice(a, span.text);
+    }
+    if (active) try out.appendSlice(a, "\x1b[0m");
+    return out.toOwnedSlice(a);
+}
+
+fn renderLinesToAnsi(a: Allocator, lines: []const RenderLine, theme: Theme) ![][]u8 {
+    var result: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (result.items) |l| a.free(l);
+        result.deinit(a);
+    }
+    for (lines) |*line| {
+        try result.append(a, try renderLineAnsi(a, line, theme));
+    }
+    return result.toOwnedSlice(a);
+}
+
+pub fn freeAnsiLines(a: Allocator, lines: [][]u8) void {
+    for (lines) |l| a.free(l);
+    a.free(lines);
+}
+
+/// Renders a Markdown reply as styled terminal lines (without a trailing newline in each line).
+/// `cells` is the content width; callers add their own message prefix.
+pub fn renderMarkdownLines(a: Allocator, source: []const u8, cells: usize, theme: Theme, max_bytes: usize) ![][]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    const cap: usize = if (max_bytes == 0) 1_048_576 else @min(source.len, @max(max_bytes * 16, 65_536));
+    const clean = try sanitize(ar, source[0..@min(source.len, cap)], cap);
+    const rendered = try renderMarkdownInternal(ar, clean, cells, theme);
+    return renderLinesToAnsi(a, rendered, theme);
+}
+
+fn clipAnsiLine(a: Allocator, bytes: []const u8, max_bytes: usize) ![]u8 {
     if (bytes.len <= max_bytes) return a.dupe(u8, bytes);
     if (max_bytes == 0) return a.dupe(u8, "");
-    const budget = if (max_bytes > 6) max_bytes - 6 else max_bytes;
+    const reserve: usize = if (max_bytes > 6) 5 else 0;
+    const budget = max_bytes - reserve;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     var i: usize = 0;
     while (i < bytes.len and out.items.len < budget) {
         if (bytes[i] == 0x1b) {
             const end = skipEscape(bytes, i);
-            if (out.items.len + (end - i) > budget) break;
-            try out.appendSlice(a, bytes[i..end]);
-            i = end;
-            continue;
+            if (end > i and out.items.len + (end - i) <= budget) {
+                try out.appendSlice(a, bytes[i..end]);
+                i = end;
+                continue;
+            }
+            break;
         }
-        const len = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
-        const n = @min(len, bytes.len - i);
+        const blen = std.unicode.utf8ByteSequenceLength(bytes[i]) catch 1;
+        const n = @min(blen, bytes.len - i);
         if (out.items.len + n > budget) break;
         try out.appendSlice(a, bytes[i .. i + n]);
         i += n;
     }
-    if (max_bytes > 6) try out.appendSlice(a, "\x1b[0m\n");
+    if (reserve != 0) try out.appendSlice(a, "\x1b[0m\n");
     return out.toOwnedSlice(a);
 }
 
-/// Renders a bounded safe Markdown subset to ANSI text.
+/// Renders a bounded safe Markdown subset to ANSI text (trailing newline when non-empty).
 pub fn renderMarkdown(a: Allocator, source: []const u8, max_bytes: usize) ![]u8 {
-    var stream = MarkdownStream.init(a);
-    defer stream.deinit();
+    const lines = try renderMarkdownLines(a, source, 80, .{}, max_bytes);
+    defer freeAnsiLines(a, lines);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
-    const part = try stream.feed(source);
-    defer a.free(part);
-    try out.appendSlice(a, part);
-    const tail = try stream.finish();
-    defer a.free(tail);
-    try out.appendSlice(a, tail);
-    return clipAnsi(a, out.items, max_bytes);
+    for (lines) |line| {
+        try out.appendSlice(a, line);
+        try out.append(a, '\n');
+    }
+    if (out.items.len <= max_bytes) return a.dupe(u8, out.items);
+    return clipAnsiLine(a, out.items, max_bytes);
 }
 
+const IRREGULAR_ING = [_]struct { []const u8, []const u8 }{
+    .{ "being", "was" },                .{ "building", "built" },   .{ "choosing", "chose" },
+    .{ "doing", "did" },                .{ "finding", "found" },    .{ "getting", "got" },
+    .{ "giving", "gave" },              .{ "going", "went" },       .{ "having", "had" },
+    .{ "keeping", "kept" },             .{ "making", "made" },      .{ "putting", "put" },
+    .{ "reading", "read" },             .{ "running", "ran" },      .{ "seeing", "saw" },
+    .{ "setting", "set" },              .{ "taking", "took" },      .{ "thinking", "thought" },
+    .{ "understanding", "understood" }, .{ "writing", "wrote" },    .{ "splitting", "split" },
+    .{ "cutting", "cut" },              .{ "bringing", "brought" },
+};
+const NOT_VERBS = [_][]const u8{ "anything", "nothing", "something", "everything", "thing", "things", "string", "morning", "evening", "pricing", "billing" };
+
+fn isVowel(c: u8) bool {
+    return c == 'a' or c == 'e' or c == 'i' or c == 'o' or c == 'u';
+}
+
+/// Turns "Clarifying the task" into "Clarified the task" once the step is over.
+pub fn pastTense(a: Allocator, title: []const u8) ![]u8 {
+    var end: usize = 0;
+    while (end < title.len and title[end] != ' ') end += 1;
+    const word = title[0..end];
+    const rest = title[end..];
+    if (word.len < 5 or !std.mem.endsWith(u8, word, "ing") or word.len > 64) return a.dupe(u8, title);
+    for (word) |c| if (!std.ascii.isAlphabetic(c)) return a.dupe(u8, title);
+    var low_buf: [64]u8 = undefined;
+    for (word, 0..) |c, i| low_buf[i] = std.ascii.toLower(c);
+    const low = low_buf[0..word.len];
+    for (NOT_VERBS) |nv| if (std.mem.eql(u8, low, nv)) return a.dupe(u8, title);
+    var done_buf: [128]u8 = undefined;
+    var done_len: usize = 0;
+    var found_irregular = false;
+    for (IRREGULAR_ING) |pair| {
+        if (std.mem.eql(u8, low, pair[0])) {
+            @memcpy(done_buf[0..pair[1].len], pair[1]);
+            done_len = pair[1].len;
+            found_irregular = true;
+            break;
+        }
+    }
+    if (!found_irregular) {
+        const stem = low[0 .. low.len - 3];
+        if (stem.len >= 2 and stem[stem.len - 1] == 'y' and !isVowel(stem[stem.len - 2])) {
+            @memcpy(done_buf[0 .. stem.len - 1], stem[0 .. stem.len - 1]);
+            @memcpy(done_buf[stem.len - 1 .. stem.len + 2], "ied");
+            done_len = stem.len + 2;
+        } else if (stem.len > 0 and stem[stem.len - 1] == 'e') {
+            @memcpy(done_buf[0..stem.len], stem);
+            done_buf[stem.len] = 'd';
+            done_len = stem.len + 1;
+        } else {
+            @memcpy(done_buf[0..stem.len], stem);
+            @memcpy(done_buf[stem.len .. stem.len + 2], "ed");
+            done_len = stem.len + 2;
+        }
+    }
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    if (word[0] >= 'A' and word[0] <= 'Z' and done_len > 0) {
+        try out.append(a, std.ascii.toUpper(done_buf[0]));
+        try out.appendSlice(a, done_buf[1..done_len]);
+    } else {
+        try out.appendSlice(a, done_buf[0..done_len]);
+    }
+    try out.appendSlice(a, rest);
+    return out.toOwnedSlice(a);
+}
+
+/// Renders one reasoning summary the way Orig's Thread::settle does: ` ◇ Title` in dim text,
+/// then body lines in dim italic under a three-space indent. The first line wraps under ` ◇ `.
+pub fn renderThinkingLines(a: Allocator, title_in: []const u8, body_in: []const u8, show_body: bool, finished: bool, cols: usize, theme: Theme, max_bytes: usize) ![][]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    const cap: usize = if (max_bytes == 0) 262_144 else @min(@max(max_bytes, 4096), 262_144);
+    const title_clean = try sanitize(ar, title_in[0..@min(title_in.len, 4096)], 4096);
+    const body_clean = try sanitize(ar, body_in[0..@min(body_in.len, cap)], cap);
+    const cells = @max(cols -| 1, 20);
+    var rendered: std.ArrayList(RenderLine) = .empty;
+    if (std.mem.trim(u8, title_clean, " \t\r\n").len > 0) {
+        const shown = if (finished) try pastTense(ar, title_clean) else title_clean;
+        var first = RenderLine{};
+        try first.push(ar, " ◇ ", Style{ .fg = .{ .role = .faint } });
+        const rest = try spacesLine(ar, 3, Style{});
+        var spans: std.ArrayList(RenderSpan) = .empty;
+        try spans.append(ar, .{ .text = std.mem.trim(u8, shown, " \t\r\n"), .style = .{ .fg = .{ .role = .dim } } });
+        const wrapped = try wrapSpans(ar, spans.items, cells, &first, &rest);
+        for (wrapped) |line| try rendered.append(ar, line);
+    }
+    if (show_body) {
+        var it = std.mem.splitScalar(u8, body_clean, '\n');
+        while (it.next()) |line_in| {
+            if (std.mem.trim(u8, line_in, " \t\r").len == 0) continue;
+            const prefix = try spacesLine(ar, 3, Style{});
+            var spans: std.ArrayList(RenderSpan) = .empty;
+            try spans.append(ar, .{ .text = line_in, .style = .{ .fg = .{ .role = .dim }, .italic = true } });
+            const wrapped = try wrapSpans(ar, spans.items, cells, &prefix, &prefix);
+            for (wrapped) |line| try rendered.append(ar, line);
+        }
+    }
+    return renderLinesToAnsi(a, rendered.items, theme);
+}
+
+/// Folds tool output into one sanitized bounded line: first non-empty text line, an ellipsis when
 /// Folds tool output into one sanitized bounded line: first non-empty text line, an ellipsis when
 /// truncated, and the number of remaining lines for multi-line output.
 pub fn foldToolPreview(a: Allocator, result: []const u8, max_cells_in: usize) ![]u8 {
@@ -603,6 +1461,123 @@ pub fn foldToolPreview(a: Allocator, result: []const u8, max_cells_in: usize) ![
     return truncateCells(a, full, max_cells, true);
 }
 
+/// Appends `text` wrapped in the SGR style for `style` (with a reset when themed).
+pub fn appendStyled(a: Allocator, out: *std.ArrayList(u8), text: []const u8, style: Style, theme: Theme) !void {
+    if (text.len == 0) return;
+    if (isPlainStyle(style)) {
+        try out.appendSlice(a, text);
+        return;
+    }
+    const active = try appendSgr(a, out, style, theme);
+    try out.appendSlice(a, text);
+    if (active) try out.appendSlice(a, "\x1b[0m");
+}
+
+/// Plain-text word wrap using display cells (same breaks as Orig's width::wrap).
+pub fn wrapPlain(a: Allocator, text: []const u8, cells_in: usize) ![][]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    const spans = [_]RenderSpan{.{ .text = text, .style = .{} }};
+    var first = RenderLine{};
+    var rest = RenderLine{};
+    const lines = try wrapSpans(ar, &spans, cells_in, &first, &rest);
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer {
+        for (out.items) |l| a.free(l);
+        out.deinit(a);
+    }
+    for (lines) |line| {
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(a);
+        for (line.spans.items) |sp| try bytes.appendSlice(a, sp.text);
+        try out.append(a, try bytes.toOwnedSlice(a));
+    }
+    return out.toOwnedSlice(a);
+}
+
+pub fn freeLines(a: Allocator, lines: [][]u8) void {
+    for (lines) |l| a.free(l);
+    a.free(lines);
+}
+
+/// Orig's `Thread::pending`: the unfinished Markdown block as plain wrapped preview lines,
+/// prefixed with ` ● ` for the first line, clipped to the last `rows` rows, with a leading
+/// blank line once something was printed. Returns `a`-owned lines.
+pub fn pendingPreview(
+    a: Allocator,
+    block_lines: []const []const u8,
+    partial: []const u8,
+    partial_truncated: bool,
+    in_reply: bool,
+    printed: bool,
+    cols: usize,
+    rows: usize,
+) ![][]u8 {
+    if (rows == 0) return a.alloc([]u8, 0);
+    const has_partial = partial.len > 0 or partial_truncated;
+    if (block_lines.len == 0 and !has_partial) return a.alloc([]u8, 0);
+    const cells = @max(cols, 20) -| 1;
+    const content = @max(cells -| 3, 1);
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    var rendered: std.ArrayList([]u8) = .empty;
+    // Bound the history wrapped per frame; the preview keeps only the tail.
+    const start_line = if (block_lines.len > 512) block_lines.len - 512 else 0;
+    var src_i: usize = 0;
+    for (block_lines[start_line..], 0..) |raw, rel| {
+        const full_i = start_line + rel;
+        const clean = try sanitize(ar, raw[0..@min(raw.len, MAX_LINE_BYTES)], MAX_LINE_BYTES);
+        const wrapped = try wrapPlain(ar, clean, content);
+        for (wrapped, 0..) |piece, k| {
+            const lead: []const u8 = if (full_i == 0 and k == 0 and !in_reply) " ● " else "   ";
+            const line = try std.fmt.allocPrint(ar, "{s}{s}", .{ lead, piece });
+            if (displayWidth(line) > cells) {
+                try rendered.append(ar, try truncateCells(ar, line, cells, false));
+            } else {
+                try rendered.append(ar, line);
+            }
+        }
+        src_i = full_i + 1;
+    }
+    if (has_partial) {
+        var raw_buf: std.ArrayList(u8) = .empty;
+        try raw_buf.appendSlice(ar, partial);
+        if (partial_truncated) try raw_buf.appendSlice(ar, " …");
+        const clean = try sanitize(ar, raw_buf.items[0..@min(raw_buf.items.len, MAX_LINE_BYTES + 8)], MAX_LINE_BYTES + 8);
+        const wrapped = try wrapPlain(ar, clean, content);
+        for (wrapped, 0..) |piece, k| {
+            const lead: []const u8 = if (src_i == 0 and k == 0 and !in_reply) " ● " else "   ";
+            const line = try std.fmt.allocPrint(ar, "{s}{s}", .{ lead, piece });
+            if (displayWidth(line) > cells) {
+                try rendered.append(ar, try truncateCells(ar, line, cells, false));
+            } else {
+                try rendered.append(ar, line);
+            }
+        }
+    }
+    const keep = @min(rendered.items.len, rows);
+    const start = rendered.items.len - keep;
+    const blank = printed and keep > 0;
+    const total = keep + @intFromBool(blank);
+    const out = try a.alloc([]u8, total);
+    var out_i: usize = 0;
+    errdefer {
+        for (out[0..out_i]) |l| a.free(l);
+        a.free(out);
+    }
+    if (blank) {
+        out[out_i] = try a.dupe(u8, "");
+        out_i += 1;
+    }
+    for (rendered.items[start..]) |line| {
+        out[out_i] = try a.dupe(u8, line);
+        out_i += 1;
+    }
+    return out;
+}
+
 // ---- tests -------------------------------------------------------------------------------------------------- //
 
 const testing = std.testing;
@@ -627,19 +1602,50 @@ test "sanitize strips ANSI and controls from tool output" {
     try testing.expect(std.mem.indexOfScalar(u8, clean, 0x1b) == null);
 }
 
-test "markdown renderer applies safe styles and strips injected escapes" {
+fn stripEscapes(a: Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        if (bytes[i] == 0x1b) {
+            i = skipEscape(bytes, i);
+            continue;
+        }
+        try out.append(a, bytes[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn plainJoined(a: Allocator, lines: [][]u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    for (lines, 0..) |line, i| {
+        if (i > 0) try out.append(a, '\n');
+        const plain = try stripEscapes(a, line);
+        defer a.free(plain);
+        try out.appendSlice(a, plain);
+    }
+    return out.toOwnedSlice(a);
+}
+
+test "markdown renderer applies Orig styles and strips injected escapes" {
     const src = "# Title\n\n**bold** and `code` and [link](https://example.com)\n- item\n> quote\n```zig\nconst x = 1; // 中文\n```\n\x1b[31mEVIL\x1b[0m\n";
+    const theme = Theme{ .mode = .true_color, .dark = true };
+    const lines = try renderMarkdownLines(testing.allocator, src, 40, theme, 4096);
+    defer freeAnsiLines(testing.allocator, lines);
+    const joined = try plainJoined(testing.allocator, lines);
+    defer testing.allocator.free(joined);
     const rendered = try renderMarkdown(testing.allocator, src, 4096);
     defer testing.allocator.free(rendered);
-    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[1;36mTitle\x1b[0m") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[1;4mTitle\x1b[0m") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[1mbold\x1b[0m") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[36mcode\x1b[0m") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "https://example.com") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "• item") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "│ ") != null and std.mem.indexOf(u8, rendered, "quote") != null);
-    try testing.expect(std.mem.indexOf(u8, rendered, "EVIL") != null);
+    try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[38;2;143;165;255mcode\x1b[0m") != null);
+    try testing.expect(std.mem.indexOf(u8, joined, "https://example.com") != null);
+    try testing.expect(std.mem.indexOf(u8, joined, "- item") != null);
+    try testing.expect(std.mem.indexOf(u8, joined, "│ quote") != null);
+    try testing.expect(std.mem.indexOf(u8, joined, "EVIL") != null);
     try testing.expect(std.mem.indexOf(u8, rendered, "\x1b[31m") == null);
-    // The only ESC bytes are SGR sequences introduced by the renderer.
     var i: usize = 0;
     while (std.mem.indexOfScalarPos(u8, rendered, i, 0x1b)) |p| {
         try testing.expect(p + 1 < rendered.len and rendered[p + 1] == '[');
@@ -647,19 +1653,88 @@ test "markdown renderer applies safe styles and strips injected escapes" {
     }
 }
 
-test "markdown stream flushes partial lines and bounds output" {
-    var stream = MarkdownStream.init(testing.allocator);
-    defer stream.deinit();
-    const first = try stream.feed("hello **wor");
-    defer testing.allocator.free(first);
-    try testing.expectEqualStrings("", first);
-    const second = try stream.feed("ld**\nnext");
-    defer testing.allocator.free(second);
-    try testing.expectEqualStrings("hello \x1b[1mworld\x1b[0m\n", second);
-    const tail = try stream.finish();
-    defer testing.allocator.free(tail);
-    try testing.expectEqualStrings("next\n", tail);
+test "markdown blocks render like Orig without markup" {
+    const src = "# Title\n\nHere is **bold** and `code`.\n\n- one\n- two\n\n1. first\n2. second\n\n```python\nprint('hi')\n```\n";
+    const lines = try renderMarkdownLines(testing.allocator, src, 40, .{}, 4096);
+    defer freeAnsiLines(testing.allocator, lines);
+    const joined = try plainJoined(testing.allocator, lines);
+    defer testing.allocator.free(joined);
+    try testing.expectEqualStrings(
+        "Title\n\nHere is bold and code.\n\n- one\n- two\n\n1. first\n2. second\n\npython\n  print('hi')",
+        joined,
+    );
+}
 
+test "paragraphs wrap with list indent and CJK" {
+    const lines = try renderMarkdownLines(testing.allocator, "- alpha beta gamma delta", 12, .{}, 4096);
+    defer freeAnsiLines(testing.allocator, lines);
+    const joined = try plainJoined(testing.allocator, lines);
+    defer testing.allocator.free(joined);
+    try testing.expectEqualStrings("- alpha beta\n  gamma\n  delta", joined);
+
+    const cjk = try renderMarkdownLines(testing.allocator, "中文的段落需要换行显示", 10, .{}, 4096);
+    defer freeAnsiLines(testing.allocator, cjk);
+    const cjk_plain = try plainJoined(testing.allocator, cjk);
+    defer testing.allocator.free(cjk_plain);
+    try testing.expectEqualStrings("中文的段落\n需要换行显\n示", cjk_plain);
+}
+
+test "tables line up in columns and nested lists/quotes render" {
+    const lines = try renderMarkdownLines(testing.allocator, "| a | bb |\n|---|---|\n| ccc | d |\n", 40, .{}, 4096);
+    defer freeAnsiLines(testing.allocator, lines);
+    const joined = try plainJoined(testing.allocator, lines);
+    defer testing.allocator.free(joined);
+    try testing.expectEqualStrings("a   │ bb\n────┼───\nccc │ d", joined);
+
+    const nested = try renderMarkdownLines(testing.allocator, "- a\n  - b\n", 20, .{}, 4096);
+    defer freeAnsiLines(testing.allocator, nested);
+    const nested_plain = try plainJoined(testing.allocator, nested);
+    defer testing.allocator.free(nested_plain);
+    try testing.expectEqualStrings("- a\n  - b", nested_plain);
+
+    const quote = try renderMarkdownLines(testing.allocator, "> quoted\n", 20, .{}, 4096);
+    defer freeAnsiLines(testing.allocator, quote);
+    const quote_plain = try plainJoined(testing.allocator, quote);
+    defer testing.allocator.free(quote_plain);
+    try testing.expectEqualStrings("│ quoted", quote_plain);
+}
+
+test "palette degrades across terminal colour modes like Orig" {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expect(try appendSgr(testing.allocator, &out, .{ .fg = .{ .role = .accent } }, .{ .mode = .true_color, .dark = false }));
+    try testing.expectEqualStrings("\x1b[38;2;78;110;242m", out.items);
+    out.clearRetainingCapacity();
+    try testing.expect(try appendSgr(testing.allocator, &out, .{ .fg = .{ .role = .accent } }, .{ .mode = .indexed, .dark = false }));
+    try testing.expect(std.mem.startsWith(u8, out.items, "\x1b[38;5;"));
+    out.clearRetainingCapacity();
+    try testing.expect(try appendSgr(testing.allocator, &out, .{ .fg = .{ .role = .accent } }, .{ .mode = .basic, .dark = false }));
+    try testing.expectEqualStrings("\x1b[94m", out.items);
+    out.clearRetainingCapacity();
+    try testing.expect(!try appendSgr(testing.allocator, &out, .{ .fg = .{ .role = .accent } }, .{ .mode = .none, .dark = false }));
+    try testing.expectEqualStrings("", out.items);
+    try testing.expect(try appendSgr(testing.allocator, &out, .{ .fg = .{ .role = .dim } }, .{ .mode = .none, .dark = false }));
+    try testing.expectEqualStrings("\x1b[2m", out.items);
+}
+
+test "past tense titles and thinking lines match Orig" {
+    const past = try pastTense(testing.allocator, "Clarifying the task");
+    defer testing.allocator.free(past);
+    try testing.expectEqualStrings("Clarified the task", past);
+    const read = try pastTense(testing.allocator, "Reading files");
+    defer testing.allocator.free(read);
+    try testing.expectEqualStrings("Read files", read);
+
+    const lines = try renderThinkingLines(testing.allocator, "Clarifying the task", "First line\n\nsecond line", true, true, 60, .{ .mode = .true_color, .dark = true }, 4096);
+    defer freeAnsiLines(testing.allocator, lines);
+    const joined = try plainJoined(testing.allocator, lines);
+    defer testing.allocator.free(joined);
+    try testing.expectEqualStrings(" ◇ Clarified the task\n   First line\n   second line", joined);
+    try testing.expect(std.mem.indexOf(u8, lines[0], "\x1b[38;2;162;167;175m") != null);
+    try testing.expect(std.mem.indexOf(u8, lines[1], "\x1b[3;38;2;162;167;175m") != null);
+}
+
+test "markdown rendering bounds output" {
     const huge = try testing.allocator.alloc(u8, 200);
     defer testing.allocator.free(huge);
     @memset(huge, 'x');
@@ -681,4 +1756,53 @@ test "tool preview folds lines and never forwards escapes" {
     const tiny = try foldToolPreview(testing.allocator, "first\nsecond\nthird", 10);
     defer testing.allocator.free(tiny);
     try testing.expect(displayWidth(tiny) <= 10);
+}
+
+test "pending preview wraps, clips, sanitizes and prefixes like Orig" {
+    const plain = try pendingPreview(testing.allocator, &.{}, "partial wor", false, false, false, 40, 5);
+    defer freeLines(testing.allocator, plain);
+    try testing.expectEqual(@as(usize, 1), plain.len);
+    try testing.expectEqualStrings(" ● partial wor", plain[0]);
+
+    const printed = try pendingPreview(testing.allocator, &.{}, "partial", false, false, true, 40, 5);
+    defer freeLines(testing.allocator, printed);
+    try testing.expectEqual(@as(usize, 2), printed.len);
+    try testing.expectEqualStrings("", printed[0]);
+    try testing.expectEqualStrings(" ● partial", printed[1]);
+
+    // Escapes from the model are stripped before wrapping.
+    const escaped = try pendingPreview(testing.allocator, &.{}, "\x1b[31mred\x1b[0m", false, false, false, 40, 5);
+    defer freeLines(testing.allocator, escaped);
+    try testing.expectEqualStrings(" ● red", escaped[0]);
+    try testing.expect(std.mem.indexOfScalar(u8, escaped[0], 0x1b) == null);
+
+    // Block lines wrap by cells with continuation indentation; CJK counts double.
+    const block = [_][]const u8{ "hello brave new world", "汉字汉字汉字" };
+    const wrapped = try pendingPreview(testing.allocator, &block, "", false, false, false, 20, 10);
+    defer freeLines(testing.allocator, wrapped);
+    // cells = 19, content = 16: "hello brave new" + "world" (continuation), CJK line wraps at 8 chars.
+    try testing.expect(wrapped.len >= 3);
+    try testing.expectEqualStrings(" ● hello brave new", wrapped[0]);
+    try testing.expectEqualStrings("   world", wrapped[1]);
+    for (wrapped) |line| try testing.expect(displayWidth(line) <= 19);
+
+    // Once a reply block was committed, the preview is indented as a continuation.
+    const cont = try pendingPreview(testing.allocator, &.{}, "again", false, true, false, 40, 5);
+    defer freeLines(testing.allocator, cont);
+    try testing.expectEqualStrings("   again", cont[0]);
+
+    // Clipped to the last rows; zero rows shows nothing.
+    const many = [_][]const u8{ "one", "two", "three", "four" };
+    const clipped = try pendingPreview(testing.allocator, &many, "", false, false, false, 40, 2);
+    defer freeLines(testing.allocator, clipped);
+    try testing.expectEqual(@as(usize, 2), clipped.len);
+    try testing.expectEqualStrings("   three", clipped[0]);
+    try testing.expectEqualStrings("   four", clipped[1]);
+    const none = try pendingPreview(testing.allocator, &many, "", false, false, false, 40, 0);
+    defer freeLines(testing.allocator, none);
+    try testing.expectEqual(@as(usize, 0), none.len);
+
+    const truncated = try pendingPreview(testing.allocator, &.{}, "partial", true, false, false, 40, 5);
+    defer freeLines(testing.allocator, truncated);
+    try testing.expectEqualStrings(" ● partial …", truncated[0]);
 }

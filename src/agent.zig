@@ -174,7 +174,7 @@ pub const Agent = struct {
     retry_waited: f64 = 0,
     hooks_obj: ?hooks.SessionHooks = null,
     log_to_stderr: bool = true,
-    login_hint: []const u8 = "`tokencode login`",
+    login_hint: []const u8 = "`zhand login`",
     user: []const u8 = "",
     provider: providers.Kind = .responses,
     mcp_cache: []tools_mod.McpTool = &.{},
@@ -498,7 +498,7 @@ pub const Agent = struct {
             raw = fsutil.readFileNoLimit(self.io, self.a, p);
         }
         const text = raw orelse return;
-        const parsed = JS.parse(self.a, text) catch |e| {
+        var parsed = JS.parse(self.a, text) catch |e| {
             self.notes.append(self.a, std.fmt.allocPrint(self.a, "[harness] config.json is not valid JSON ({s}); the previous settings stay in effect.", .{@errorName(e)}) catch return) catch {};
             return;
         };
@@ -516,6 +516,7 @@ pub const Agent = struct {
                 return;
             }
         }
+        providers.canonicalizeConfig(self.a, &parsed) catch return;
         self.cfg = config.Config.fromJson(self.a, parsed) catch return;
     }
 
@@ -749,16 +750,25 @@ pub const Agent = struct {
         return true;
     }
 
+    fn effectiveAuth(self: *Agent) []const u8 {
+        const configured = self.cfg.textOr(self.a, "auth", "auto") catch "auto";
+        return providers.effectiveAuth(&self.cfg, configured);
+    }
+
+    fn effectiveKeyEnv(self: *Agent) []const u8 {
+        return self.cfg.text("api_key_env") orelse providers.defaultApiKeyEnv(&self.cfg);
+    }
+
     fn planSigns(self: *Agent) bool {
         if (self.provider != .responses) return false;
-        const mode = self.cfg.textOr(self.a, "auth", "auto") catch return false;
+        const mode = self.effectiveAuth();
         if (!std.mem.eql(u8, mode, "auto")) return std.mem.eql(u8, mode, "chatgpt");
         if (auth.sessionKeyOverride() != null) return false;
         const default = providers.Kind.responses;
-        const base = std.mem.trimEnd(u8, self.cfg.textOr(self.a, "api_base", default.apiBase()) catch return false, "/");
+        const base = std.mem.trimEnd(u8, self.cfg.textOr(self.a, "api_base", providers.defaultApiBase(&self.cfg)) catch return false, "/");
         if (!std.mem.eql(u8, base, default.apiBase())) return false;
         if (self.cfg.text("api_key_env")) |env_name| {
-            if (!std.mem.eql(u8, env_name, default.apiKeyEnv()) and auth.apiKey(self.io, self.a, env_name) != null) return false;
+            if (!std.mem.eql(u8, env_name, providers.defaultApiKeyEnv(&self.cfg)) and auth.apiKey(self.io, self.a, env_name) != null) return false;
         }
         return auth.Store.hasLogin(self.io, self.a);
     }
@@ -776,9 +786,9 @@ pub const Agent = struct {
                 .err => |e| return .{ .err = e },
             }
         }
-        const mode = self.cfg.textOr(self.a, "auth", "auto") catch "auto";
+        const mode = self.effectiveAuth();
         if (std.mem.eql(u8, mode, "auto") or std.mem.eql(u8, mode, "api_key")) {
-            const env_name = self.cfg.text("api_key_env") orelse self.provider.apiKeyEnv();
+            const env_name = self.effectiveKeyEnv();
             if (auth.sessionKey(self.io, self.a, env_name)) |key| {
                 return .{ .ok = .{ .token = key, .kind = "api_key" } };
             }
@@ -952,7 +962,7 @@ pub const Agent = struct {
     }
 
     fn apiBase(self: *Agent) []const u8 {
-        return self.cfg.textOr(self.a, "api_base", "") catch "";
+        return self.cfg.textOr(self.a, "api_base", providers.defaultApiBase(&self.cfg)) catch "";
     }
 
     const RequestOutcome = union(enum) { ok: J, err: providers.SendError, stop: Stop };
@@ -1162,7 +1172,7 @@ pub const Agent = struct {
     }
 
     pub fn failureText(self: *Agent, err: failures.ModelError) []const u8 {
-        const env_name = self.cfg.text("api_key_env") orelse self.provider.apiKeyEnv();
+        const env_name = self.effectiveKeyEnv();
         const chatgpt = std.mem.eql(u8, JS.string(self.meta, "auth") orelse "", "chatgpt");
         return failures.failureText(self.a, err, self.apiBase(), self.cfg.model(), chatgpt, env_name, self.login_hint) catch "model call failed";
     }
@@ -1486,7 +1496,7 @@ pub const Agent = struct {
             }
             spawn_argv = sandbox.wrapArgv(self.io, self.a, sb_profile, &base_argv) catch {
                 out_file.close(self.io);
-                return .{ .ok = "bash: could not prepare the sandbox wrapper (install tokencode on PATH or set TOKENCODE_SANDBOX_HELPER); the command was not run" };
+                return .{ .ok = "bash: could not prepare the sandbox wrapper (install zhand on PATH or set ZHAND_SANDBOX_HELPER); the command was not run" };
             };
         }
         var child = std.process.spawn(self.io, .{
@@ -1588,9 +1598,9 @@ pub const Agent = struct {
     pub fn start(self: *Agent) StartResult {
         const resumed = self.loadState();
         self.loadConfig();
-        self.provider = providers.Kind.of(&self.cfg) catch return .{ .err = std.fmt.allocPrint(self.a, "unknown provider '{s}'; choose one of openai-responses, anthropic, openai-chat", .{self.cfg.textOr(self.a, "provider", "") catch ""}) catch "unknown provider" };
+        self.provider = providers.Kind.of(&self.cfg) catch return .{ .err = std.fmt.allocPrint(self.a, "unknown provider '{s}'; choose one of {s}", .{ self.cfg.textOr(self.a, "provider", "") catch "", providers.CHOICES_HELP }) catch "unknown provider" };
         self.loadPrompt();
-        JS.putStr(self.a, &self.meta, "src_hash", std.fmt.allocPrint(self.a, "tokencode-{s}", .{VERSION}) catch "tokencode") catch {};
+        JS.putStr(self.a, &self.meta, "src_hash", std.fmt.allocPrint(self.a, "zhand-{s}", .{VERSION}) catch "zhand") catch {};
         if (resumed) _ = self.repairToolPairs();
         return .{ .ok = resumed };
     }
@@ -2395,8 +2405,8 @@ test "parallel_read batches pure reads with bounded concurrency, ordered commit 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const root = "/tmp/tokencode-agent-parallel-root";
-    const home = "/tmp/tokencode-agent-parallel-home";
+    const root = "/tmp/zhand-agent-parallel-root";
+    const home = "/tmp/zhand-agent-parallel-home";
     fsutil.removeTree(io, root);
     fsutil.removeTree(io, home);
     fsutil.makePath(io, root);
@@ -2520,8 +2530,8 @@ test "agent rewindLastUser drops the last person turn, skips tool_result user it
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const home = "/tmp/tokencode-agent-rewind-home";
-    const root = "/tmp/tokencode-agent-rewind-session";
+    const home = "/tmp/zhand-agent-rewind-home";
+    const root = "/tmp/zhand-agent-rewind-session";
     const old_home = env.test_home_override;
     env.test_home_override = home;
     defer env.test_home_override = old_home;

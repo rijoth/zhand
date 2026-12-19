@@ -29,7 +29,7 @@ const io = std.testing.io;
 
 fn tmpPath(a: std.mem.Allocator, name: []const u8) ![]u8 {
     const rnd = core.randomHex(io, a, 6) catch "000000";
-    return std.fmt.allocPrint(a, "/tmp/tokencode-test-{s}-{s}", .{ name, rnd });
+    return std.fmt.allocPrint(a, "/tmp/zhand-test-{s}-{s}", .{ name, rnd });
 }
 
 test "json python-compatible formatting" {
@@ -508,6 +508,220 @@ test "connections identity and labels" {
         .ok => |l| l,
         .err => "?",
     });
+}
+
+test "provider presets cover all original services and resolve named defaults" {
+    const Expected = struct { name: []const u8, label: []const u8, provider: []const u8, env: []const u8, base: []const u8, model: []const u8 };
+    const expected = [_]Expected{
+        .{ .name = "openai", .label = "OpenAI", .provider = "openai-responses", .env = "OPENAI_API_KEY", .base = "", .model = "" },
+        .{ .name = "anthropic", .label = "Anthropic", .provider = "anthropic", .env = "ANTHROPIC_API_KEY", .base = "", .model = "" },
+        .{ .name = "openrouter", .label = "OpenRouter", .provider = "openai-chat", .env = "OPENROUTER_API_KEY", .base = "https://openrouter.ai/api/v1", .model = "anthropic/claude-opus-5.5" },
+        .{ .name = "gemini", .label = "Google Gemini", .provider = "openai-chat", .env = "GEMINI_API_KEY", .base = "https://generativelanguage.googleapis.com/v1beta/openai", .model = "gemini-4-neon" },
+        .{ .name = "deepseek", .label = "DeepSeek", .provider = "openai-chat", .env = "DEEPSEEK_API_KEY", .base = "https://api.deepseek.com/v1", .model = "deepseek-v4-pro" },
+        .{ .name = "kimi", .label = "Moonshot Kimi", .provider = "openai-chat", .env = "MOONSHOT_API_KEY", .base = "https://api.moonshot.ai/v1", .model = "kimi-k3.1-pro" },
+        .{ .name = "kimi-cn", .label = "Moonshot Kimi (CN)", .provider = "openai-chat", .env = "MOONSHOT_API_KEY", .base = "https://api.moonshot.cn/v1", .model = "kimi-k3.1-pro" },
+        .{ .name = "qwen", .label = "Alibaba Qwen", .provider = "openai-chat", .env = "DASHSCOPE_API_KEY", .base = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", .model = "qwen3.8-max" },
+        .{ .name = "qwen-cn", .label = "Alibaba Qwen (CN)", .provider = "openai-chat", .env = "DASHSCOPE_API_KEY", .base = "https://dashscope.aliyuncs.com/compatible-mode/v1", .model = "qwen3.8-max" },
+        .{ .name = "zai", .label = "Z.ai GLM", .provider = "openai-chat", .env = "ZAI_API_KEY", .base = "https://api.z.ai/api/paas/v4", .model = "glm-5.3" },
+        .{ .name = "zhipu", .label = "Zhipu GLM (CN)", .provider = "openai-chat", .env = "ZHIPU_API_KEY", .base = "https://open.bigmodel.cn/api/paas/v4", .model = "glm-5.3" },
+        .{ .name = "minimax", .label = "MiniMax", .provider = "openai-chat", .env = "MINIMAX_API_KEY", .base = "https://api.minimax.io/v1", .model = "MiniMax-M3" },
+        .{ .name = "minimax-cn", .label = "MiniMax (CN)", .provider = "openai-chat", .env = "MINIMAX_API_KEY", .base = "https://api.minimax.cn/v1", .model = "MiniMax-M3" },
+        .{ .name = "xai", .label = "xAI", .provider = "openai-chat", .env = "XAI_API_KEY", .base = "https://api.x.ai/v1", .model = "grok-4.7" },
+        .{ .name = "groq", .label = "Groq", .provider = "openai-chat", .env = "GROQ_API_KEY", .base = "https://api.groq.com/openai/v1", .model = "openai/gpt-oss-120b" },
+        .{ .name = "mistral", .label = "Mistral", .provider = "openai-chat", .env = "MISTRAL_API_KEY", .base = "https://api.mistral.ai/v1", .model = "mistral-large-4" },
+        .{ .name = "opencode", .label = "OpenCode", .provider = "openai-chat", .env = "OPENCODE_API_KEY", .base = "https://opencode.ai/inference/openai/v1", .model = "deepseek-v4-pro" },
+        .{ .name = "opencode-go", .label = "OpenCode Go", .provider = "openai-chat", .env = "OPENCODE_API_KEY", .base = "https://opencode.ai/zen/go/v1", .model = "deepseek-v4.1-flash" },
+    };
+    try std.testing.expectEqual(expected.len, connections.SERVICES.len);
+    for (expected, 0..) |e, i| {
+        const got = connections.SERVICES[i];
+        try std.testing.expectEqualStrings(e.name, got.name);
+        try std.testing.expectEqualStrings(e.label, got.label);
+        try std.testing.expectEqualStrings(e.provider, got.provider);
+        try std.testing.expectEqualStrings(e.env, got.api_key_env);
+        try std.testing.expectEqualStrings(e.base, got.api_base);
+        try std.testing.expectEqualStrings(e.model, got.model);
+        const p = providers.preset(e.name).?;
+        try std.testing.expectEqualStrings(e.provider, p.kind.name());
+        try std.testing.expectEqualStrings(e.env, p.api_key_env);
+        try std.testing.expectEqualStrings(e.base, p.api_base);
+        try std.testing.expectEqualStrings(e.model, p.model);
+        try std.testing.expect(p.service);
+        _ = try providers.Kind.parse(e.name);
+    }
+    try std.testing.expectEqual(providers.Kind.responses, try providers.Kind.parse("openai-responses"));
+    try std.testing.expectEqual(providers.Kind.responses, try providers.Kind.parse("openai"));
+    try std.testing.expectEqual(providers.Kind.responses, try providers.Kind.parse("chatgpt"));
+    try std.testing.expectEqual(providers.Kind.anthropic, try providers.Kind.parse("anthropic"));
+    try std.testing.expectEqual(providers.Kind.chat, try providers.Kind.parse("openai-chat"));
+    try std.testing.expectEqual(providers.Kind.chat, try providers.Kind.parse("gemini"));
+    try std.testing.expectEqual(providers.Kind.chat, try providers.Kind.parse("ollama"));
+    try std.testing.expectEqual(providers.Kind.chat, try providers.Kind.parse("opencode"));
+    try std.testing.expectEqual(providers.Kind.chat, try providers.Kind.parse("opencode-go"));
+    try std.testing.expectEqual(providers.Kind.chat, try providers.Kind.parse("custom"));
+    try std.testing.expectError(error.UnknownProvider, providers.Kind.parse("not-a-provider"));
+    // Local/custom presets from the original workbench and Chat module note.
+    const ollama = providers.preset("ollama").?;
+    try std.testing.expectEqual(providers.Kind.chat, ollama.kind);
+    try std.testing.expectEqualStrings("http://localhost:11434/v1", ollama.api_base);
+    try std.testing.expectEqualStrings("none", ollama.auth);
+    try std.testing.expectEqualStrings("http://localhost:1234/v1", providers.preset("lmstudio").?.api_base);
+    try std.testing.expectEqualStrings("http://localhost:8000/v1", providers.preset("vllm").?.api_base);
+    try std.testing.expectEqualStrings("chatgpt", providers.preset("chatgpt").?.auth);
+    try std.testing.expectEqualStrings("api_key", providers.preset("custom").?.auth);
+    try std.testing.expectEqualStrings("https://opencode.ai/inference/openai/v1", providers.preset("opencode").?.api_base);
+    try std.testing.expectEqualStrings("https://opencode.ai/zen/go/v1", providers.preset("opencode-go").?.api_base);
+    try std.testing.expectEqualStrings("OPENCODE_API_KEY", providers.preset("opencode").?.api_key_env);
+    try std.testing.expectEqualStrings("OPENCODE_API_KEY", providers.preset("opencode-go").?.api_key_env);
+    try std.testing.expect(providers.hasDefaultModel("opencode"));
+    try std.testing.expect(providers.hasDefaultModel("opencode-go"));
+    try std.testing.expect(!providers.hasDefaultModel("openai-chat"));
+    try std.testing.expect(!providers.hasDefaultModel("ollama"));
+    try std.testing.expect(!providers.hasDefaultModel("custom"));
+    try std.testing.expect(providers.hasDefaultModel("gemini"));
+    try std.testing.expect(providers.hasDefaultModel("openai"));
+    try std.testing.expect(providers.hasDefaultModel("anthropic"));
+}
+
+test "named provider canonicalization and config resolution" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var gem = try JS.parse(a, "{\"provider\":\"gemini\"}");
+    try providers.canonicalizeConfig(a, &gem);
+    try std.testing.expectEqualStrings("openai-chat", JS.string(gem, "provider").?);
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/openai", JS.string(gem, "api_base").?);
+    try std.testing.expectEqualStrings("GEMINI_API_KEY", JS.string(gem, "api_key_env").?);
+    try std.testing.expectEqualStrings("gemini-4-neon", JS.string(gem, "model").?);
+    const gem_cfg = try config.Config.fromJson(a, gem);
+    try std.testing.expectEqual(providers.Kind.chat, try providers.Kind.of(&gem_cfg));
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/openai", gem_cfg.text("api_base").?);
+    try std.testing.expectEqualStrings("GEMINI_API_KEY", gem_cfg.text("api_key_env").?);
+    try std.testing.expectEqualStrings("gemini-4-neon", gem_cfg.model());
+
+    var explicit = try JS.parse(a, "{\"provider\":\"deepseek\",\"api_base\":\"http://127.0.0.1:9/v1\",\"model\":\"mine\",\"api_key_env\":\"MY_KEY\",\"auth\":\"none\"}");
+    try providers.canonicalizeConfig(a, &explicit);
+    try std.testing.expectEqualStrings("openai-chat", JS.string(explicit, "provider").?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9/v1", JS.string(explicit, "api_base").?);
+    try std.testing.expectEqualStrings("mine", JS.string(explicit, "model").?);
+    try std.testing.expectEqualStrings("MY_KEY", JS.string(explicit, "api_key_env").?);
+    try std.testing.expectEqualStrings("none", JS.string(explicit, "auth").?);
+
+    var cg = try JS.parse(a, "{\"provider\":\"chatgpt\"}");
+    try providers.canonicalizeConfig(a, &cg);
+    try std.testing.expectEqualStrings("openai-responses", JS.string(cg, "provider").?);
+    try std.testing.expectEqualStrings("chatgpt", JS.string(cg, "auth").?);
+    try std.testing.expectEqualStrings("OPENAI_API_KEY", JS.string(cg, "api_key_env").?);
+    try std.testing.expectEqualStrings("https://api.openai.com/v1", JS.string(cg, "api_base").?);
+
+    var ol = try JS.parse(a, "{\"provider\":\"ollama\"}");
+    try providers.canonicalizeConfig(a, &ol);
+    try std.testing.expectEqualStrings("openai-chat", JS.string(ol, "provider").?);
+    try std.testing.expectEqualStrings("http://localhost:11434/v1", JS.string(ol, "api_base").?);
+    try std.testing.expectEqualStrings("none", JS.string(ol, "auth").?);
+
+    // Config.fromJson resolves a named provider directly too.
+    const bare_gem = try config.Config.fromJson(a, try JS.parse(a, "{\"provider\":\"gemini\"}"));
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/openai", bare_gem.text("api_base").?);
+    try std.testing.expectEqualStrings("GEMINI_API_KEY", bare_gem.text("api_key_env").?);
+    try std.testing.expectEqualStrings("gemini-4-neon", bare_gem.model());
+
+    // Alias and canonical login-style configs describe the same connection identity/label.
+    const alias_cfg = try JS.parse(a, "{\"provider\":\"gemini\",\"api_base\":\"https://generativelanguage.googleapis.com/v1beta/openai\",\"api_key_env\":\"GEMINI_API_KEY\"}");
+    const login_cfg = try JS.parse(a, "{\"provider\":\"openai-chat\",\"api_base\":\"https://generativelanguage.googleapis.com/v1beta/openai\",\"api_key_env\":\"GEMINI_API_KEY\"}");
+    try std.testing.expect(connections.sameIdentity(a, alias_cfg, login_cfg));
+    const lbl = try connections.label(a, alias_cfg);
+    try std.testing.expectEqualStrings("Google Gemini", switch (lbl) {
+        .ok => |x| x,
+        .err => "?",
+    });
+}
+
+test "connections setDefaultProvider accepts a named provider preset" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmpPath(a, "namedconn");
+    defer fsutil.removeTree(io, home);
+    fsutil.makePath(io, home);
+    env.test_home_override = home;
+    defer env.test_home_override = null;
+    switch (try connections.setDefaultProvider(io, a, "gemini", JS.obj())) {
+        .ok => {},
+        .err => |m| {
+            std.debug.print("setDefaultProvider failed: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    }
+    const st = settings.loadSettings(io, a);
+    try std.testing.expectEqualStrings("openai-chat", JS.string(st, "provider").?);
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/openai", JS.string(st, "api_base").?);
+    try std.testing.expectEqualStrings("GEMINI_API_KEY", JS.string(st, "api_key_env").?);
+    try std.testing.expectEqualStrings("gemini-4-neon", JS.string(st, "model").?);
+    const active = JS.string(st, "active_connection").?;
+    const profile = JS.getPath(st, &.{ "connections", active, "name" }).?;
+    try std.testing.expectEqualStrings("Google Gemini", profile.string);
+}
+
+test "settings materializes named providers and honors settings and overrides" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmpPath(a, "namedcfg");
+    defer fsutil.removeTree(io, home);
+    fsutil.makePath(io, home);
+    env.test_home_override = home;
+    defer env.test_home_override = null;
+
+    // No settings: gemini preset materializes protocol, endpoint, env and model.
+    const gem = switch (try settings.newConfig(io, a, "/tmp", false, try JS.parse(a, "{\"provider\":\"gemini\"}"))) {
+        .ok => |v| v,
+        .err => return error.UnexpectedError,
+    };
+    try std.testing.expectEqualStrings("openai-chat", JS.string(gem, "provider").?);
+    try std.testing.expectEqualStrings("https://generativelanguage.googleapis.com/v1beta/openai", JS.string(gem, "api_base").?);
+    try std.testing.expectEqualStrings("GEMINI_API_KEY", JS.string(gem, "api_key_env").?);
+    try std.testing.expectEqualStrings("gemini-4-neon", JS.string(gem, "model").?);
+
+    // Sampled local preset writes its endpoint and auth none.
+    const ol = switch (try settings.newConfig(io, a, "/tmp", false, try JS.parse(a, "{\"provider\":\"ollama\",\"model\":\"llama3\"}"))) {
+        .ok => |v| v,
+        .err => return error.UnexpectedError,
+    };
+    try std.testing.expectEqualStrings("openai-chat", JS.string(ol, "provider").?);
+    try std.testing.expectEqualStrings("http://localhost:11434/v1", JS.string(ol, "api_base").?);
+    try std.testing.expectEqualStrings("none", JS.string(ol, "auth").?);
+    try std.testing.expectEqualStrings("llama3", JS.string(ol, "model").?);
+
+    // Settings for one named service are copied only when it is the same provider.
+    try fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), "{\"provider\":\"deepseek\",\"api_base\":\"http://127.0.0.1:8/v1\",\"api_key_env\":\"MY_DS\",\"model\":\"ds-custom\",\"reasoning_effort\":\"low\"}", null);
+    const ds = switch (try settings.newConfig(io, a, "/tmp", false, JS.obj())) {
+        .ok => |v| v,
+        .err => return error.UnexpectedError,
+    };
+    try std.testing.expectEqualStrings("openai-chat", JS.string(ds, "provider").?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:8/v1", JS.string(ds, "api_base").?);
+    try std.testing.expectEqualStrings("MY_DS", JS.string(ds, "api_key_env").?);
+    try std.testing.expectEqualStrings("ds-custom", JS.string(ds, "model").?);
+    try std.testing.expectEqualStrings("low", JS.string(ds, "reasoning_effort").?);
+
+    const other = switch (try settings.newConfig(io, a, "/tmp", false, try JS.parse(a, "{\"provider\":\"openrouter\"}"))) {
+        .ok => |v| v,
+        .err => return error.UnexpectedError,
+    };
+    try std.testing.expectEqualStrings("https://openrouter.ai/api/v1", JS.string(other, "api_base").?);
+    try std.testing.expectEqualStrings("OPENROUTER_API_KEY", JS.string(other, "api_key_env").?);
+    try std.testing.expectEqualStrings("anthropic/claude-opus-5.5", JS.string(other, "model").?);
+
+    // Explicit CLI overrides win over preset defaults.
+    const over = switch (try settings.newConfig(io, a, "/tmp", false, try JS.parse(a, "{\"provider\":\"gemini\",\"api_base\":\"http://127.0.0.1:7/v1\",\"api_key_env\":\"MY_GEMINI\",\"model\":\"custom-model\"}"))) {
+        .ok => |v| v,
+        .err => return error.UnexpectedError,
+    };
+    try std.testing.expectEqualStrings("http://127.0.0.1:7/v1", JS.string(over, "api_base").?);
+    try std.testing.expectEqualStrings("MY_GEMINI", JS.string(over, "api_key_env").?);
+    try std.testing.expectEqualStrings("custom-model", JS.string(over, "model").?);
 }
 
 test "mcp context note lists usable servers" {

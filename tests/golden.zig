@@ -2,7 +2,7 @@
 //! must match the golden output generated from the reference fixtures.
 const std = @import("std");
 const Io = std.Io;
-const tk = @import("tokencode");
+const tk = @import("zhand");
 const exe_path = @import("build_options").exe_path;
 const source_root = @import("build_options").source_root;
 
@@ -77,8 +77,8 @@ test "all legacy Markdown exports and stats reports match reference goldens" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-golden-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-golden-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-golden-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-golden-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
@@ -136,8 +136,8 @@ test "HTML export uses zero defaults and escapes active Markdown content" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-golden-html-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-golden-html-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-golden-html-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-golden-html-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
@@ -160,8 +160,8 @@ test "legacy Codex and Claude Code stats shapes match the reference layout" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-stats-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-stats-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-stats-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-stats-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);

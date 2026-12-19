@@ -1,4 +1,4 @@
-//! TokenCode (zHand): a small terminal coding agent with one tool (bash) and one editable transcript.
+//! zhand: a small terminal coding agent with one tool (bash) and one editable transcript.
 
 pub const json = @import("json.zig");
 pub const env = @import("env.zig");

@@ -1,4 +1,4 @@
-//! The command line: `tokencode [options] -p TASK` runs the agent headless, `tokencode` alone the interactive
+//! The command line: `zhand [options] -p TASK` runs the agent headless, `zhand` alone the interactive
 //! session; the first word picks a subcommand.
 
 const std = @import("std");
@@ -23,8 +23,8 @@ const sandbox = @import("sandbox.zig");
 pub const VERSION = agent_mod.VERSION;
 const EFFORTS = [_][]const u8{ "low", "medium", "high", "xhigh", "max" };
 pub const USAGE =
-    \\usage: tokencode [MESSAGE | -p TASK] [--json] [-c | --resume [SESSION]] [--fork] [--model MODEL] [--effort LEVEL]
-    \\                 [--provider {openai-responses,anthropic,openai-chat}] [--api-base URL] [--api-key-env NAME]
+    \\usage: zhand [MESSAGE | -p TASK] [--json] [-c | --resume [SESSION]] [--fork] [--model MODEL] [--effort LEVEL]
+    \\                 [--provider NAME] [--api-base URL] [--api-key-env NAME]
     \\
     \\A coding agent harness: one loop, one bash tool. Sessions live in $FREEHAND_HOME (default ~/.freehand).
     \\
@@ -37,7 +37,9 @@ pub const USAGE =
     \\  --fork                 with --resume or -c: go on in a copy of the session, leaving it as it was
     \\  --model MODEL          model for this session
     \\  --effort LEVEL         reasoning effort: low, medium, high, xhigh or max
-    \\  --provider NAME        the model API: openai-responses (default), anthropic or openai-chat (needs --api-base)
+    \\  --provider NAME        the model API: openai-responses (default), anthropic, openai-chat, or a built-in
+    \\                         provider preset (openai, openrouter, gemini, deepseek, kimi, qwen, zai, zhipu,
+    \\                         minimax, xai, groq, mistral, chatgpt, ollama, lmstudio, vllm, custom)
     \\  --api-base URL         API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat
     \\  --api-key-env NAME     environment variable that holds the API key
     \\  -V, --version
@@ -109,11 +111,7 @@ fn parseRun(a: Allocator, argv: []const []const u8) !union(enum) { ok: RunArgs, 
             args.effort = v;
         } else if (std.mem.eql(u8, name, "--provider")) {
             const v = value(inline_val, argv, &i, name) catch return .{ .err = try std.fmt.allocPrint(a, "argument {s}: expected one argument", .{name}) };
-            var ok = false;
-            for (providers.NAMES) |e| if (std.mem.eql(u8, e, v)) {
-                ok = true;
-            };
-            if (!ok) return .{ .err = try std.fmt.allocPrint(a, "argument --provider: invalid choice: '{s}' (choose from openai-responses, anthropic, openai-chat)", .{v}) };
+            if (v.len == 0 or !providers.isKnown(v)) return .{ .err = try std.fmt.allocPrint(a, "argument --provider: invalid choice: '{s}' (choose from {s})", .{ v, providers.CHOICES_HELP }) };
             args.provider = v;
         } else if (std.mem.eql(u8, name, "--api-base")) {
             args.api_base = value(inline_val, argv, &i, name) catch return .{ .err = try std.fmt.allocPrint(a, "argument {s}: expected one argument", .{name}) };
@@ -450,7 +448,7 @@ pub fn runHeadlessTask(io: Io, a: Allocator, task_in: []const u8, args: RunArgs)
         if (id.len != 0) {
             found = session.find(io, a, id) catch null;
             if (found == null) {
-                writeStderr(io, std.fmt.allocPrint(a, "No single session matches '{s}' (see `tokencode sessions list --all`).\n", .{id}) catch "");
+                writeStderr(io, std.fmt.allocPrint(a, "No single session matches '{s}' (see `zhand sessions list --all`).\n", .{id}) catch "");
                 return 2;
             }
         } else if (args.cont or args.resume_id != null) {
@@ -580,7 +578,7 @@ pub fn main(io: Io, a: Allocator, argv: []const []const u8) i32 {
     if (argv.len == 0) return runInteractive(io, a, RunArgs{});
     const first = argv[0];
     if (std.mem.eql(u8, first, "-V") or std.mem.eql(u8, first, "--version")) {
-        writeStdout(io, std.fmt.allocPrint(a, "tokencode {s}", .{VERSION}) catch VERSION);
+        writeStdout(io, std.fmt.allocPrint(a, "zhand {s}", .{VERSION}) catch VERSION);
         return 0;
     }
     if (std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "--help")) {
@@ -590,7 +588,7 @@ pub fn main(io: Io, a: Allocator, argv: []const []const u8) i32 {
     if (std.mem.eql(u8, first, "runtime")) {
         for (argv[1..]) |arg| {
             if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
-                writeStdout(io, "usage: tokencode runtime   (runs the session in $FREEHAND_SESSION, default /freehand)");
+                writeStdout(io, "usage: zhand runtime   (runs the session in $FREEHAND_SESSION, default /freehand)");
                 return 0;
             }
         }
@@ -615,16 +613,53 @@ pub fn main(io: Io, a: Allocator, argv: []const []const u8) i32 {
     const args = switch (parsed) {
         .ok => |x| x,
         .err => |m| {
-            writeStderr(io, std.fmt.allocPrint(a, "{s}\ntokencode: error: {s}\n", .{ USAGE, m }) catch "");
+            writeStderr(io, std.fmt.allocPrint(a, "{s}\nzhand: error: {s}\n", .{ USAGE, m }) catch "");
             return 2;
         },
     };
-    if (args.provider != null and std.mem.eql(u8, args.provider.?, "openai-chat") and (args.api_base == null or args.model == null)) {
-        writeStderr(io, "--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).\n");
-        return 2;
+    if (args.provider) |provider_name| {
+        if (providers.preset(provider_name)) |pr| {
+            if (std.mem.eql(u8, provider_name, providers.Kind.chat.name())) {
+                if (args.api_base == null or args.model == null) {
+                    writeStderr(io, "--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 --model <model id> --api-key-env OPENROUTER_API_KEY).\n");
+                    return 2;
+                }
+            } else {
+                var has_base = (args.api_base != null and args.api_base.?.len != 0) or pr.api_base.len != 0 or pr.kind.apiBase().len != 0;
+                var has_model = (args.model != null and args.model.?.len != 0) or providers.hasDefaultModel(provider_name);
+                if (!has_base or !has_model) {
+                    const cur = settings.loadSettings(io, a);
+                    const sp = JS.string(cur, "provider") orelse "";
+                    if (std.mem.eql(u8, providers.identityName(sp), providers.identityName(provider_name))) {
+                        if (!has_base) {
+                            if (JS.string(cur, "api_base")) |b| if (b.len != 0) {
+                                has_base = true;
+                            };
+                        }
+                        if (!has_model) {
+                            if (JS.string(cur, "model")) |m| if (m.len != 0) {
+                                has_model = true;
+                            };
+                        }
+                    }
+                }
+                if (!has_base and !has_model) {
+                    writeStderr(io, std.fmt.allocPrint(a, "--provider {s} needs --api-base and --model (this provider has no built-in endpoint or model).\n", .{provider_name}) catch "");
+                    return 2;
+                }
+                if (!has_base) {
+                    writeStderr(io, std.fmt.allocPrint(a, "--provider {s} needs --api-base (for example --api-base https://openrouter.ai/api/v1).\n", .{provider_name}) catch "");
+                    return 2;
+                }
+                if (!has_model) {
+                    writeStderr(io, std.fmt.allocPrint(a, "--provider {s} needs --model (for example --model <model id>).\n", .{provider_name}) catch "");
+                    return 2;
+                }
+            }
+        }
     }
     if (args.task != null and args.first != null) {
-        writeStderr(io, std.fmt.allocPrint(a, "{s}\ntokencode: error: give the task once: after -p, or without -p\n", .{USAGE}) catch "");
+        writeStderr(io, std.fmt.allocPrint(a, "{s}\nzhand: error: give the task once: after -p, or without -p\n", .{USAGE}) catch "");
         return 2;
     }
     if (args.task) |task| return runHeadlessTask(io, a, task, args);

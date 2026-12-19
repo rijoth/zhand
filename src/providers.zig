@@ -1,4 +1,5 @@
-//! Model providers: how the transcript is sent to an API and how the reply is added back to it.
+//! Model providers: how the transcript is sent to an API and how the reply is added back to it, plus the named
+//! provider/service preset registry (the original services table, workbench local/custom presets and protocol kinds).
 
 const std = @import("std");
 const Io = std.Io;
@@ -23,9 +24,8 @@ pub const Kind = enum {
 
     pub fn parse(s: ?[]const u8) !Kind {
         const n = s orelse "";
-        if (n.len == 0 or std.mem.eql(u8, n, "openai-responses")) return .responses;
-        if (std.mem.eql(u8, n, "anthropic")) return .anthropic;
-        if (std.mem.eql(u8, n, "openai-chat")) return .chat;
+        if (n.len == 0) return .responses;
+        if (preset(n)) |p| return p.kind;
         return error.UnknownProvider;
     }
 
@@ -71,6 +71,176 @@ pub const Kind = enum {
 };
 
 pub const NAMES = [_][]const u8{ "openai-responses", "anthropic", "openai-chat" };
+
+/// A named API provider/service preset: the wire protocol it speaks plus its default endpoint, key variable,
+/// model and auth mode. Explicit config fields override these defaults.
+pub const Preset = struct {
+    name: []const u8,
+    label: []const u8,
+    kind: Kind,
+    api_base: []const u8 = "",
+    api_key_env: []const u8 = "",
+    model: []const u8 = "",
+    auth: []const u8 = "auto",
+    /// Included in `connections.SERVICES` (login/logout service choices, in original order).
+    service: bool = false,
+};
+
+/// Protocol kinds first, then the services from the original `services_table.rs` in login order, then the
+/// local/custom presets from the original workbench plus the Chat Completions endpoints it names.
+pub const PRESETS = [_]Preset{
+    .{ .name = "openai-responses", .label = "OpenAI Responses", .kind = .responses },
+    .{ .name = "openai-chat", .label = "OpenAI-compatible Chat", .kind = .chat },
+    .{ .name = "openai", .label = "OpenAI", .kind = .responses, .api_key_env = "OPENAI_API_KEY", .service = true },
+    .{ .name = "anthropic", .label = "Anthropic", .kind = .anthropic, .api_key_env = "ANTHROPIC_API_KEY", .service = true },
+    .{ .name = "openrouter", .label = "OpenRouter", .kind = .chat, .api_key_env = "OPENROUTER_API_KEY", .api_base = "https://openrouter.ai/api/v1", .model = "anthropic/claude-opus-5.5", .service = true },
+    .{ .name = "gemini", .label = "Google Gemini", .kind = .chat, .api_key_env = "GEMINI_API_KEY", .api_base = "https://generativelanguage.googleapis.com/v1beta/openai", .model = "gemini-4-neon", .service = true },
+    .{ .name = "deepseek", .label = "DeepSeek", .kind = .chat, .api_key_env = "DEEPSEEK_API_KEY", .api_base = "https://api.deepseek.com/v1", .model = "deepseek-v4-pro", .service = true },
+    .{ .name = "kimi", .label = "Moonshot Kimi", .kind = .chat, .api_key_env = "MOONSHOT_API_KEY", .api_base = "https://api.moonshot.ai/v1", .model = "kimi-k3.1-pro", .service = true },
+    .{ .name = "kimi-cn", .label = "Moonshot Kimi (CN)", .kind = .chat, .api_key_env = "MOONSHOT_API_KEY", .api_base = "https://api.moonshot.cn/v1", .model = "kimi-k3.1-pro", .service = true },
+    .{ .name = "qwen", .label = "Alibaba Qwen", .kind = .chat, .api_key_env = "DASHSCOPE_API_KEY", .api_base = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", .model = "qwen3.8-max", .service = true },
+    .{ .name = "qwen-cn", .label = "Alibaba Qwen (CN)", .kind = .chat, .api_key_env = "DASHSCOPE_API_KEY", .api_base = "https://dashscope.aliyuncs.com/compatible-mode/v1", .model = "qwen3.8-max", .service = true },
+    .{ .name = "zai", .label = "Z.ai GLM", .kind = .chat, .api_key_env = "ZAI_API_KEY", .api_base = "https://api.z.ai/api/paas/v4", .model = "glm-5.3", .service = true },
+    .{ .name = "zhipu", .label = "Zhipu GLM (CN)", .kind = .chat, .api_key_env = "ZHIPU_API_KEY", .api_base = "https://open.bigmodel.cn/api/paas/v4", .model = "glm-5.3", .service = true },
+    .{ .name = "minimax", .label = "MiniMax", .kind = .chat, .api_key_env = "MINIMAX_API_KEY", .api_base = "https://api.minimax.io/v1", .model = "MiniMax-M3", .service = true },
+    .{ .name = "minimax-cn", .label = "MiniMax (CN)", .kind = .chat, .api_key_env = "MINIMAX_API_KEY", .api_base = "https://api.minimax.cn/v1", .model = "MiniMax-M3", .service = true },
+    .{ .name = "xai", .label = "xAI", .kind = .chat, .api_key_env = "XAI_API_KEY", .api_base = "https://api.x.ai/v1", .model = "grok-4.7", .service = true },
+    .{ .name = "groq", .label = "Groq", .kind = .chat, .api_key_env = "GROQ_API_KEY", .api_base = "https://api.groq.com/openai/v1", .model = "openai/gpt-oss-120b", .service = true },
+    .{ .name = "mistral", .label = "Mistral", .kind = .chat, .api_key_env = "MISTRAL_API_KEY", .api_base = "https://api.mistral.ai/v1", .model = "mistral-large-4", .service = true },
+    .{ .name = "opencode", .label = "OpenCode", .kind = .chat, .api_key_env = "OPENCODE_API_KEY", .api_base = "https://opencode.ai/inference/openai/v1", .model = "deepseek-v4-pro", .service = true },
+    .{ .name = "opencode-go", .label = "OpenCode Go", .kind = .chat, .api_key_env = "OPENCODE_API_KEY", .api_base = "https://opencode.ai/zen/go/v1", .model = "deepseek-v4.1-flash", .service = true },
+    .{ .name = "chatgpt", .label = "ChatGPT sign-in", .kind = .responses, .auth = "chatgpt" },
+    .{ .name = "ollama", .label = "Ollama (local)", .kind = .chat, .api_base = "http://localhost:11434/v1", .auth = "none" },
+    .{ .name = "lmstudio", .label = "LM Studio (local)", .kind = .chat, .api_base = "http://localhost:1234/v1", .auth = "none" },
+    .{ .name = "vllm", .label = "vLLM (local)", .kind = .chat, .api_base = "http://localhost:8000/v1", .auth = "none" },
+    .{ .name = "custom", .label = "Custom compatible service", .kind = .chat, .auth = "api_key" },
+};
+
+pub const PRESET_NAMES: [PRESETS.len][]const u8 = blk: {
+    var out: [PRESETS.len][]const u8 = undefined;
+    for (PRESETS, 0..) |p, i| out[i] = p.name;
+    break :blk out;
+};
+
+/// Human-readable list for CLI help and errors.
+pub const CHOICES_HELP = "openai-responses, anthropic, openai-chat, openai, openrouter, gemini, deepseek, kimi, kimi-cn, qwen, qwen-cn, zai, zhipu, minimax, minimax-cn, xai, groq, mistral, opencode, opencode-go, chatgpt, ollama, lmstudio, vllm, custom";
+
+/// Look up a provider name; the empty name means the default `openai-responses`.
+pub fn preset(name: []const u8) ?Preset {
+    const wanted = if (name.len == 0) "openai-responses" else name;
+    for (PRESETS) |p| if (std.mem.eql(u8, p.name, wanted)) return p;
+    return null;
+}
+
+pub fn isKnown(name: []const u8) bool {
+    return name.len == 0 or preset(name) != null;
+}
+
+/// The config provider name used to decide whether two configs describe the same provider. Presets whose defaults
+/// add nothing beyond their protocol kind collapse to the canonical kind name.
+pub fn identityName(name: []const u8) []const u8 {
+    const n = if (name.len == 0) "openai-responses" else name;
+    const p = preset(n) orelse return n;
+    const canonical = p.kind.name();
+    if (!std.mem.eql(u8, p.name, canonical) and
+        (p.api_base.len != 0 or p.model.len != 0 or
+            !std.mem.eql(u8, p.auth, "auto") or
+            (p.api_key_env.len != 0 and !std.mem.eql(u8, p.api_key_env, p.kind.apiKeyEnv()))))
+        return p.name;
+    return canonical;
+}
+
+pub fn presetApiBase(name: []const u8) []const u8 {
+    if (preset(name)) |p| {
+        if (p.api_base.len != 0) return p.api_base;
+        return p.kind.apiBase();
+    }
+    const kind: Kind = Kind.parse(name) catch .responses;
+    return kind.apiBase();
+}
+
+pub fn presetApiKeyEnv(name: []const u8) []const u8 {
+    if (preset(name)) |p| {
+        if (p.api_key_env.len != 0) return p.api_key_env;
+        return p.kind.apiKeyEnv();
+    }
+    const kind: Kind = Kind.parse(name) catch .responses;
+    return kind.apiKeyEnv();
+}
+
+pub fn presetAuth(name: []const u8) []const u8 {
+    if (preset(name)) |p| return p.auth;
+    return "auto";
+}
+
+/// Whether the provider name supplies a default model on its own (`openai-responses`/`anthropic` kinds or a
+/// preset with a built-in model); local/custom Chat presets and `openai-chat` require one.
+pub fn hasDefaultModel(name: []const u8) bool {
+    if (preset(name)) |p| return p.model.len != 0 or p.kind != .chat;
+    return false;
+}
+
+pub fn configuredName(cfg: *const config.Config) []const u8 {
+    return switch (cfg.get("provider")) {
+        .string => |s| if (s.len != 0) s else "",
+        else => "",
+    };
+}
+
+pub fn presetOf(cfg: *const config.Config) ?Preset {
+    return preset(configuredName(cfg));
+}
+
+/// Default endpoint for a config when `api_base` is not set.
+pub fn defaultApiBase(cfg: *const config.Config) []const u8 {
+    if (presetOf(cfg)) |p| if (p.api_base.len != 0) return p.api_base;
+    const kind: Kind = Kind.of(cfg) catch .responses;
+    return kind.apiBase();
+}
+
+/// Default key variable for a config when `api_key_env` is not set.
+pub fn defaultApiKeyEnv(cfg: *const config.Config) []const u8 {
+    if (presetOf(cfg)) |p| if (p.api_key_env.len != 0) return p.api_key_env;
+    const kind: Kind = Kind.of(cfg) catch .responses;
+    return kind.apiKeyEnv();
+}
+
+/// Preset auth mode unless explicitly overridden (returns "auto" for ordinary providers).
+pub fn defaultAuth(cfg: *const config.Config) []const u8 {
+    if (presetOf(cfg)) |p| return p.auth;
+    return "auto";
+}
+
+/// Effective auth mode: an explicit non-`auto` value wins; otherwise a preset's auth default (chatgpt/none/...).
+pub fn effectiveAuth(cfg: *const config.Config, configured: []const u8) []const u8 {
+    if (!std.mem.eql(u8, configured, "auto")) return configured;
+    return defaultAuth(cfg);
+}
+
+/// Fill a raw config object's omitted fields from a named provider preset and canonicalize `provider` to the
+/// protocol kind. Explicit values (api_base, api_key_env, model, auth) are never overwritten.
+pub fn canonicalizeConfig(a: Allocator, raw: *J) !void {
+    if (raw.* != .object) return;
+    const name = JS.string(raw.*, "provider") orelse return;
+    if (name.len == 0) return;
+    const p = preset(name) orelse return;
+    try JS.putStr(a, raw, "provider", p.kind.name());
+    if (!JS.truthy(JS.get(raw.*, "api_base") orelse .null)) {
+        const base = if (p.api_base.len != 0) p.api_base else p.kind.apiBase();
+        if (base.len != 0) try JS.putStr(a, raw, "api_base", base);
+    }
+    if (!JS.truthy(JS.get(raw.*, "api_key_env") orelse .null)) {
+        const env_name = if (p.api_key_env.len != 0) p.api_key_env else p.kind.apiKeyEnv();
+        if (env_name.len != 0) try JS.putStr(a, raw, "api_key_env", env_name);
+    }
+    if (!JS.truthy(JS.get(raw.*, "model") orelse .null)) {
+        if (p.model.len != 0) try JS.putStr(a, raw, "model", p.model);
+    }
+    const auth_v = JS.get(raw.*, "auth") orelse .null;
+    if (!JS.truthy(auth_v) or (auth_v == .string and std.mem.eql(u8, auth_v.string, "auto"))) {
+        if (!std.mem.eql(u8, p.auth, "auto")) try JS.putStr(a, raw, "auth", p.auth);
+    }
+}
 
 pub const ToolCall = struct {
     call_id: J,

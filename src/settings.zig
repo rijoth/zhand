@@ -223,6 +223,7 @@ fn defaultModel(a: Allocator, kind: providers.Kind) J {
 }
 
 /// The config.json a session started in `cwd` now would get: the settings, the gateway's route, the overrides.
+/// Named provider presets are materialized as their canonical protocol kind plus explicit endpoint/key/model/auth.
 pub fn newConfig(io: Io, a: Allocator, cwd: []const u8, interactive: bool, overrides: J) !union(enum) { ok: J, err: []const u8 } {
     const settings = loadSettings(io, a);
     var gw = gateway(settings);
@@ -247,34 +248,40 @@ pub fn newConfig(io: Io, a: Allocator, cwd: []const u8, interactive: bool, overr
         while (it.next()) |e| try r.object.put(a, e.key_ptr.*, e.value_ptr.*);
         route = r;
     }
-    var name: []const u8 = "openai-responses";
+    var name: []const u8 = providers.Kind.responses.name();
     if (route) |r| {
-        if (JS.string(r, "provider")) |s| if (s.len != 0) {
-            name = s;
+        if (JS.string(r, "provider")) |p| if (p.len != 0) {
+            name = p;
         };
     }
     if (overrides == .object) {
-        if (JS.string(overrides, "provider")) |s| if (s.len != 0) {
-            name = s;
+        if (JS.string(overrides, "provider")) |p| if (p.len != 0) {
+            name = p;
         };
     }
-    if (std.mem.eql(u8, name, "openai-responses")) {
-        if (JS.string(settings, "provider")) |s| if (s.len != 0) {
-            name = s;
+    if (std.mem.eql(u8, name, providers.Kind.responses.name())) {
+        if (JS.string(settings, "provider")) |p| if (p.len != 0) {
+            name = p;
         };
     }
-    const kind = providers.Kind.parse(name) catch return .{ .err = try std.fmt.allocPrint(a, "unknown provider '{s}'; choose one of openai-responses, anthropic, openai-chat", .{name}) };
+    const chosen = providers.preset(name) orelse return .{ .err = try std.fmt.allocPrint(a, "unknown provider '{s}'; choose one of {s}", .{ name, providers.CHOICES_HELP }) };
+    const kind = chosen.kind;
+    const preset_base: []const u8 = if (chosen.api_base.len != 0) chosen.api_base else kind.apiBase();
+    const preset_env: []const u8 = if (chosen.api_key_env.len != 0) chosen.api_key_env else kind.apiKeyEnv();
+    const model_default: J = if (chosen.model.len != 0) JS.str(chosen.model) else defaultModel(a, kind);
+
     var cfg = JS.obj();
     try JS.putStr(a, &cfg, "provider", kind.name());
-    try JS.put(a, &cfg, "model", defaultModel(a, kind));
+    try JS.put(a, &cfg, "model", model_default);
     try JS.putStr(a, &cfg, "reasoning_effort", "high");
     try JS.putStr(a, &cfg, "workdir", cwd);
-    try JS.putStr(a, &cfg, "auth", "auto");
-    try JS.putStr(a, &cfg, "api_key_env", kind.apiKeyEnv());
+    try JS.putStr(a, &cfg, "auth", chosen.auth);
+    try JS.putStr(a, &cfg, "api_key_env", preset_env);
     try JS.putNull(a, &cfg, "retry_budget_s");
-    if (kind.apiBase().len != 0) try JS.putStr(a, &cfg, "api_base", kind.apiBase());
-    const settings_provider = JS.string(settings, "provider") orelse "openai-responses";
-    const same = route != null or std.mem.eql(u8, settings_provider, kind.name());
+    if (preset_base.len != 0) try JS.putStr(a, &cfg, "api_base", preset_base);
+
+    const settings_provider = JS.string(settings, "provider") orelse providers.Kind.responses.name();
+    const same = route != null or std.mem.eql(u8, providers.identityName(settings_provider), providers.identityName(name));
     var sit = settings.object.iterator();
     while (sit.next()) |e| {
         const k = e.key_ptr.*;
@@ -288,6 +295,11 @@ pub fn newConfig(io: Io, a: Allocator, cwd: []const u8, interactive: bool, overr
             provider_key = true;
         };
         if (same or !provider_key) try cfg.object.put(a, k, e.value_ptr.*);
+    }
+    // A preset's own auth mode (none/chatgpt/api_key) survives a generic "auto" copied from settings.
+    if (route == null and !std.mem.eql(u8, chosen.auth, "auto")) {
+        const cur_auth = JS.string(cfg, "auth") orelse "auto";
+        if (std.mem.eql(u8, cur_auth, "auto")) try JS.putStr(a, &cfg, "auth", chosen.auth);
     }
     if (route) |r| {
         var rit = r.object.iterator();
@@ -319,8 +331,12 @@ pub fn newConfig(io: Io, a: Allocator, cwd: []const u8, interactive: bool, overr
     while (cit.next()) |e| try cfg.object.put(a, e.key_ptr.*, e.value_ptr.*);
     if (overrides == .object) {
         var oit = overrides.object.iterator();
-        while (oit.next()) |e| try cfg.object.put(a, e.key_ptr.*, e.value_ptr.*);
+        while (oit.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "provider")) continue;
+            try cfg.object.put(a, e.key_ptr.*, e.value_ptr.*);
+        }
     }
+    try JS.putStr(a, &cfg, "provider", kind.name());
     if (JS.get(cfg, "context_window") == null) {
         const m = JS.string(cfg, "model") orelse "";
         if (m.len != 0) {
@@ -333,20 +349,23 @@ pub fn newConfig(io: Io, a: Allocator, cwd: []const u8, interactive: bool, overr
 /// Why a session with this config has nothing to sign its requests with.
 pub fn credentialsProblem(io: Io, a: Allocator, cfg: *const config_mod.Config) ?[]u8 {
     const kind = providers.Kind.of(cfg) catch return null;
-    const mode = cfg.textOr(a, "auth", "auto") catch return null;
-    const env_name = cfg.textOr(a, "api_key_env", kind.apiKeyEnv()) catch return null;
+    const configured_mode = cfg.textOr(a, "auth", "auto") catch return null;
+    const mode = providers.effectiveAuth(cfg, configured_mode);
+    const env_default = providers.defaultApiKeyEnv(cfg);
+    const env_name = cfg.textOr(a, "api_key_env", env_default) catch return null;
     if (std.mem.eql(u8, mode, "none") or kind == .chat) return null;
-    const base = std.mem.trimEnd(u8, cfg.textOr(a, "api_base", kind.apiBase()) catch return null, "/");
-    if (!std.mem.eql(u8, base, kind.apiBase())) return null;
+    const base_default = providers.defaultApiBase(cfg);
+    const base = std.mem.trimEnd(u8, cfg.textOr(a, "api_base", base_default) catch return null, "/");
+    if (!std.mem.eql(u8, base, std.mem.trimEnd(u8, base_default, "/"))) return null;
     if (kind == .responses and (std.mem.eql(u8, mode, "auto") or std.mem.eql(u8, mode, "chatgpt")) and auth.Store.hasLogin(io, a)) return null;
     if ((std.mem.eql(u8, mode, "auto") or std.mem.eql(u8, mode, "api_key")) and auth.sessionKey(io, a, env_name) != null) return null;
     if (kind == .anthropic) {
-        return std.fmt.allocPrint(a, "No Anthropic API key. Save one with `tokencode login anthropic`, or set {s}.\n(Claude subscriptions cannot be used; Claude models need an API key.)", .{env_name}) catch null;
+        return std.fmt.allocPrint(a, "No Anthropic API key. Save one with `zhand login anthropic`, or set {s}.\n(Claude subscriptions cannot be used; Claude models need an API key.)", .{env_name}) catch null;
     }
     if (std.mem.eql(u8, mode, "chatgpt")) {
-        return a.dupe(u8, "Not signed in with ChatGPT. Run `tokencode login`.") catch null;
+        return a.dupe(u8, "Not signed in with ChatGPT. Run `zhand login`.") catch null;
     }
-    return std.fmt.allocPrint(a, "Not signed in. One of these sets tokencode up:\n  tokencode login             sign in with ChatGPT (uses your Plus or Pro plan)\n  tokencode login openai      save an OpenAI API key (or set {s})\n  tokencode login anthropic   save an Anthropic API key and use Claude models", .{env_name}) catch null;
+    return std.fmt.allocPrint(a, "Not signed in. One of these sets zhand up:\n  zhand login             sign in with ChatGPT (uses your Plus or Pro plan)\n  zhand login openai      save an OpenAI API key (or set {s})\n  zhand login anthropic   save an Anthropic API key and use Claude models", .{env_name}) catch null;
 }
 
 pub fn gitRoot(io: Io, a: Allocator, cwd: []const u8) ?[]u8 {

@@ -442,7 +442,7 @@ fn manifestDigest(a: Allocator, entries: []const ManifestEntry) ![]const u8 {
         try arr.array.append(x);
     }
     var o = JS.obj();
-    try JS.putStr(a, &o, "format", "tokencode-copy-manifest-v1");
+    try JS.putStr(a, &o, "format", "zhand-copy-manifest-v1");
     try JS.put(a, &o, "entries", arr);
     const canon = try JS.compact(a, o);
     return core.sha256Hex(a, canon);
@@ -470,7 +470,7 @@ fn manifestToJ(a: Allocator, m: *const Manifest) !J {
         try arr.array.append(x);
     }
     var o = JS.obj();
-    try JS.putStr(a, &o, "format", "tokencode-copy-manifest-v1");
+    try JS.putStr(a, &o, "format", "zhand-copy-manifest-v1");
     try JS.putStr(a, &o, "sha256", m.sha);
     try JS.putInt(a, &o, "total_bytes", @intCast(m.total_bytes));
     try JS.put(a, &o, "entries", arr);
@@ -556,7 +556,7 @@ fn freezeCopyRacer(io: Io, a: Allocator, r: *Race, rc: *Racer, base: *const Mani
         }
     }
     var patch = JS.obj();
-    JS.putStr(a, &patch, "format", "tokencode-copy-patch-v1") catch {};
+    JS.putStr(a, &patch, "format", "zhand-copy-patch-v1") catch {};
     JS.putStr(a, &patch, "base_manifest_sha", r.base_manifest_sha) catch {};
     JS.putStr(a, &patch, "manifest_sha", cur.sha) catch {};
     JS.put(a, &patch, "files", files) catch {};
@@ -1730,7 +1730,7 @@ const CopyPatch = struct {
 fn parseCopyPatch(a: Allocator, raw: []const u8) union(enum) { ok: CopyPatch, err: []const u8 } {
     const v = JS.parse(a, raw) catch return .{ .err = "copy patch is not valid JSON" };
     if (v != .object) return .{ .err = "copy patch must be an object" };
-    if (!std.mem.eql(u8, JS.string(v, "format") orelse "", "tokencode-copy-patch-v1")) return .{ .err = "unsupported copy patch format" };
+    if (!std.mem.eql(u8, JS.string(v, "format") orelse "", "zhand-copy-patch-v1")) return .{ .err = "unsupported copy patch format" };
     const base_sha = JS.string(v, "base_manifest_sha") orelse return .{ .err = "copy patch is missing base manifest" };
     const manifest_sha = JS.string(v, "manifest_sha") orelse "";
     var files: std.ArrayList(CopyFile) = .empty;
@@ -2037,7 +2037,7 @@ pub fn applyWithHooks(io: Io, a: Allocator, id: []const u8, authorize: bool, hoo
     const actual_patch_sha = core.sha256Hex(a, patch_raw) catch "";
     if (!std.mem.eql(u8, expected_patch_sha, actual_patch_sha)) return .{ .err = "winner patch digest does not match the decision" };
     const parsed_patch = JS.parse(a, patch_raw) catch null;
-    const is_copy_patch = parsed_patch != null and parsed_patch.? == .object and std.mem.eql(u8, JS.string(parsed_patch.?, "format") orelse "", "tokencode-copy-patch-v1");
+    const is_copy_patch = parsed_patch != null and parsed_patch.? == .object and std.mem.eql(u8, JS.string(parsed_patch.?, "format") orelse "", "zhand-copy-patch-v1");
     var copy_patch: ?CopyPatch = null;
     var patch_paths: []const []const u8 = &.{};
     if (is_copy_patch) {
@@ -2105,7 +2105,7 @@ pub fn applyWithHooks(io: Io, a: Allocator, id: []const u8, authorize: bool, hoo
         .fail => return applyRollbackResult(io, a, r, safeguard, patch_paths, &hooks, "injected failure after backup"),
         .crash => return applyCrashResult(io, a, r, .after_backup),
     }
-    const patch_abs = if (is_copy_patch) "" else (std.fs.path.join(a, &.{ r.repo, ".git", "tokencode-race-apply.patch" }) catch "");
+    const patch_abs = if (is_copy_patch) "" else (std.fs.path.join(a, &.{ r.repo, ".git", "zhand-race-apply.patch" }) catch "");
     defer if (patch_abs.len != 0) fsutil.removeFile(io, patch_abs);
     if (!is_copy_patch) {
         fsutil.writeFile(io, a, patch_abs, patch_raw, 0o600) catch |e| {
@@ -2787,13 +2787,13 @@ test "race fake-model end-to-end: worktrees, validation, blind judge, apply and 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    env.test_home_override = "/tmp/tokencode-race-home";
+    env.test_home_override = "/tmp/zhand-race-home";
     defer env.test_home_override = null;
-    fsutil.removeTree(io, "/tmp/tokencode-race-home");
-    const repo = "/tmp/tokencode-race-repo";
+    fsutil.removeTree(io, "/tmp/zhand-race-home");
+    const repo = "/tmp/zhand-race-repo";
     fsutil.removeTree(io, repo);
     defer fsutil.removeTree(io, repo);
-    defer fsutil.removeTree(io, "/tmp/tokencode-race-home");
+    defer fsutil.removeTree(io, "/tmp/zhand-race-home");
     try std.testing.expect(initGitRepo(io, a, repo));
     var fc = FakeRaceCtx{};
     const backend = Backend{ .ctx = @ptrCast(&fc), .run_racer = fakeRunRacer, .judge = fakeJudge };
@@ -2850,11 +2850,11 @@ test "race malformed/tied judge returns needs_human and cancellation is terminal
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    env.test_home_override = "/tmp/tokencode-race-home2";
+    env.test_home_override = "/tmp/zhand-race-home2";
     defer env.test_home_override = null;
-    fsutil.removeTree(io, "/tmp/tokencode-race-home2");
-    defer fsutil.removeTree(io, "/tmp/tokencode-race-home2");
-    const repo = "/tmp/tokencode-race-repo2";
+    fsutil.removeTree(io, "/tmp/zhand-race-home2");
+    defer fsutil.removeTree(io, "/tmp/zhand-race-home2");
+    const repo = "/tmp/zhand-race-repo2";
     fsutil.removeTree(io, repo);
     defer fsutil.removeTree(io, repo);
     try std.testing.expect(initGitRepo(io, a, repo));
@@ -2874,7 +2874,7 @@ test "race malformed/tied judge returns needs_human and cancellation is terminal
         .err => return error.TestUnexpectedResult,
     }
     // Recover marks a stale running race interrupted and never applies.
-    const dir = std.fs.path.join(a, &.{ "/tmp/tokencode-race-home2/races", rid }) catch "";
+    const dir = std.fs.path.join(a, &.{ "/tmp/zhand-race-home2/races", rid }) catch "";
     const r = load(io, a, dir).?;
     r.status = .judging;
     save(io, a, r);
@@ -2892,16 +2892,16 @@ test "race malformed/tied judge returns needs_human and cancellation is terminal
 
 test "race concurrent racers, validation checks and shared-repo lock stress" {
     const io = std.testing.io;
-    env.test_home_override = "/tmp/tokencode-race-conc-home";
+    env.test_home_override = "/tmp/zhand-race-conc-home";
     defer env.test_home_override = null;
-    fsutil.removeTree(io, "/tmp/tokencode-race-conc-home");
-    defer fsutil.removeTree(io, "/tmp/tokencode-race-conc-home");
+    fsutil.removeTree(io, "/tmp/zhand-race-conc-home");
+    defer fsutil.removeTree(io, "/tmp/zhand-race-conc-home");
 
     // Bounded racer concurrency: 4 racers with cap 2.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const repo = "/tmp/tokencode-race-conc-repo";
+    const repo = "/tmp/zhand-race-conc-repo";
     fsutil.removeTree(io, repo);
     defer fsutil.removeTree(io, repo);
     try std.testing.expect(initGitRepo(io, a, repo));
@@ -2919,7 +2919,7 @@ test "race concurrent racers, validation checks and shared-repo lock stress" {
     try std.testing.expectEqualStrings("awaiting_apply", JS.string(st, "status").?);
 
     // Concurrent validation checks bounded by validation_concurrency (2 racers x 2 checks).
-    const events = "/tmp/tokencode-race-conc-events.txt";
+    const events = "/tmp/zhand-race-conc-events.txt";
     fsutil.removeFile(io, events);
     defer fsutil.removeFile(io, events);
     const cmd = try std.fmt.allocPrint(a, "printf 'S\\n' >> {s}; sleep 0.06; printf 'E\\n' >> {s}", .{ events, events });
@@ -2966,7 +2966,7 @@ test "race concurrent racers, validation checks and shared-repo lock stress" {
 
     // Two races launched concurrently against one repository: setup/cleanup serialize on the
     // shared target lock, racer execution overlaps across races, and both clean up safely.
-    const stress_repo = "/tmp/tokencode-race-conc-stress-repo";
+    const stress_repo = "/tmp/zhand-race-conc-stress-repo";
     fsutil.removeTree(io, stress_repo);
     defer fsutil.removeTree(io, stress_repo);
     try std.testing.expect(initGitRepo(io, a, stress_repo));
@@ -3025,12 +3025,12 @@ test "race non-Git copy fallback: bounded manifest, modes, deletions, apply and 
     defer arena.deinit();
     const a = arena.allocator();
     const old_home = env.test_home_override;
-    const home = "/tmp/tokencode-race-copy-home";
+    const home = "/tmp/zhand-race-copy-home";
     env.test_home_override = home;
     defer env.test_home_override = old_home;
     fsutil.removeTree(io, home);
     defer fsutil.removeTree(io, home);
-    const repo = "/tmp/tokencode-race-copy-target";
+    const repo = "/tmp/zhand-race-copy-target";
     fsutil.removeTree(io, repo);
     defer fsutil.removeTree(io, repo);
     fsutil.makePath(io, repo);
@@ -3083,7 +3083,7 @@ test "race non-Git copy fallback: bounded manifest, modes, deletions, apply and 
     try std.testing.expect(JS.truthy(JS.get(again, "already_applied").?));
 
     // Symlink workspaces are rejected before any race directory is created.
-    const symdir = "/tmp/tokencode-race-copy-symlink";
+    const symdir = "/tmp/zhand-race-copy-symlink";
     fsutil.removeTree(io, symdir);
     defer fsutil.removeTree(io, symdir);
     fsutil.makePath(io, symdir);
@@ -3094,7 +3094,7 @@ test "race non-Git copy fallback: bounded manifest, modes, deletions, apply and 
         .err => |m| try std.testing.expect(std.mem.indexOf(u8, m, "symlink") != null),
     }
     // Special files (FIFO) are rejected.
-    const fifodir = "/tmp/tokencode-race-copy-fifo";
+    const fifodir = "/tmp/zhand-race-copy-fifo";
     fsutil.removeTree(io, fifodir);
     defer fsutil.removeTree(io, fifodir);
     fsutil.makePath(io, fifodir);
@@ -3112,7 +3112,7 @@ test "race non-Git copy fallback: bounded manifest, modes, deletions, apply and 
         }
     }
     // Oversized files are rejected by the bounded manifest.
-    const hugedir = "/tmp/tokencode-race-copy-huge";
+    const hugedir = "/tmp/zhand-race-copy-huge";
     fsutil.removeTree(io, hugedir);
     defer fsutil.removeTree(io, hugedir);
     fsutil.makePath(io, hugedir);
@@ -3133,12 +3133,12 @@ test "race apply failure injection matrix, crash recovery, rollback surfacing an
     defer arena.deinit();
     const a = arena.allocator();
     const old_home = env.test_home_override;
-    const home = "/tmp/tokencode-race-apply-home";
+    const home = "/tmp/zhand-race-apply-home";
     env.test_home_override = home;
     defer env.test_home_override = old_home;
     fsutil.removeTree(io, home);
     defer fsutil.removeTree(io, home);
-    const repo = "/tmp/tokencode-race-apply-repo";
+    const repo = "/tmp/zhand-race-apply-repo";
     fsutil.removeTree(io, repo);
     defer fsutil.removeTree(io, repo);
     try std.testing.expect(initGitRepo(io, a, repo));
@@ -3244,12 +3244,12 @@ test "race multi-judge agreement, tie policies, objective weighting and policy d
     defer arena.deinit();
     const a = arena.allocator();
     const old_home = env.test_home_override;
-    const home = "/tmp/tokencode-race-judge-home";
+    const home = "/tmp/zhand-race-judge-home";
     env.test_home_override = home;
     defer env.test_home_override = old_home;
     fsutil.removeTree(io, home);
     defer fsutil.removeTree(io, home);
-    const repo = "/tmp/tokencode-race-judge-repo";
+    const repo = "/tmp/zhand-race-judge-repo";
     fsutil.removeTree(io, repo);
     defer fsutil.removeTree(io, repo);
     try std.testing.expect(initGitRepo(io, a, repo));
@@ -3371,7 +3371,7 @@ test "race GC preserves winner/patch/audit evidence and never deletes unknown di
     defer arena.deinit();
     const a = arena.allocator();
     const old_home = env.test_home_override;
-    const home = "/tmp/tokencode-race-gc-home";
+    const home = "/tmp/zhand-race-gc-home";
     env.test_home_override = home;
     defer env.test_home_override = old_home;
     fsutil.removeTree(io, home);
@@ -3497,12 +3497,12 @@ test "race recovery honors the target lock and preserves corrupt apply journals"
     defer arena.deinit();
     const a = arena.allocator();
     const old_home = env.test_home_override;
-    const home = "/tmp/tokencode-race-lock-home";
+    const home = "/tmp/zhand-race-lock-home";
     env.test_home_override = home;
     defer env.test_home_override = old_home;
     fsutil.removeTree(io, home);
     defer fsutil.removeTree(io, home);
-    const repo = "/tmp/tokencode-race-lock-repo";
+    const repo = "/tmp/zhand-race-lock-repo";
     fsutil.removeTree(io, repo);
     defer fsutil.removeTree(io, repo);
     try std.testing.expect(initGitRepo(io, a, repo));

@@ -1,8 +1,8 @@
 const std = @import("std");
 const Io = std.Io;
-const JS = @import("tokencode").json;
+const JS = @import("zhand").json;
 const J = JS.J;
-const tk = @import("tokencode");
+const tk = @import("zhand");
 const exe_path = @import("build_options").exe_path;
 
 const RunOut = struct { rc: i32, stdout: []const u8, stderr: []const u8 };
@@ -220,19 +220,19 @@ test "experimental commands are gated and stdio JSON-RPC works end-to-end" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-ext-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-ext-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-ext-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-ext-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
     tk.fsutil.makePath(io, work);
     const disabled = [_]EnvPair{
-        .{ .name = "TOKENCODE_RACE", .value = "0" },
-        .{ .name = "TOKENCODE_WORKFLOWS", .value = "0" },
-        .{ .name = "TOKENCODE_AGENTS", .value = "0" },
-        .{ .name = "TOKENCODE_API_V1", .value = "0" },
-        .{ .name = "TOKENCODE_A2A", .value = "0" },
-        .{ .name = "TOKENCODE_WEBHOOKS", .value = "0" },
+        .{ .name = "ZHAND_RACE", .value = "0" },
+        .{ .name = "ZHAND_WORKFLOWS", .value = "0" },
+        .{ .name = "ZHAND_AGENTS", .value = "0" },
+        .{ .name = "ZHAND_API_V1", .value = "0" },
+        .{ .name = "ZHAND_A2A", .value = "0" },
+        .{ .name = "ZHAND_WEBHOOKS", .value = "0" },
     };
     var r = try runCli(a, io, home, work, &disabled, &.{"race"});
     try std.testing.expectEqual(@as(i32, 2), r.rc);
@@ -242,9 +242,9 @@ test "experimental commands are gated and stdio JSON-RPC works end-to-end" {
     r = try runCli(a, io, home, work, &disabled, &.{"agents"});
     try std.testing.expectEqual(@as(i32, 2), r.rc);
     const enabled = [_]EnvPair{
-        .{ .name = "TOKENCODE_RACE", .value = "1" },
-        .{ .name = "TOKENCODE_WORKFLOWS", .value = "1" },
-        .{ .name = "TOKENCODE_AGENTS", .value = "1" },
+        .{ .name = "ZHAND_RACE", .value = "1" },
+        .{ .name = "ZHAND_WORKFLOWS", .value = "1" },
+        .{ .name = "ZHAND_AGENTS", .value = "1" },
     };
     r = try runCli(a, io, home, work, &enabled, &.{ "race", "--help" });
     try std.testing.expectEqual(@as(i32, 0), r.rc);
@@ -296,7 +296,7 @@ test "experimental commands are gated and stdio JSON-RPC works end-to-end" {
         const msg = JS.parseMaybe(a, line) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings("2.0", JS.string(msg, "jsonrpc").?);
         const id = JS.intField(msg, "id");
-        if (id == 1) try std.testing.expectEqualStrings("tokencode", JS.string(JS.get(JS.get(msg, "result").?, "serverInfo").?, "name").?);
+        if (id == 1) try std.testing.expectEqualStrings("zhand", JS.string(JS.get(JS.get(msg, "result").?, "serverInfo").?, "name").?);
         if (id == 2) try std.testing.expect(JS.truthy(JS.get(JS.get(JS.get(msg, "result").?, "features").?, "race_enabled").?));
         if (id == 3) try std.testing.expect(JS.get(JS.get(msg, "result").?, "tools").?.array.items.len >= 10);
         if (id == 4) try std.testing.expect(JS.truthy(JS.get(JS.get(msg, "result").?, "ok").?));
@@ -311,9 +311,9 @@ test "real-kernel sandbox blocks outside writes, TCP connect, and allows workspa
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const ws = try std.fmt.allocPrint(a, "/tmp/tokencode-sb-ws-{s}", .{rnd});
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-sb-home-{s}", .{rnd});
-    const outside = try std.fmt.allocPrint(a, "/var/tmp/tokencode-sb-escape-{s}.txt", .{rnd});
+    const ws = try std.fmt.allocPrint(a, "/tmp/zhand-sb-ws-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-sb-home-{s}", .{rnd});
+    const outside = try std.fmt.allocPrint(a, "/var/tmp/zhand-sb-escape-{s}.txt", .{rnd});
     defer tk.fsutil.removeTree(io, ws);
     defer tk.fsutil.removeTree(io, home);
     tk.fsutil.removeFile(io, outside);
@@ -345,7 +345,7 @@ test "sandbox denies UDP/raw sockets and confines private temp and read-only roo
     const io = std.testing.io;
     if (!tk.fsutil.exists(io, "/usr/bin/python3")) return error.SkipZigTest;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-sb-roots-{s}", .{rnd});
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-sb-roots-{s}", .{rnd});
     const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
     const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
     const tbase = try std.fmt.allocPrint(a, "{s}/temp-base", .{root});
@@ -468,7 +468,7 @@ test "opt-in unprivileged namespaces isolate user/net/mount/ipc/uts/pid and cgro
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-sb-ns-{s}", .{rnd});
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-sb-ns-{s}", .{rnd});
     const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
     const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
     defer tk.fsutil.removeTree(io, root);
@@ -514,7 +514,7 @@ test "opt-in unprivileged namespaces isolate user/net/mount/ipc/uts/pid and cgro
     const rp = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", "-", "ns=1", "pidns=1", "cgroup=0", "--", "/bin/bash", "-c", cmd_pid });
     try std.testing.expectEqual(@as(i32, 0), rp.rc);
     try std.testing.expect(std.mem.indexOf(u8, rp.stdout, "self=2") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rp.stdout, "init=tokencode") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rp.stdout, "init=zhand") != null);
     var host_buf: [128]u8 = undefined;
     const hn = try Io.Dir.readLinkAbsolute(io, "/proc/self/ns/pid", &host_buf);
     const host_pid_ns = host_buf[0..hn];
@@ -536,7 +536,7 @@ test "opt-in unprivileged namespaces isolate user/net/mount/ipc/uts/pid and cgro
     const rc_cg = try runCli(a, io, home, ws, &.{}, &.{ "_sandbox_exec", "rw", "netoff", "-", "ns=0", "cgroup=1", "--", "/bin/bash", "-c", "cat /proc/self/cgroup; echo cgok > cg.txt" });
     if (cg_ok) {
         try std.testing.expectEqual(@as(i32, 0), rc_cg.rc);
-        try std.testing.expect(std.mem.indexOf(u8, rc_cg.stdout, "tokencode-sb-") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rc_cg.stdout, "zhand-sb-") != null);
         try std.testing.expectEqualStrings("cgok\n", tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ ws, "cg.txt" })) orelse "");
     } else {
         try std.testing.expectEqual(@as(i32, 126), rc_cg.rc);
@@ -558,7 +558,7 @@ test "sandbox wrapper kills daemonized descendants and keeps timeout-compatible 
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-sb-clean-{s}", .{rnd});
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-sb-clean-{s}", .{rnd});
     const home = try std.fmt.allocPrint(a, "{s}/home", .{root});
     const ws = try std.fmt.allocPrint(a, "{s}/ws", .{root});
     defer tk.fsutil.removeTree(io, root);
@@ -584,9 +584,9 @@ test "extended typed tools and sandbox run through a fake-model CLI turn" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-ext2-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-ext2-work-{s}", .{rnd});
-    const outside = try std.fmt.allocPrint(a, "/var/tmp/tokencode-ext2-escape-{s}.txt", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-ext2-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-ext2-work-{s}", .{rnd});
+    const outside = try std.fmt.allocPrint(a, "/var/tmp/zhand-ext2-escape-{s}.txt", .{rnd});
     tk.env.test_home_override = home;
     defer tk.env.test_home_override = null;
     defer tk.fsutil.removeTree(io, home);
@@ -644,8 +644,8 @@ test "workflow CLI runs a trusted definition through the real Agent runner" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-wfcli-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-wfcli-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-wfcli-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-wfcli-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
@@ -668,7 +668,7 @@ test "workflow CLI runs a trusted definition through the real Agent runner" {
     const def_path = try std.fs.path.join(a, &.{ work, "workflow.json" });
     try tk.fsutil.writeFile(io, a, def_path, def, null);
     const env_extra = [_]EnvPair{
-        .{ .name = "TOKENCODE_WORKFLOWS", .value = "1" },
+        .{ .name = "ZHAND_WORKFLOWS", .value = "1" },
         .{ .name = "OPENAI_API_KEY", .value = "test-key" },
     };
     const out = try runCli(a, io, home, work, &env_extra, &.{ "workflow", "run", def_path, "--json" });
@@ -687,8 +687,8 @@ test "API v1, resumable SSE resync, A2A adapter and signed webhooks" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-api-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-api-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-api-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-api-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
@@ -807,9 +807,9 @@ test "API v1, resumable SSE resync, A2A adapter and signed webhooks" {
         .{ .name = "Cookie", .value = cookie },
         .{ .name = "Content-Type", .value = "application/json" },
         .{ .name = "Origin", .value = base },
-        .{ .name = "X-TokenCode-Timestamp", .value = ts },
-        .{ .name = "X-TokenCode-Signature", .value = sig_header },
-        .{ .name = "X-TokenCode-Event-Id", .value = "evt-1" },
+        .{ .name = "X-Zhand-Timestamp", .value = ts },
+        .{ .name = "X-Zhand-Signature", .value = sig_header },
+        .{ .name = "X-Zhand-Event-Id", .value = "evt-1" },
     };
     r = try httpRequest(a, io, .POST, hook_url, &hook_headers, hook_body);
     try std.testing.expectEqual(@as(u16, 200), r.status);
@@ -836,8 +836,8 @@ test "first-class MCP tool is exposed and called through an agent turn" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-mcp-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-mcp-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
@@ -908,8 +908,8 @@ test "SDK session.send produces the same outcome as CLI headless" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-sdkout-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-sdkout-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-sdkout-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-sdkout-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
@@ -1054,8 +1054,8 @@ test "runtime permissions deny and ask/approve flow through a fake-model agent t
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-perm-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-perm-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-perm-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-perm-work-{s}", .{rnd});
     defer tk.env.test_home_override = null;
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
@@ -1166,8 +1166,8 @@ test "API v1 and legacy approval routes, web dialog asset, and permission diagno
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-permapi-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-permapi-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-permapi-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-permapi-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
@@ -1279,8 +1279,8 @@ test "MCP per-server/per-tool permission rules, approval, and malicious descript
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-mcpperm-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-mcpperm-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-mcpperm-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-mcpperm-work-{s}", .{rnd});
     defer tk.env.test_home_override = null;
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
@@ -1393,8 +1393,8 @@ test "MCP registry revision invalidates cache and reports disabled/failed server
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-rev-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-rev-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-mcp-rev-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-mcp-rev-work-{s}", .{rnd});
     const old_home = tk.env.test_home_override;
     defer tk.env.test_home_override = old_home;
     defer tk.fsutil.removeTree(io, home);
@@ -1452,7 +1452,7 @@ test "MCP registry revision invalidates cache and reports disabled/failed server
             try tk.fsutil.writeFile(io2, a2, path, JS.default(a2, cfg) catch "", null);
         }
     }.write;
-    const bad_command = try std.fmt.allocPrint(a, "/nonexistent/tokencode-mcp-{s}", .{rnd});
+    const bad_command = try std.fmt.allocPrint(a, "/nonexistent/zhand-mcp-{s}", .{rnd});
     try writeConfig(io, a, cfg_path, script, "alpha", bad_command);
 
     var ov = JS.obj();
@@ -1510,8 +1510,8 @@ test "persistent first-class MCP tool reuses secure daemon socket and restarts a
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-mcppersist-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-mcppersist-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-mcppersist-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-mcppersist-work-{s}", .{rnd});
     const old_home = tk.env.test_home_override;
     defer tk.env.test_home_override = old_home;
     defer tk.fsutil.removeTree(io, home);
@@ -1609,8 +1609,8 @@ test "realBackend end-to-end race: tool-using racers, objective checks, blind ju
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-race-real-home-{s}", .{rnd});
-    const repo = try std.fmt.allocPrint(a, "/tmp/tokencode-race-real-repo-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-race-real-home-{s}", .{rnd});
+    const repo = try std.fmt.allocPrint(a, "/tmp/zhand-race-real-repo-{s}", .{rnd});
     tk.fsutil.removeTree(io, home);
     tk.fsutil.removeTree(io, repo);
     defer tk.fsutil.removeTree(io, home);
@@ -1729,8 +1729,8 @@ test "nested spawn_agent real turn uses manager worktrees, rolls budgets and enf
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-nested-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-nested-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-nested-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-nested-work-{s}", .{rnd});
     tk.fsutil.removeTree(io, home);
     tk.fsutil.removeTree(io, work);
     defer tk.fsutil.removeTree(io, home);
@@ -1828,7 +1828,7 @@ test "nested spawn_agent real turn uses manager worktrees, rolls budgets and enf
     try JS.put(a, &cfg, "agent_definitions", defs);
     try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), try JS.default(a, cfg), null);
     const env_extra = [_]EnvPair{
-        .{ .name = "TOKENCODE_AGENTS", .value = "1" },
+        .{ .name = "ZHAND_AGENTS", .value = "1" },
         .{ .name = "OPENAI_API_KEY", .value = "test-key" },
     };
     const spawn_out = try runCli(a, io, home, work, &env_extra, &.{ "agents", "spawn", "--definition", "parent", "--task", "delegate work" });
@@ -1886,8 +1886,8 @@ test "race gc and agents cleanup/gc CLI preserve unknown directories and report 
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-gccli-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-gccli-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-gccli-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-gccli-work-{s}", .{rnd});
     tk.fsutil.removeTree(io, home);
     tk.fsutil.removeTree(io, work);
     defer tk.fsutil.removeTree(io, home);
@@ -1904,8 +1904,8 @@ test "race gc and agents cleanup/gc CLI preserve unknown directories and report 
     try tk.fsutil.writeFile(io, a, agent_file, "agent evidence\n", 0o600);
     try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), "{\"race_enabled\":true,\"agents_enabled\":true}\n", null);
     const env_extra = [_]EnvPair{
-        .{ .name = "TOKENCODE_RACE", .value = "1" },
-        .{ .name = "TOKENCODE_AGENTS", .value = "1" },
+        .{ .name = "ZHAND_RACE", .value = "1" },
+        .{ .name = "ZHAND_AGENTS", .value = "1" },
     };
     const race_out = try runCli(a, io, home, work, &env_extra, &.{ "race", "gc", "--dry-run", "--keep", "0", "--days", "0", "--json" });
     try std.testing.expectEqual(@as(i32, 0), race_out.rc);
@@ -2013,8 +2013,8 @@ test "API v1 durable SSE journal, lifecycle completeness, limits, audit, and app
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-v1-full-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-v1-full-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-v1-full-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-v1-full-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
@@ -2287,8 +2287,8 @@ test "A2A tenant auth, incremental streaming/resubscribe, file limits, artifacts
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-a2a-full-home-{s}", .{rnd});
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-a2a-full-work-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-a2a-full-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-a2a-full-work-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, home);
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);

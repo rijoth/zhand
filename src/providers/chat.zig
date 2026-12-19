@@ -824,6 +824,12 @@ pub fn send(io: Io, a: Allocator, req: providers.Request, ex: providers.Exchange
     if (std.mem.indexOf(u8, host, "openrouter.ai") != null) {
         try headers_buf.append(a, .{ .name = "x-session-id", .value = try core.dashedUuid(a, req.session_id) });
     }
+    if (std.mem.eql(u8, host, "opencode.ai") or std.mem.endsWith(u8, host, ".opencode.ai") or
+        std.mem.eql(u8, cfg.text("api_key_env") orelse "", "OPENCODE_API_KEY"))
+    {
+        try headers_buf.append(a, .{ .name = "x-opencode-session", .value = try core.dashedUuid(a, req.session_id) });
+        try headers_buf.append(a, .{ .name = "User-Agent", .value = "zhand" });
+    }
     const base = std.mem.trimEnd(u8, api_base, "/");
     const url = try std.fmt.allocPrint(a, "{s}/chat/completions", .{base});
     var res = try postOnce(io, a, req, url, headers_buf.items, ex);

@@ -447,7 +447,7 @@ test "gitflow quick action and worktree merge back" {
     try std.testing.expectEqualStrings("commit-push", JS.string(quickAction(a, s), "action").?);
     try std.testing.expectEqualStrings("https://github.com/me/proj", webUrl(a, "git@github.com:me/proj.git").?);
     // Real repository + worktree round trip.
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-gitflow-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-gitflow-{s}", .{core.randomHex(io, a, 6) catch "000000"});
     defer fsutil.removeTree(io, home);
     const old_home = env.test_home_override;
     env.test_home_override = home;

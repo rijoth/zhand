@@ -4,6 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const JS = @import("json.zig");
 const J = JS.J;
+const providers = @import("providers.zig");
 
 pub const Config = struct {
     v: J,
@@ -14,9 +15,11 @@ pub const Config = struct {
     }
 
     pub fn fromJson(a: Allocator, file: J) !Config {
+        var canon = file;
+        providers.canonicalizeConfig(a, &canon) catch {};
         var d = try defaultConfig(a);
-        if (file == .object) {
-            var it = file.object.iterator();
+        if (canon == .object) {
+            var it = canon.object.iterator();
             while (it.next()) |e| try d.object.put(a, e.key_ptr.*, e.value_ptr.*);
         }
         return .{ .v = d, .a = a };
@@ -119,7 +122,7 @@ pub fn defaultConfig(a: Allocator) !J {
     var doc = JS.obj();
     try JS.putStr(a, &doc, "model", "logical model name sent to the API (the proxy at api_base maps it to deployments)");
     try JS.putStr(a, &doc, "api_base", "OpenAI-compatible Responses API base URL including the version; POST {api_base}/responses");
-    try JS.putStr(a, &doc, "provider", "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json");
+    try JS.putStr(a, &doc, "provider", "openai-responses | anthropic | openai-chat: the API, and the native format of transcript.json; also accepts named presets (openai, openrouter, gemini, deepseek, kimi, kimi-cn, qwen, qwen-cn, zai, zhipu, minimax, minimax-cn, xai, groq, mistral, opencode, opencode-go, chatgpt, ollama, lmstudio, vllm, custom) materialized as a protocol plus its endpoint/key/model/auth defaults");
     try JS.putStr(a, &doc, "api_key_env", "environment variable holding the API key; unset = no key (e.g. behind a proxy)");
     try JS.putStr(a, &doc, "auth", "auto | chatgpt | api_key | none: auto uses the ChatGPT sign-in (`freehand login`) when there is one, otherwise the API key from api_key_env, otherwise no Authorization header");
     try JS.putStr(a, &doc, "stream", "stream responses as server-sent events; always on with a ChatGPT sign-in, which requires it");

@@ -19,7 +19,7 @@ pub const Parsed = struct {
 };
 
 pub fn usageError(prog: []const u8, message: []const u8) i32 {
-    std.debug.print("tokencode {s}: error: {s}\n", .{ prog, message });
+    std.debug.print("zhand {s}: error: {s}\n", .{ prog, message });
     return 2;
 }
 
@@ -65,7 +65,7 @@ pub fn parse(a: Allocator, prog: []const u8, args: []const []const u8, valued: [
             } else {
                 i += 1;
                 if (i >= args.len) {
-                    std.debug.print("tokencode {s}: error: argument {s}: expected one argument\n", .{ prog, flag });
+                    std.debug.print("zhand {s}: error: argument {s}: expected one argument\n", .{ prog, flag });
                     return .{ .code = 2 };
                 }
                 v = args[i];
@@ -74,7 +74,7 @@ pub fn parse(a: Allocator, prog: []const u8, args: []const []const u8, valued: [
         } else if (lookup(flag, switches)) |long| {
             try parsed.flags.put(a, long, {});
         } else {
-            std.debug.print("tokencode {s}: error: unrecognized arguments: {s}\n", .{ prog, arg });
+            std.debug.print("zhand {s}: error: unrecognized arguments: {s}\n", .{ prog, arg });
             return .{ .code = 2 };
         }
     }
@@ -83,7 +83,7 @@ pub fn parse(a: Allocator, prog: []const u8, args: []const []const u8, valued: [
 
 pub fn choice(prog: []const u8, name: []const u8, value: []const u8, choices: []const []const u8) ?i32 {
     for (choices) |c| if (std.mem.eql(u8, c, value)) return null;
-    std.debug.print("tokencode {s}: error: argument {s}: invalid choice: '{s}' (choose from ", .{ prog, name, value });
+    std.debug.print("zhand {s}: error: argument {s}: invalid choice: '{s}' (choose from ", .{ prog, name, value });
     for (choices, 0..) |c, i| {
         if (i > 0) std.debug.print(", ", .{});
         std.debug.print("'{s}'", .{c});

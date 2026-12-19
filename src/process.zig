@@ -449,7 +449,7 @@ test "waitChild kills daemonized descendants and reports cleanup" {
     defer arena.deinit();
     const a = arena.allocator();
     const rnd = core.randomHex(io, a, 6) catch "000000";
-    const dir = try std.fmt.allocPrint(a, "/tmp/tokencode-proctree-{s}", .{rnd});
+    const dir = try std.fmt.allocPrint(a, "/tmp/zhand-proctree-{s}", .{rnd});
     defer fsutil_removeTree(io, dir);
     Io.Dir.cwd().createDirPath(io, dir) catch return error.TestUnexpectedResult;
     const pidfile = try std.fmt.allocPrint(a, "{s}/daemon.pid", .{dir});
@@ -492,7 +492,7 @@ test "waitChild timeout kills daemonized descendants without changing timeout se
     defer arena.deinit();
     const a = arena.allocator();
     const rnd = core.randomHex(io, a, 6) catch "000000";
-    const dir = try std.fmt.allocPrint(a, "/tmp/tokencode-proctree-timeout-{s}", .{rnd});
+    const dir = try std.fmt.allocPrint(a, "/tmp/zhand-proctree-timeout-{s}", .{rnd});
     defer fsutil_removeTree(io, dir);
     Io.Dir.cwd().createDirPath(io, dir) catch return error.TestUnexpectedResult;
     const pidfile = try std.fmt.allocPrint(a, "{s}/daemon.pid", .{dir});

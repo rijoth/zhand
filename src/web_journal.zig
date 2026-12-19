@@ -503,7 +503,7 @@ pub const RateLimiter = struct {
 };
 
 fn testDir(a: Allocator) ![]u8 {
-    return std.fmt.allocPrint(a, "/tmp/tokencode-web-journal-{s}", .{core.randomHex(std.testing.io, a, 6) catch "000000"});
+    return std.fmt.allocPrint(a, "/tmp/zhand-web-journal-{s}", .{core.randomHex(std.testing.io, a, 6) catch "000000"});
 }
 
 test "event journal persists bounded cursor state across reopen" {

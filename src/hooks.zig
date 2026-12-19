@@ -68,8 +68,8 @@ fn readLimited(io: Io, a: Allocator, path: []const u8, limit: usize) []const u8 
 
 fn runHook(io: Io, a: Allocator, hook: Hook, body: []const u8, cwd: ?[]const u8) Outcome {
     const rnd = core.randomHex(io, a, 6) catch "000000";
-    const out_path = std.fmt.allocPrint(a, "/tmp/tokencode-hook-out-{s}", .{rnd}) catch return .{ .spawn_failed = "out of memory" };
-    const err_path = std.fmt.allocPrint(a, "/tmp/tokencode-hook-err-{s}", .{rnd}) catch return .{ .spawn_failed = "out of memory" };
+    const out_path = std.fmt.allocPrint(a, "/tmp/zhand-hook-out-{s}", .{rnd}) catch return .{ .spawn_failed = "out of memory" };
+    const err_path = std.fmt.allocPrint(a, "/tmp/zhand-hook-err-{s}", .{rnd}) catch return .{ .spawn_failed = "out of memory" };
     defer fsutil.removeFile(io, out_path);
     defer fsutil.removeFile(io, err_path);
     const out_file = Io.Dir.cwd().createFile(io, out_path, .{ .truncate = true }) catch return .{ .spawn_failed = "cannot create temp file" };

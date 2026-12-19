@@ -59,7 +59,7 @@ fn parseParams(a: Allocator, params: J) J {
 pub fn capabilitiesJ(a: Allocator) !J {
     const st = settings.loadSettings(coreIo(), a);
     var o = JS.obj();
-    try JS.putStr(a, &o, "server", "tokencode");
+    try JS.putStr(a, &o, "server", "zhand");
     try JS.putStr(a, &o, "version", VERSION);
     try JS.putStr(a, &o, "rpc_version", PROTOCOL_VERSION);
     try JS.putStr(a, &o, "api_v1", "optional");
@@ -452,7 +452,7 @@ fn dispatchSession(io: Io, a: Allocator, method: []const u8, params: J) CallResu
 }
 
 fn dispatchAgents(io: Io, a: Allocator, method: []const u8, params: J, st: J) CallResult {
-    if (!features.enabledJ(st, .agents)) return errFmt(a, -32001, "agents feature is disabled (enable agents_enabled or TOKENCODE_AGENTS)", .{});
+    if (!features.enabledJ(st, .agents)) return errFmt(a, -32001, "agents feature is disabled (enable agents_enabled or ZHAND_AGENTS)", .{});
     const cwd = JS.string(params, "cwd") orelse (std.process.currentPathAlloc(io, a) catch ".");
     var mgr = agentManager(io, a, st, cwd) catch |e| return errFmt(a, -32603, "cannot open agent manager: {s}", .{@errorName(e)});
     if (std.mem.eql(u8, method, "agent.spawn")) {
@@ -528,7 +528,7 @@ fn dispatchAgents(io: Io, a: Allocator, method: []const u8, params: J, st: J) Ca
 }
 
 fn dispatchRace(io: Io, a: Allocator, method: []const u8, params: J, st: J) CallResult {
-    if (!features.enabledJ(st, .race)) return errFmt(a, -32001, "race feature is disabled (enable race_enabled or TOKENCODE_RACE)", .{});
+    if (!features.enabledJ(st, .race)) return errFmt(a, -32001, "race feature is disabled (enable race_enabled or ZHAND_RACE)", .{});
     if (std.mem.eql(u8, method, "race.start")) {
         const req = switch (race.parseRequestJ(a, params)) {
             .ok => |r| r,
@@ -581,7 +581,7 @@ fn dispatchRace(io: Io, a: Allocator, method: []const u8, params: J, st: J) Call
 }
 
 fn dispatchWorkflow(io: Io, a: Allocator, method: []const u8, params: J, st: J) CallResult {
-    if (!features.enabledJ(st, .workflows)) return errFmt(a, -32001, "workflows feature is disabled (enable workflows_enabled or TOKENCODE_WORKFLOWS)", .{});
+    if (!features.enabledJ(st, .workflows)) return errFmt(a, -32001, "workflows feature is disabled (enable workflows_enabled or ZHAND_WORKFLOWS)", .{});
     if (std.mem.eql(u8, method, "workflow.validate")) {
         const def = JS.get(params, "definition") orelse return errFmt(a, -32602, "workflow.validate needs definition", .{});
         var o = JS.obj();
@@ -714,7 +714,7 @@ pub fn dispatch(io: Io, a: Allocator, method: []const u8, params_in: J) CallResu
         var o = JS.obj();
         JS.putStr(a, &o, "protocolVersion", PROTOCOL_VERSION) catch {};
         var info = JS.obj();
-        JS.putStr(a, &info, "name", "tokencode") catch {};
+        JS.putStr(a, &info, "name", "zhand") catch {};
         JS.putStr(a, &info, "version", VERSION) catch {};
         JS.put(a, &o, "serverInfo", info) catch {};
         JS.put(a, &o, "capabilities", capabilitiesJ(a) catch JS.obj()) catch {};
@@ -1141,11 +1141,11 @@ test "jsonrpc framing, errors and capability discovery" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    env.test_home_override = "/tmp/tokencode-sdk-home";
+    env.test_home_override = "/tmp/zhand-sdk-home";
     defer env.test_home_override = null;
-    fsutil.removeTree(io, "/tmp/tokencode-sdk-home");
-    defer fsutil.removeTree(io, "/tmp/tokencode-sdk-home");
-    fsutil.writeFile(io, a, "/tmp/tokencode-sdk-home/config.json", "{\"race_enabled\":true,\"workflows_enabled\":true,\"agents_enabled\":true}\n", null) catch {};
+    fsutil.removeTree(io, "/tmp/zhand-sdk-home");
+    defer fsutil.removeTree(io, "/tmp/zhand-sdk-home");
+    fsutil.writeFile(io, a, "/tmp/zhand-sdk-home/config.json", "{\"race_enabled\":true,\"workflows_enabled\":true,\"agents_enabled\":true}\n", null) catch {};
     var state = StdioState{};
     const ping = handleLine(io, a, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}", &state).?;
     try std.testing.expectEqual(@as(i64, 1), JS.intField(ping, "id"));
@@ -1157,7 +1157,7 @@ test "jsonrpc framing, errors and capability discovery" {
     try std.testing.expect(handleLine(io, a, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", &state) == null);
     const init = dispatch(io, a, "initialize", JS.obj());
     try std.testing.expect(init == .ok);
-    try std.testing.expectEqualStrings("tokencode", JS.string(JS.get(init.ok, "serverInfo").?, "name").?);
+    try std.testing.expectEqualStrings("zhand", JS.string(JS.get(init.ok, "serverInfo").?, "name").?);
     const caps = dispatch(io, a, "capabilities", JS.obj());
     try std.testing.expect(JS.truthy(JS.get(JS.get(caps.ok, "features").?, "race_enabled").?));
     const sd = handleLine(io, a, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}", &state).?;
@@ -1170,16 +1170,16 @@ test "SDK session lifecycle, tools, feature gating and agent spawn" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    env.test_home_override = "/tmp/tokencode-sdk-home2";
+    env.test_home_override = "/tmp/zhand-sdk-home2";
     defer env.test_home_override = null;
-    fsutil.removeTree(io, "/tmp/tokencode-sdk-home2");
-    defer fsutil.removeTree(io, "/tmp/tokencode-sdk-home2");
-    fsutil.makePath(io, "/tmp/tokencode-sdk-cwd");
-    defer fsutil.removeTree(io, "/tmp/tokencode-sdk-cwd");
-    fsutil.writeFile(io, a, "/tmp/tokencode-sdk-cwd/hello.txt", "hi", null) catch {};
-    fsutil.writeFile(io, a, "/tmp/tokencode-sdk-home2/config.json", "{\"agents_enabled\":true,\"race_enabled\":false,\"workflows_enabled\":false}\n", null) catch {};
+    fsutil.removeTree(io, "/tmp/zhand-sdk-home2");
+    defer fsutil.removeTree(io, "/tmp/zhand-sdk-home2");
+    fsutil.makePath(io, "/tmp/zhand-sdk-cwd");
+    defer fsutil.removeTree(io, "/tmp/zhand-sdk-cwd");
+    fsutil.writeFile(io, a, "/tmp/zhand-sdk-cwd/hello.txt", "hi", null) catch {};
+    fsutil.writeFile(io, a, "/tmp/zhand-sdk-home2/config.json", "{\"agents_enabled\":true,\"race_enabled\":false,\"workflows_enabled\":false}\n", null) catch {};
     var p = JS.obj();
-    JS.putStr(a, &p, "cwd", "/tmp/tokencode-sdk-cwd") catch {};
+    JS.putStr(a, &p, "cwd", "/tmp/zhand-sdk-cwd") catch {};
     const created = dispatch(io, a, "session.create", p);
     try std.testing.expect(created == .ok);
     const sid = JS.string(created.ok, "id").?;
@@ -1204,14 +1204,14 @@ test "SDK session lifecycle, tools, feature gating and agent spawn" {
     var ap = JS.obj();
     JS.putStr(a, &ap, "definition", "reader") catch {};
     JS.putStr(a, &ap, "task", "inspect") catch {};
-    JS.putStr(a, &ap, "cwd", "/tmp/tokencode-sdk-cwd") catch {};
+    JS.putStr(a, &ap, "cwd", "/tmp/zhand-sdk-cwd") catch {};
     const sp = dispatch(io, a, "agent.spawn", ap);
     try std.testing.expect(sp == .ok);
     try std.testing.expectEqualStrings("admitted", JS.string(sp.ok, "status").?);
     const aid = JS.string(sp.ok, "id").?;
     var cp = JS.obj();
     JS.putStr(a, &cp, "id", aid) catch {};
-    JS.putStr(a, &cp, "cwd", "/tmp/tokencode-sdk-cwd") catch {};
+    JS.putStr(a, &cp, "cwd", "/tmp/zhand-sdk-cwd") catch {};
     const can = dispatch(io, a, "agent.cancel", cp);
     try std.testing.expect(can == .ok);
     try std.testing.expectEqualStrings("canceled", JS.string(can.ok, "status").?);
@@ -1223,8 +1223,8 @@ test "stdio JSON-RPC handles concurrent requests, notifications/cancelled and or
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const in_path = "/tmp/tokencode-sdk-stdio-conc-in.jsonl";
-    const out_path = "/tmp/tokencode-sdk-stdio-conc-out.jsonl";
+    const in_path = "/tmp/zhand-sdk-stdio-conc-in.jsonl";
+    const out_path = "/tmp/zhand-sdk-stdio-conc-out.jsonl";
     defer fsutil.removeFile(io, in_path);
     defer fsutil.removeFile(io, out_path);
 
@@ -1330,8 +1330,8 @@ test "stdio JSON-RPC bounds workers and cancels slow requests after shutdown gra
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const in_path = "/tmp/tokencode-sdk-stdio-drain-in.jsonl";
-    const out_path = "/tmp/tokencode-sdk-stdio-drain-out.jsonl";
+    const in_path = "/tmp/zhand-sdk-stdio-drain-in.jsonl";
+    const out_path = "/tmp/zhand-sdk-stdio-drain-out.jsonl";
     defer fsutil.removeFile(io, in_path);
     defer fsutil.removeFile(io, out_path);
 

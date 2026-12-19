@@ -907,9 +907,12 @@ pub var started_at: f64 = 0;
 
 fn defaultModel(a: Allocator, provider: []const u8) J {
     _ = a;
-    if (std.mem.eql(u8, provider, "anthropic")) return JS.str("claude-opus-5-5");
-    if (std.mem.eql(u8, provider, "openai-chat")) return .null;
-    return JS.str(settings.DEFAULT_MODEL);
+    if (providers.preset(provider)) |p| if (p.model.len != 0) return JS.str(p.model);
+    return switch (providers.Kind.parse(provider) catch .responses) {
+        .anthropic => JS.str("claude-opus-5-5"),
+        .chat => .null,
+        .responses => JS.str(settings.DEFAULT_MODEL),
+    };
 }
 
 fn statePath(io: Io, a: Allocator) []const u8 {
@@ -1053,7 +1056,7 @@ fn validateAdvanced(a: Allocator, values: J) ?[]const u8 {
             if (!envNameOk(JS.string(value, "api_key_env") orelse "OPENAI_API_KEY")) return "Choose the environment variable containing the gateway key.";
         } else if (std.mem.eql(u8, key, "provider")) {
             const p = JS.strOf(value) orelse return "Unknown provider.";
-            if (!std.mem.eql(u8, p, "openai-responses") and !std.mem.eql(u8, p, "openai-chat") and !std.mem.eql(u8, p, "anthropic")) return "Unknown provider.";
+            if (p.len == 0 or !providers.isKnown(p)) return "Unknown provider.";
         } else if (std.mem.eql(u8, key, "auth")) {
             const p = JS.strOf(value) orelse return "Unknown authentication method.";
             if (!std.mem.eql(u8, p, "auto") and !std.mem.eql(u8, p, "chatgpt") and !std.mem.eql(u8, p, "api_key") and !std.mem.eql(u8, p, "none")) return "Unknown authentication method.";
@@ -1110,6 +1113,7 @@ fn validateConnection(a: Allocator, config_v: J) union(enum) { ok: J, err: []con
     var cit = config_v.object.iterator();
     while (cit.next()) |e| if (e.value_ptr.* != .null) clean.object.put(a, e.key_ptr.*, e.value_ptr.*) catch {};
     if (JS.get(clean, "provider") == null) JS.putStr(a, &clean, "provider", "openai-responses") catch {};
+    providers.canonicalizeConfig(a, &clean) catch return .{ .err = "Unknown provider." };
     const provider = JS.string(clean, "provider") orelse "openai-responses";
     const auth_mode = JS.string(clean, "auth") orelse "auto";
     if (std.mem.eql(u8, auth_mode, "none") and std.mem.eql(u8, provider, "anthropic")) return .{ .err = "Anthropic Messages currently requires an API key; use an API-key connection." };
@@ -1134,8 +1138,9 @@ pub fn credentialFor(a: Allocator, io: Io, cfg: J) J {
 fn credential(a: Allocator, io: Io, cfg: J) J {
     const provider = JS.string(cfg, "provider") orelse "openai-responses";
     const kind = providers.Kind.parse(provider) catch .responses;
-    const mode = JS.string(cfg, "auth") orelse "auto";
-    var env_name: []const u8 = kind.apiKeyEnv();
+    const configured_mode = JS.string(cfg, "auth") orelse "auto";
+    const mode = if (std.mem.eql(u8, configured_mode, "auto")) providers.presetAuth(provider) else configured_mode;
+    var env_name: []const u8 = providers.presetApiKeyEnv(provider);
     if (JS.get(cfg, "gateway")) |gw| if (gw == .object) {
         if (JS.string(gw, "api_key_env")) |v| {
             if (v.len != 0) env_name = v;
@@ -1162,7 +1167,10 @@ fn credential(a: Allocator, io: Io, cfg: J) J {
             source = "environment";
         } else if (saved) {
             source = "saved";
-        } else if (std.mem.eql(u8, mode, "auto") and std.mem.eql(u8, provider, "openai-responses") and std.mem.eql(u8, JS.string(cfg, "api_base") orelse "https://api.openai.com/v1", "https://api.openai.com/v1") and auth.sessionKeyOverride() == null and auth.Store.hasLogin(io, a)) {
+        } else if (std.mem.eql(u8, mode, "auto") and kind == .responses and
+            std.mem.eql(u8, std.mem.trimEnd(u8, JS.string(cfg, "api_base") orelse providers.presetApiBase(provider), "/"), std.mem.trimEnd(u8, providers.Kind.responses.apiBase(), "/")) and
+            auth.sessionKeyOverride() == null and auth.Store.hasLogin(io, a))
+        {
             source = "sign-in";
         }
         var out = JS.obj();
@@ -1204,6 +1212,7 @@ fn connectionsOverview(io: Io, a: Allocator) Res {
         .{ "chatgpt", "ChatGPT sign-in", "{\"provider\":\"openai-responses\",\"auth\":\"chatgpt\"}" },
         .{ "ollama", "Ollama (local)", "{\"provider\":\"openai-chat\",\"api_base\":\"http://localhost:11434/v1\",\"auth\":\"none\"}" },
         .{ "lmstudio", "LM Studio (local)", "{\"provider\":\"openai-chat\",\"api_base\":\"http://localhost:1234/v1\",\"auth\":\"none\"}" },
+        .{ "vllm", "vLLM (local)", "{\"provider\":\"openai-chat\",\"api_base\":\"http://localhost:8000/v1\",\"auth\":\"none\"}" },
     }) |p| {
         var o = JS.obj();
         JS.putStr(a, &o, "id", p[0]) catch {};
@@ -1274,13 +1283,19 @@ pub fn modelsFor(io: Io, a: Allocator, cwd: []const u8, config_override: ?J) Res
         for (settings.CONNECTION_SETTINGS) |k| _ = cfg_j.object.orderedRemove(k);
         for ([_][]const u8{ "accounts", "model_defaults", "connection_id", "gateway" }) |k| _ = cfg_j.object.orderedRemove(k);
         const provider = JS.string(override, "provider") orelse "openai-responses";
-        const kind = providers.Kind.parse(provider) catch .responses;
+        const chosen = providers.preset(provider) orelse return fail(400, "Unknown provider.");
+        const kind = chosen.kind;
         JS.putStr(a, &cfg_j, "provider", kind.name()) catch {};
-        JS.putStr(a, &cfg_j, "api_base", kind.apiBase()) catch {};
-        JS.putStr(a, &cfg_j, "api_key_env", kind.apiKeyEnv()) catch {};
-        JS.putStr(a, &cfg_j, "auth", "auto") catch {};
+        const preset_base: []const u8 = if (chosen.api_base.len != 0) chosen.api_base else kind.apiBase();
+        if (preset_base.len != 0) JS.putStr(a, &cfg_j, "api_base", preset_base) catch {};
+        JS.putStr(a, &cfg_j, "api_key_env", providers.presetApiKeyEnv(provider)) catch {};
+        JS.putStr(a, &cfg_j, "auth", chosen.auth) catch {};
+        if (chosen.model.len != 0) JS.putStr(a, &cfg_j, "model", chosen.model) catch {};
         var oit = override.object.iterator();
-        while (oit.next()) |e| cfg_j.object.put(a, e.key_ptr.*, e.value_ptr.*) catch {};
+        while (oit.next()) |e| {
+            if (std.mem.eql(u8, e.key_ptr.*, "provider")) continue;
+            cfg_j.object.put(a, e.key_ptr.*, e.value_ptr.*) catch {};
+        }
         if (JS.get(override, "gateway")) |gw| if (gw == .object and gw.object.count() != 0) {
             const model = JS.string(override, "model") orelse settings.DEFAULT_MODEL;
             const route = settings.gatewayRoute(a, model, gw);
@@ -1298,9 +1313,10 @@ pub fn modelsFor(io: Io, a: Allocator, cwd: []const u8, config_override: ?J) Res
     }
     var cfg = config.Config.fromJson(a, cfg_j) catch return fail(400, "Invalid connection configuration.");
     const kind = providers.Kind.of(&cfg) catch return fail(400, "Unknown provider.");
-    const env_name = cfg.text("api_key_env") orelse kind.apiKeyEnv();
+    const configured_name = cfg.text("provider") orelse kind.name();
+    const env_name = cfg.text("api_key_env") orelse providers.presetApiKeyEnv(configured_name);
     const token = auth.sessionKey(io, a, env_name) orelse "";
-    const base = cfg.text("api_base") orelse kind.apiBase();
+    const base = cfg.text("api_base") orelse providers.presetApiBase(configured_name);
     const auth_mode = cfg.text("auth") orelse "auto";
     var models = JS.arr(a);
     if (kind == .anthropic and token.len == 0) return fail(400, "No Anthropic API key: save one in Connections or set the key variable.");
@@ -1407,7 +1423,7 @@ fn connectionMutate(io: Io, a: Allocator, data: J) Res {
             if (JS.get(cfg, "gateway")) |gw| if (gw == .object) if (JS.string(gw, "api_key_env")) |v| if (v.len != 0) {
                 env_name = v;
             };
-            if (env_name.len == 0) env_name = JS.string(cfg, "api_key_env") orelse (providers.Kind.parse(provider) catch providers.Kind.responses).apiKeyEnv();
+            if (env_name.len == 0) env_name = JS.string(cfg, "api_key_env") orelse providers.presetApiKeyEnv(provider);
             if (env_name.len == 0) env_name = "OPENAI_API_KEY";
             const store = auth.Store.init(io, a) catch return fail(500, "Could not open credential store.");
             const trimmed: ?[]const u8 = if (key) |k| std.mem.trim(u8, k, " \t\r\n") else null;

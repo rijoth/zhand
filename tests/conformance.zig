@@ -1,6 +1,6 @@
 const std = @import("std");
 const Io = std.Io;
-const JS = @import("tokencode").json;
+const JS = @import("zhand").json;
 const J = JS.J;
 const exe_path = @import("build_options").exe_path;
 
@@ -52,6 +52,155 @@ const FakeServer = struct {
     }
 };
 
+const FakeChatServer = struct {
+    io: Io,
+    a: std.mem.Allocator,
+    replies: []const []const u8,
+    requests: std.ArrayList([]u8),
+    srv: Io.net.Server,
+
+    fn run(ctx: *FakeChatServer) void {
+        for (ctx.replies) |body| {
+            const stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(ctx.io, &rbuf);
+            var head: [8192]u8 = undefined;
+            var n: usize = 0;
+            while (n < head.len) {
+                const b = r.interface.takeByte() catch break;
+                head[n] = b;
+                n += 1;
+                if (n >= 4 and std.mem.eql(u8, head[n - 4 .. n], "\r\n\r\n")) break;
+            }
+            var content_length: usize = 0;
+            var lines = std.mem.splitSequence(u8, head[0..n], "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                    content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            var raw: std.ArrayList(u8) = .empty;
+            defer raw.deinit(ctx.a);
+            raw.appendSlice(ctx.a, head[0..n]) catch {};
+            var tmp: [4096]u8 = undefined;
+            var left = content_length;
+            while (left > 0) {
+                const want = @min(left, tmp.len);
+                const got = r.interface.readSliceShort(tmp[0..want]) catch break;
+                if (got == 0) break;
+                raw.appendSlice(ctx.a, tmp[0..got]) catch break;
+                left -= got;
+            }
+            ctx.requests.append(ctx.a, raw.toOwnedSlice(ctx.a) catch &.{}) catch {};
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(ctx.io, &wbuf);
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+            w.interface.writeAll(body) catch continue;
+            w.interface.flush() catch {};
+        }
+    }
+};
+
+const SlowSseServer = struct {
+    io: Io,
+    a: std.mem.Allocator,
+    chunks: []const []const u8,
+    delay_ms: u64,
+    requests: std.ArrayList([]u8),
+    srv: Io.net.Server,
+
+    fn run(ctx: *SlowSseServer) void {
+        const stream = ctx.srv.accept(ctx.io) catch return;
+        defer stream.close(ctx.io);
+        var rbuf: [4096]u8 = undefined;
+        var r = stream.reader(ctx.io, &rbuf);
+        var head: [8192]u8 = undefined;
+        var n: usize = 0;
+        while (n < head.len) {
+            const b = r.interface.takeByte() catch break;
+            head[n] = b;
+            n += 1;
+            if (n >= 4 and std.mem.eql(u8, head[n - 4 .. n], "\r\n\r\n")) break;
+        }
+        var content_length: usize = 0;
+        var lines = std.mem.splitSequence(u8, head[0..n], "\r\n");
+        while (lines.next()) |line| {
+            if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10) catch 0;
+            }
+        }
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(ctx.a);
+        var tmp: [4096]u8 = undefined;
+        var left = content_length;
+        while (left > 0) {
+            const want = @min(left, tmp.len);
+            const got = r.interface.readSliceShort(tmp[0..want]) catch break;
+            if (got == 0) break;
+            body.appendSlice(ctx.a, tmp[0..got]) catch break;
+            left -= got;
+        }
+        ctx.requests.append(ctx.a, body.toOwnedSlice(ctx.a) catch &.{}) catch {};
+        var total: usize = 0;
+        for (ctx.chunks) |chunk| total += chunk.len;
+        var wbuf: [4096]u8 = undefined;
+        var w = stream.writer(ctx.io, &wbuf);
+        w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{total}) catch return;
+        for (ctx.chunks, 0..) |chunk, i| {
+            w.interface.writeAll(chunk) catch return;
+            w.interface.flush() catch {};
+            if (i + 1 < ctx.chunks.len) ctx.io.sleep(.fromMilliseconds(@intCast(ctx.delay_ms)), .awake) catch {};
+        }
+    }
+};
+
+fn sseDeltaEvent(a: std.mem.Allocator, text: []const u8) ![]u8 {
+    var delta = JS.obj();
+    try JS.putStr(a, &delta, "type", "response.output_text.delta");
+    try JS.putStr(a, &delta, "delta", text);
+    return std.fmt.allocPrint(a, "data: {s}\n\n", .{JS.compact(a, delta) catch ""});
+}
+
+fn sseFinishEventsWithUsage(a: std.mem.Allocator, full_text: []const u8, input_tokens: i64, cached_tokens: i64, output_tokens: i64) ![]u8 {
+    var part = JS.obj();
+    try JS.putStr(a, &part, "type", "output_text");
+    try JS.putStr(a, &part, "text", full_text);
+    var content = JS.arr(a);
+    try content.array.append(part);
+    var msg = JS.obj();
+    try JS.putStr(a, &msg, "type", "message");
+    try JS.putStr(a, &msg, "id", "m1");
+    try JS.putStr(a, &msg, "role", "assistant");
+    try JS.put(a, &msg, "content", content);
+    var item_done = JS.obj();
+    try JS.putStr(a, &item_done, "type", "response.output_item.done");
+    try JS.putInt(a, &item_done, "output_index", 0);
+    try JS.put(a, &item_done, "item", msg);
+    var done = JS.obj();
+    try JS.putStr(a, &done, "type", "response.completed");
+    var response = JS.obj();
+    try JS.putStr(a, &response, "status", "completed");
+    try JS.putStr(a, &response, "model", "fake-model");
+    var usage = JS.obj();
+    try JS.putInt(a, &usage, "input_tokens", input_tokens);
+    var det = JS.obj();
+    try JS.putInt(a, &det, "cached_tokens", cached_tokens);
+    try JS.put(a, &usage, "input_tokens_details", det);
+    try JS.putInt(a, &usage, "output_tokens", output_tokens);
+    var odet = JS.obj();
+    try JS.putInt(a, &odet, "reasoning_tokens", 0);
+    try JS.put(a, &usage, "output_tokens_details", odet);
+    try JS.put(a, &response, "usage", usage);
+    try JS.put(a, &response, "output", JS.arr(a));
+    try JS.put(a, &done, "response", response);
+    return std.fmt.allocPrint(a, "data: {s}\n\ndata: {s}\n\n", .{ JS.compact(a, item_done) catch "{}", JS.compact(a, done) catch "{}" });
+}
+
+fn sseFinishEvents(a: std.mem.Allocator, full_text: []const u8) ![]u8 {
+    return sseFinishEventsWithUsage(a, full_text, 7, 2, 3);
+}
+
 fn replySse(a: std.mem.Allocator, text: []const u8) ![]u8 {
     var delta = JS.obj();
     try JS.putStr(a, &delta, "type", "response.output_text.delta");
@@ -88,6 +237,23 @@ fn replySse(a: std.mem.Allocator, text: []const u8) ![]u8 {
     try JS.put(a, &response, "output", JS.arr(a));
     try JS.put(a, &done, "response", response);
     return std.fmt.allocPrint(a, "data: {s}\n\ndata: {s}\n\ndata: {s}\n\n", .{ JS.compact(a, delta) catch "", JS.compact(a, item_done) catch "", JS.compact(a, done) catch "" });
+}
+
+fn reasoningReplySse(a: std.mem.Allocator, reasoning: []const u8, text: []const u8) ![]u8 {
+    var added = JS.obj();
+    try JS.putStr(a, &added, "type", "response.reasoning_summary_part.added");
+    var delta = JS.obj();
+    try JS.putStr(a, &delta, "type", "response.reasoning_summary_text.delta");
+    try JS.putStr(a, &delta, "delta", reasoning);
+    var part_done = JS.obj();
+    try JS.putStr(a, &part_done, "type", "response.reasoning_summary_part.done");
+    const tail = try replySse(a, text);
+    return std.fmt.allocPrint(a, "data: {s}\n\ndata: {s}\n\ndata: {s}\n\n{s}", .{
+        JS.compact(a, added) catch "",
+        JS.compact(a, delta) catch "",
+        JS.compact(a, part_done) catch "",
+        tail,
+    });
 }
 
 fn callSse(a: std.mem.Allocator, name: []const u8, args_json: []const u8, call_id: []const u8) ![]u8 {
@@ -160,7 +326,12 @@ fn ptyExpect(fd: c_int, buf: *std.ArrayList(u8), a: std.mem.Allocator, needle: [
 /// The last complete frame written by the TUI in buffer[from..].
 fn lastFrame(a: std.mem.Allocator, bytes: []const u8, from: usize) ![]const u8 {
     const region = bytes[from..];
-    if (std.mem.lastIndexOf(u8, region, "\r\x1b[?25l\x1b[J")) |i| return a.dupe(u8, region[i..]);
+    var best: ?usize = null;
+    if (std.mem.lastIndexOf(u8, region, "\r\x1b[?25l\x1b[J")) |i| best = i;
+    if (std.mem.lastIndexOf(u8, region, "\x1b[?2026h")) |i| {
+        if (best == null or i > best.?) best = i;
+    }
+    if (best) |i| return a.dupe(u8, region[i..]);
     return a.dupe(u8, region);
 }
 
@@ -205,7 +376,7 @@ const PtyProc = struct {
     }
 };
 
-/// Spawns the tokencode binary on a fresh PTY with a 100-column terminal.
+/// Spawns the zhand binary on a fresh PTY with a 100-column terminal.
 fn spawnPtyTui(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_args: []const []const u8) !PtyProc {
     var master: c_int = 0;
     var slave: c_int = 0;
@@ -252,10 +423,15 @@ fn spawnPtyTui(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_a
 const RunOut = struct { rc: u8, stdout: []const u8, stderr: []const u8 };
 
 fn runCli(a: std.mem.Allocator, io: Io, home: []const u8, work: []const u8, args: []const []const u8) !RunOut {
+    return runCliEnv(a, io, home, work, args, &[_][2][]const u8{});
+}
+
+fn runCliEnv(a: std.mem.Allocator, io: Io, home: []const u8, work: []const u8, args: []const []const u8, extra_env: []const [2][]const u8) !RunOut {
     var env_map = try std.process.Environ.createMap(std.testing.environ, a);
     defer env_map.deinit();
     try env_map.put("HOME", home);
     try env_map.put("FREEHAND_HOME", home);
+    for (extra_env) |kv| try env_map.put(kv[0], kv[1]);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(a);
     try argv.append(a, exe_path);
@@ -276,12 +452,12 @@ test "headless text mode prints only the reply on stdout and activity on stderr"
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-home-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-work-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, work);
-    @import("tokencode").fsutil.makePath(io, home);
-    @import("tokencode").fsutil.makePath(io, work);
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-home-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-work-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, work);
+    @import("zhand").fsutil.makePath(io, home);
+    @import("zhand").fsutil.makePath(io, work);
     const sse = try replySse(a, "hello there");
     const responses = [_][]const u8{sse};
     var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
@@ -309,12 +485,12 @@ test "headless --json emits schema 1 events with a final result object" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-home2-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-work2-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, work);
-    @import("tokencode").fsutil.makePath(io, home);
-    @import("tokencode").fsutil.makePath(io, work);
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-home2-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-work2-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, work);
+    @import("zhand").fsutil.makePath(io, home);
+    @import("zhand").fsutil.makePath(io, work);
     const sse = try replySse(a, "json reply");
     const responses = [_][]const u8{sse};
     var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
@@ -368,15 +544,24 @@ test "CLI validation errors exit 2 with actionable text" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-home3-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, home);
-    @import("tokencode").fsutil.makePath(io, home);
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-home3-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, home);
+    @import("zhand").fsutil.makePath(io, home);
     var out = try runCli(a, io, home, "/tmp", &.{ "--effort", "huge", "-p", "x" });
     try std.testing.expectEqual(@as(u8, 2), out.rc);
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "invalid choice") != null);
     out = try runCli(a, io, home, "/tmp", &.{ "-p", "x", "--provider", "openai-chat" });
     try std.testing.expectEqual(@as(u8, 2), out.rc);
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "needs --api-base and --model") != null);
+    out = try runCli(a, io, home, "/tmp", &.{ "-p", "x", "--provider", "ollama" });
+    try std.testing.expectEqual(@as(u8, 2), out.rc);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "needs --model") != null);
+    out = try runCli(a, io, home, "/tmp", &.{ "-p", "x", "--provider", "custom" });
+    try std.testing.expectEqual(@as(u8, 2), out.rc);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "needs --api-base and --model") != null);
+    out = try runCli(a, io, home, "/tmp", &.{ "-p", "x", "--provider", "not-a-provider" });
+    try std.testing.expectEqual(@as(u8, 2), out.rc);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, "invalid choice") != null);
     out = try runCli(a, io, home, "/tmp", &.{"--no-such-flag"});
     try std.testing.expectEqual(@as(u8, 2), out.rc);
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "unrecognized arguments") != null);
@@ -385,7 +570,108 @@ test "CLI validation errors exit 2 with actionable text" {
     try std.testing.expect(std.mem.indexOf(u8, out.stderr, "No task") != null);
     out = try runCli(a, io, home, "/tmp", &.{"--version"});
     try std.testing.expectEqual(@as(u8, 0), out.rc);
-    try std.testing.expect(std.mem.startsWith(u8, out.stdout, "tokencode "));
+    try std.testing.expect(std.mem.startsWith(u8, out.stdout, "zhand "));
+}
+
+test "named provider presets route Chat Completions with built-in endpoint, model and key env" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-presets-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-presets-work-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, work);
+    @import("zhand").fsutil.makePath(io, home);
+    @import("zhand").fsutil.makePath(io, work);
+    const sse1 = "data: {\"id\":\"c1\",\"model\":\"gemini-4-neon\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"gemini says hi\"}}]}\n\ndata: {\"id\":\"c1\",\"model\":\"gemini-4-neon\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
+    const sse2 = "data: {\"id\":\"c2\",\"model\":\"openrouter-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"router says hi\"}}]}\n\ndata: {\"id\":\"c2\",\"model\":\"openrouter-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
+    const sse3 = "data: {\"id\":\"c3\",\"model\":\"deepseek-v4-pro\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"opencode says hi\"}}]}\n\ndata: {\"id\":\"c3\",\"model\":\"deepseek-v4-pro\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
+    const sse4 = "data: {\"id\":\"c4\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"opencode go says hi\"}}]}\n\ndata: {\"id\":\"c4\",\"model\":\"deepseek-v4.1-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2,\"total_tokens\":7}}\n\ndata: [DONE]\n\n";
+    const replies = [_][]const u8{ sse1, sse2, sse3, sse4 };
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeChatServer{ .io = io, .a = std.testing.allocator, .replies = &replies, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeChatServer.run, .{&ctx});
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const extra = [_][2][]const u8{
+        .{ "GEMINI_API_KEY", "gemini-secret-value" },
+        .{ "OPENROUTER_API_KEY", "openrouter-secret-value" },
+        .{ "OPENCODE_API_KEY", "opencode-secret-value" },
+    };
+    // Gemini preset: endpoint from --api-base, default model + GEMINI_API_KEY env picked up automatically.
+    var out = try runCliEnv(a, io, home, work, &.{ "-p", "say hi", "--provider", "gemini", "--api-base", api }, &extra);
+    try std.testing.expectEqual(@as(u8, 0), out.rc);
+    try std.testing.expectEqualStrings("gemini says hi\n", out.stdout);
+    // OpenRouter preset with an explicit model override.
+    out = try runCliEnv(a, io, home, work, &.{ "-p", "say hi", "--provider", "openrouter", "--api-base", api, "--model", "openrouter-model" }, &extra);
+    try std.testing.expectEqual(@as(u8, 0), out.rc);
+    try std.testing.expectEqualStrings("router says hi\n", out.stdout);
+    // OpenCode and OpenCode Go presets: default models + OPENCODE_API_KEY env + OpenCode session header.
+    out = try runCliEnv(a, io, home, work, &.{ "-p", "say hi", "--provider", "opencode", "--api-base", api }, &extra);
+    try std.testing.expectEqual(@as(u8, 0), out.rc);
+    try std.testing.expectEqualStrings("opencode says hi\n", out.stdout);
+    out = try runCliEnv(a, io, home, work, &.{ "-p", "say hi", "--provider", "opencode-go", "--api-base", api }, &extra);
+    try std.testing.expectEqual(@as(u8, 0), out.rc);
+    try std.testing.expectEqualStrings("opencode go says hi\n", out.stdout);
+    try group.await(io);
+    try std.testing.expectEqual(@as(usize, 4), ctx.requests.items.len);
+    const first = ctx.requests.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, first, "POST /v1/chat/completions HTTP/1.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "gemini-secret-value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first, "gemini-4-neon") != null);
+    const second = ctx.requests.items[1];
+    try std.testing.expect(std.mem.indexOf(u8, second, "POST /v1/chat/completions HTTP/1.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "openrouter-secret-value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, second, "openrouter-model") != null);
+    const third = ctx.requests.items[2];
+    try std.testing.expect(std.mem.indexOf(u8, third, "POST /v1/chat/completions HTTP/1.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, third, "opencode-secret-value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, third, "deepseek-v4-pro") != null);
+    const fourth = ctx.requests.items[3];
+    try std.testing.expect(std.mem.indexOf(u8, fourth, "POST /v1/chat/completions HTTP/1.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fourth, "opencode-secret-value") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fourth, "deepseek-v4.1-flash") != null);
+    // OpenCode hosts get the stable session header and an identifying user agent.
+    var saw_session_header = false;
+    var saw_user_agent = false;
+    var req_lines = std.mem.splitSequence(u8, third, "\r\n");
+    while (req_lines.next()) |line| {
+        if (std.ascii.startsWithIgnoreCase(line, "x-opencode-session:")) saw_session_header = true;
+        if (std.ascii.startsWithIgnoreCase(line, "user-agent: zhand")) saw_user_agent = true;
+    }
+    try std.testing.expect(saw_session_header and saw_user_agent);
+    // Sessions were materialized with the canonical protocol kind and resolved preset fields.
+    const sessions_dir = try std.fs.path.join(a, &.{ home, "sessions" });
+    var dir = try Io.Dir.cwd().openDir(io, sessions_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var count_configs: usize = 0;
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const cfg_path = try std.fs.path.join(a, &.{ sessions_dir, entry.name, "config.json" });
+        const cfg = @import("zhand").fsutil.readJson(io, a, cfg_path) orelse continue;
+        count_configs += 1;
+        try std.testing.expectEqualStrings("openai-chat", JS.string(cfg, "provider").?);
+        const model = JS.string(cfg, "model").?;
+        if (std.mem.eql(u8, model, "gemini-4-neon")) {
+            try std.testing.expectEqualStrings("GEMINI_API_KEY", JS.string(cfg, "api_key_env").?);
+            try std.testing.expectEqualStrings(api, JS.string(cfg, "api_base").?);
+        } else if (std.mem.eql(u8, model, "openrouter-model")) {
+            try std.testing.expectEqualStrings("OPENROUTER_API_KEY", JS.string(cfg, "api_key_env").?);
+            try std.testing.expectEqualStrings(api, JS.string(cfg, "api_base").?);
+        } else if (std.mem.eql(u8, model, "deepseek-v4-pro") or std.mem.eql(u8, model, "deepseek-v4.1-flash")) {
+            try std.testing.expectEqualStrings("OPENCODE_API_KEY", JS.string(cfg, "api_key_env").?);
+            try std.testing.expectEqualStrings(api, JS.string(cfg, "api_base").?);
+        } else return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(@as(usize, 4), count_configs);
 }
 
 test "interactive TUI shows, filters and completes the slash command menu" {
@@ -394,12 +680,12 @@ test "interactive TUI shows, filters and completes the slash command menu" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui-home-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui-work-{s}", .{@import("tokencode").core.randomHex(io, a, 6) catch "000000"});
-    defer @import("tokencode").fsutil.removeTree(io, work);
-    @import("tokencode").fsutil.makePath(io, home);
-    @import("tokencode").fsutil.makePath(io, work);
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui-home-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui-work-{s}", .{@import("zhand").core.randomHex(io, a, 6) catch "000000"});
+    defer @import("zhand").fsutil.removeTree(io, work);
+    @import("zhand").fsutil.makePath(io, home);
+    @import("zhand").fsutil.makePath(io, work);
 
     var master: c_int = 0;
     var slave: c_int = 0;
@@ -492,10 +778,10 @@ test "interactive TUI history, Ctrl-R, bracketed paste, CJK, images, secret logi
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const tk = @import("tokencode");
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui2-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui2-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
     defer tk.fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui2-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui2-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
     tk.fsutil.makePath(io, work);
@@ -567,6 +853,34 @@ test "interactive TUI history, Ctrl-R, bracketed paste, CJK, images, secret logi
         try std.testing.expect(removed == .null);
     }
 
+    // Bare /login opens a picker with ChatGPT and every service, then saves the chosen service's key.
+    mark = buf.items.len;
+    ptySend(pty.master, "/login\r");
+    try ptyExpect(pty.master, &buf, a, "Sign in with ChatGPT or save an API key", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "Google Gemini", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "DeepSeek", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "GEMINI_API_KEY", mark, 3000);
+    const picker_total = try std.fmt.allocPrint(a, "1 of {d}", .{@import("zhand").connections.SERVICES.len + 1});
+    try ptyExpect(pty.master, &buf, a, picker_total, mark, 3000);
+    // Moving the selection redraws in place: 13 lines (title + 10 rows + count + footer), cursor up 12.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[B");
+    try ptyExpect(pty.master, &buf, a, "\x1b[12A", mark, 3000);
+    const picker_second = try std.fmt.allocPrint(a, "2 of {d}", .{@import("zhand").connections.SERVICES.len + 1});
+    try ptyExpect(pty.master, &buf, a, picker_second, mark, 3000);
+    // OpenAI -> Anthropic -> OpenRouter -> Gemini.
+    ptySend(pty.master, "\x1b[B\x1b[B\x1b[B\r");
+    try ptyExpect(pty.master, &buf, a, "API key for Google Gemini", mark, 3000);
+    ptySend(pty.master, "gem-secret-456\r");
+    try ptyExpect(pty.master, &buf, a, "Saved Google Gemini", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "gem-secret-456") == null);
+    const auth_gem = tk.fsutil.readJson(io, a, auth_path) orelse return error.TestUnexpectedResult;
+    const gem_val = JS.getPath(auth_gem, &.{ "api_keys", "GEMINI_API_KEY" }) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(gem_val == .string and std.mem.eql(u8, gem_val.string, "gem-secret-456"));
+    mark = buf.items.len;
+    ptySend(pty.master, "/logout gemini\r");
+    try ptyExpect(pty.master, &buf, a, "Removed the saved Google Gemini API key.", mark, 3000);
+
     // Effort and model pickers open with the current choice selected and apply Enter.
     mark = buf.items.len;
     ptySend(pty.master, "/effort \r");
@@ -603,10 +917,10 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const tk = @import("tokencode");
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui3-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui3-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
     defer tk.fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui3-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui3-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
     tk.fsutil.makePath(io, work);
@@ -617,7 +931,7 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     try JS.putStr(a, &cmd1_obj, "command", "printf '\\033[31mred\\033[0m\\nsecond\\nthird\\n'; printf 'changed\\n' > change.txt");
     try JS.putStr(a, &cmd1_obj, "description", "Print colored lines");
     const sse1 = try callSse(a, "bash", try JS.compact(a, cmd1_obj), "call_1");
-    const sse2 = try replySse(a, "# Result\n\n**done**");
+    const sse2 = try reasoningReplySse(a, "**Inspecting the layout**\n\nChecking the Markdown path.", "# Result\n\n**done**");
     var cmd2_obj = JS.obj();
     try JS.putStr(a, &cmd2_obj, "command", "printf 'changed2\\n' > change2.txt");
     try JS.putStr(a, &cmd2_obj, "description", "Second command");
@@ -651,10 +965,17 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
 
     mark = buf.items.len;
+    ptySend(pty.master, "/thinking full\r");
+    try ptyExpect(pty.master, &buf, a, "Reasoning summaries: full", mark, 5000);
+    mark = buf.items.len;
     ptySend(pty.master, "run the tool\r");
     try ptyExpect(pty.master, &buf, a, "Print colored lines", mark, 10000);
     try ptyExpect(pty.master, &buf, a, "red … (+3 lines)", mark, 10000);
-    try ptyExpect(pty.master, &buf, a, "\x1b[1;36mResult\x1b[0m", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, " ◇ ", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "Inspected the layout", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "Checking the Markdown path.", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, " ● ", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "\x1b[1;4mResult\x1b[0m", mark, 10000);
     try ptyExpect(pty.master, &buf, a, "\x1b[1mdone\x1b[0m", mark, 10000);
     // Tool ANSI output was folded/sanitized: no red SGR from the command reaches the terminal.
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[31m") == null);
@@ -705,10 +1026,10 @@ test "interactive TUI /race picker shows a bounded review and defaults to not ap
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const tk = @import("tokencode");
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui4-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui4-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
     defer tk.fsutil.removeTree(io, home);
-    const work = try std.fmt.allocPrint(a, "/tmp/tokencode-conf-tui4-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui4-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
     tk.fsutil.makePath(io, work);
@@ -745,6 +1066,205 @@ test "interactive TUI /race picker shows a bounded review and defaults to not ap
     ptySend(pty.master, "\r");
     try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
     try std.testing.expect(std.mem.indexOf(u8, buf.items, "race applied") == null);
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+fn lastSyncFrame(bytes: []const u8, from: usize) []const u8 {
+    const region = bytes[from..];
+    const start = std.mem.lastIndexOf(u8, region, "\x1b[?2026h") orelse return "";
+    return region[start..];
+}
+
+test "interactive TUI shows the in-place live pending preview above the input" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui5-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui5-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    const chunk1 = try sseDeltaEvent(a, "partial \x1b[31mpending");
+    const chunk2 = try sseDeltaEvent(a, " words");
+    const tail = try sseFinishEventsWithUsage(a, "partial pending words\n\nfinal **done**", 40_000, 0, 200);
+    const final_chunk = try std.fmt.allocPrint(a, "{s}{s}", .{ try sseDeltaEvent(a, "\n\nfinal **done**"), tail });
+    const chunks = [_][]const u8{ chunk1, chunk2, final_chunk };
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = SlowSseServer{ .io = io, .a = std.testing.allocator, .chunks = &chunks, .delay_ms = 600, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, SlowSseServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"gpt-6-astra\",\"api_base\":\"{s}\",\"auth\":\"none\",\"reasoning_effort\":\"max\",\"context_window\":100000}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+    // The stylized boxed input and footer are always present while waiting for input, not only
+    // during a streaming turn.
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "╭") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "Ask anything · / commands · @ files") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "gpt-6-astra · max") != null);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "go\r");
+    // While the first delta is held open, the unfinished block is shown as a plain-text
+    // pending preview inside the live region, above the boxed input and footer.
+    try ptyExpect(pty.master, &buf, a, "partial pending", mark, 5000);
+    const frame1 = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "\x1b[?2026h") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "\x1b[J") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "\x1b[31m") == null);
+    const pending_at = std.mem.indexOf(u8, frame1, "partial pending") orelse return error.TestUnexpectedResult;
+    const input_at = std.mem.indexOf(u8, frame1, "› ") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(pending_at < input_at);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "Writing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "╭") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "gpt-6-astra · max") != null);
+    // Before the first response reports usage there is no context bar or cost yet.
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "context ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "$0.") == null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, "partial pending words") == null);
+
+    // The second delta repaints the same live region in place rather than appending a frame.
+    try ptyExpect(pty.master, &buf, a, "partial pending words", mark, 5000);
+    const frame2 = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, frame2, "\x1b[J") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, frame2, "● partial pending"));
+    try std.testing.expect(std.mem.indexOf(u8, frame2, "● partial pending words") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame2, "partial pending words words") == null);
+
+    // Finishing the block commits the rendered Markdown above the live area and clears it.
+    try ptyExpect(pty.master, &buf, a, "\x1b[1mdone\x1b[0m", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "● partial pending words", mark, 5000);
+    // After the turn the live region returns to the same stylized idle input, not a bare prompt.
+    try ptyExpect(pty.master, &buf, a, "Ask anything · / commands · @ files", mark, 5000);
+    const idle_again = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, idle_again, "╭") != null);
+    try std.testing.expect(std.mem.indexOf(u8, idle_again, "› ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, idle_again, "gpt-6-astra · max") != null);
+    // After the turn, the status bar reports 40k/100k = 40% context (6 of 16 cells filled) and
+    // the $0.41 cost computed from gpt-6-astra's built-in rates.
+    try std.testing.expect(std.mem.indexOf(u8, idle_again, "context ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, idle_again, "  40%") != null);
+    try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, idle_again, "━"));
+    try std.testing.expect(std.mem.indexOf(u8, idle_again, "$0.41") != null);
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 1), ctx.requests.items.len);
+}
+
+test "interactive TUI @ shows project file/folder completion drop-down" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui6-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui6-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    for ([_][]const u8{
+        "src/main.rs",       "src/tui/mod.rs", "README.md",
+        "docs/读我.md",
+        "node_modules/x.js", "build/out.txt",  ".hidden/secret.txt",
+    }) |rel| {
+        try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, rel }), "", null);
+    }
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "@");
+    try ptyExpect(pty.master, &buf, a, "README.md", mark, 5000);
+    const all_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, all_frame, "src/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_frame, "src/main.rs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_frame, "docs/读我.md") != null);
+    try std.testing.expect(std.mem.indexOf(u8, all_frame, "folder") != null);
+    // Hidden, dependency and build trees are not offered.
+    try std.testing.expect(std.mem.indexOf(u8, all_frame, "node_modules") == null);
+    try std.testing.expect(std.mem.indexOf(u8, all_frame, "x.js") == null);
+    try std.testing.expect(std.mem.indexOf(u8, all_frame, "build/") == null);
+    try std.testing.expect(std.mem.indexOf(u8, all_frame, "secret.txt") == null);
+
+    // Typing filters the dropdown as the query grows.
+    mark = buf.items.len;
+    ptySend(pty.master, "sr");
+    try ptyExpect(pty.master, &buf, a, "src/main.rs", mark, 5000);
+    const filtered_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, filtered_frame, "src/main.rs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered_frame, "src/tui/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered_frame, "README.md") == null);
+
+    // Tab accepts the folder, keeps the menu open and drills into its contents.
+    mark = buf.items.len;
+    ptySend(pty.master, "\t");
+    try ptyExpect(pty.master, &buf, a, "src/tui/", mark, 5000);
+    const folder_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, folder_frame, "@src/") != null);
+    try std.testing.expect(std.mem.indexOf(u8, folder_frame, "src/tui/mod.rs") != null);
+
+    // Another folder Tab, then a file Tab inserts the path plus a space and closes the menu.
+    mark = buf.items.len;
+    ptySend(pty.master, "\t");
+    try ptyExpect(pty.master, &buf, a, "src/tui/mod.rs", mark, 5000);
+    const nested_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, nested_frame, "@src/tui/") != null);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "\t");
+    try ptyExpect(pty.master, &buf, a, "› @src/tui/mod.rs ", mark, 5000);
+    const done_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, done_frame, "› @src/tui/mod.rs ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, done_frame, "❯") == null);
+    try std.testing.expect(std.mem.indexOf(u8, done_frame, "╭") != null);
+
+    // An @ inside another word does not open the file dropdown.
+    ptySend(pty.master, "\x03");
+    try ptyExpect(pty.master, &buf, a, "Ask anything · / commands · @ files", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "user@example.com");
+    try ptyExpect(pty.master, &buf, a, "› user@example.com", mark, 5000);
+    const email_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, email_frame, "README.md") == null);
+    try std.testing.expect(std.mem.indexOf(u8, email_frame, "❯") == null);
+
+    ptySend(pty.master, "\x03");
     ptySend(pty.master, "/quit\r");
     const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
     pty.reaped = true;

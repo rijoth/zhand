@@ -4,7 +4,7 @@
 //! match byte-for-byte.
 const std = @import("std");
 const Io = std.Io;
-const tk = @import("tokencode");
+const tk = @import("zhand");
 const JS = tk.json;
 const J = JS.J;
 const exe_path = @import("build_options").exe_path;
@@ -140,7 +140,7 @@ fn removeEnvPrefixes(a: std.mem.Allocator, map: anytype) void {
     var doomed: std.ArrayList([]const u8) = .empty;
     defer doomed.deinit(a);
     for (map.keys()) |k| {
-        if (std.mem.startsWith(u8, k, "FREEHAND_") or std.mem.startsWith(u8, k, "OPENAI_") or std.mem.startsWith(u8, k, "ANTHROPIC_") or std.mem.startsWith(u8, k, "TOKENCODE_")) doomed.append(a, k) catch {};
+        if (std.mem.startsWith(u8, k, "FREEHAND_") or std.mem.startsWith(u8, k, "OPENAI_") or std.mem.startsWith(u8, k, "ANTHROPIC_") or std.mem.startsWith(u8, k, "ZHAND_")) doomed.append(a, k) catch {};
     }
     for (doomed.items) |k| _ = map.array_hash_map.fetchOrderedRemove(k);
 }
@@ -252,7 +252,7 @@ fn normalizeMetaOpts(a: std.mem.Allocator, raw: []const u8, placeholder_sha: boo
         } else if (std.mem.eql(u8, key, "session_id")) {
             e.value_ptr.* = JS.str("SESSION");
         } else if (std.mem.eql(u8, key, "src_hash")) {
-            e.value_ptr.* = JS.str("tokencode");
+            e.value_ptr.* = JS.str("zhand");
         } else if (placeholder_sha and std.mem.eql(u8, key, "transcript_sha")) {
             e.value_ptr.* = JS.str("SHA");
         }
@@ -288,7 +288,7 @@ test "legacy flags-off runtime is prompt, request, transcript and state compatib
     defer arena.deinit();
     const a = arena.allocator();
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-diff-{s}", .{rnd});
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-diff-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, root);
     const sse = try replySse(a, "hello there");
     const responses = [_][]const u8{ sse, sse };
@@ -331,7 +331,7 @@ test "legacy flags-off bash tool turn matches Orig request, transcript and journ
     defer arena.deinit();
     const a = arena.allocator();
     const rnd = tk.core.randomHex(io, a, 6) catch "000000";
-    const root = try std.fmt.allocPrint(a, "/tmp/tokencode-diff-tool-{s}", .{rnd});
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-diff-tool-{s}", .{rnd});
     defer tk.fsutil.removeTree(io, root);
     const args_json = "{\"command\":\"echo hello\",\"description\":\"Print greeting\"}";
     const call = try callSse(a, "bash", args_json, "call_1");

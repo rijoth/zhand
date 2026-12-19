@@ -7,7 +7,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", "0.1.1");
 
-    const lib_mod = b.addModule("tokencode", .{
+    const lib_mod = b.addModule("zhand", .{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
@@ -21,17 +21,17 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "tokencode", .module = lib_mod },
+            .{ .name = "zhand", .module = lib_mod },
             .{ .name = "build_options", .module = options.createModule() },
         },
     });
-    const exe = b.addExecutable(.{ .name = "tokencode", .root_module = exe_mod });
+    const exe = b.addExecutable(.{ .name = "zhand", .root_module = exe_mod });
     b.installArtifact(exe);
 
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     if (b.args) |args| run_cmd.addArgs(args);
-    const run_step = b.step("run", "Run tokencode");
+    const run_step = b.step("run", "Run zhand");
     run_step.dependOn(&run_cmd.step);
 
     const unit = b.addTest(.{ .name = "unit", .root_module = lib_mod });
@@ -44,7 +44,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "tokencode", .module = lib_mod }},
+        .imports = &.{.{ .name = "zhand", .module = lib_mod }},
     });
     const integration = b.addTest(.{ .name = "integration", .root_module = integration_mod });
     const run_integration = b.addRunArtifact(integration);
@@ -52,14 +52,14 @@ pub fn build(b: *std.Build) void {
     integration_step.dependOn(&run_integration.step);
 
     const web_opts = b.addOptions();
-    web_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "tokencode"));
+    web_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "zhand"));
     const web_mod = b.createModule(.{
         .root_source_file = b.path("tests/web.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "tokencode", .module = lib_mod },
+            .{ .name = "zhand", .module = lib_mod },
             .{ .name = "build_options", .module = web_opts.createModule() },
         },
     });
@@ -70,14 +70,14 @@ pub fn build(b: *std.Build) void {
     web_step.dependOn(&run_web.step);
 
     const conf_opts = b.addOptions();
-    conf_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "tokencode"));
+    conf_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "zhand"));
     const conf_mod = b.createModule(.{
         .root_source_file = b.path("tests/conformance.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "tokencode", .module = lib_mod },
+            .{ .name = "zhand", .module = lib_mod },
             .{ .name = "build_options", .module = conf_opts.createModule() },
         },
     });
@@ -87,33 +87,33 @@ pub fn build(b: *std.Build) void {
     const conf_step = b.step("test-conformance", "Provider/session/web/TUI conformance");
     conf_step.dependOn(&run_conf.step);
 
-    const c_mod = b.addModule("tokencode_c", .{
+    const c_mod = b.addModule("zhand_c", .{
         .root_source_file = b.path("src/c_api.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    const c_lib = b.addLibrary(.{ .linkage = .static, .name = "tokencode", .root_module = c_mod });
+    const c_lib = b.addLibrary(.{ .linkage = .static, .name = "zhand", .root_module = c_mod });
     b.installArtifact(c_lib);
-    c_lib.installHeader(b.path("include/tokencode.h"), "tokencode.h");
+    c_lib.installHeader(b.path("include/zhand.h"), "zhand.h");
     const c_shared_mod = b.createModule(.{
         .root_source_file = b.path("src/c_api.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    const c_shared = b.addLibrary(.{ .linkage = .dynamic, .name = "tokencode", .root_module = c_shared_mod });
+    const c_shared = b.addLibrary(.{ .linkage = .dynamic, .name = "zhand", .root_module = c_shared_mod });
     b.installArtifact(c_shared);
 
     const ext_opts = b.addOptions();
-    ext_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "tokencode"));
+    ext_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "zhand"));
     const ext_mod = b.createModule(.{
         .root_source_file = b.path("tests/extensions.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "tokencode", .module = lib_mod },
+            .{ .name = "zhand", .module = lib_mod },
             .{ .name = "build_options", .module = ext_opts.createModule() },
         },
     });
@@ -125,14 +125,14 @@ pub fn build(b: *std.Build) void {
 
     // Dedicated suites select focused checks from the existing roots.
     const pty_opts = b.addOptions();
-    pty_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "tokencode"));
+    pty_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "zhand"));
     const pty_mod = b.createModule(.{
         .root_source_file = b.path("tests/conformance.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "tokencode", .module = lib_mod },
+            .{ .name = "zhand", .module = lib_mod },
             .{ .name = "build_options", .module = pty_opts.createModule() },
         },
     });
@@ -181,7 +181,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "tokencode", .module = lib_mod }},
+        .imports = &.{.{ .name = "zhand", .module = lib_mod }},
     });
     const fuzz_test = b.addTest(.{ .name = "fuzz-smoke", .root_module = fuzz_mod });
     const run_fuzz = b.addRunArtifact(fuzz_test);
@@ -189,7 +189,7 @@ pub fn build(b: *std.Build) void {
     fuzz_step.dependOn(&run_fuzz.step);
 
     const golden_opts = b.addOptions();
-    golden_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "tokencode"));
+    golden_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "zhand"));
     golden_opts.addOption([]const u8, "source_root", b.pathFromRoot("."));
     const golden_mod = b.createModule(.{
         .root_source_file = b.path("tests/golden.zig"),
@@ -197,7 +197,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "tokencode", .module = lib_mod },
+            .{ .name = "zhand", .module = lib_mod },
             .{ .name = "build_options", .module = golden_opts.createModule() },
         },
     });
@@ -212,7 +212,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{.{ .name = "tokencode", .module = lib_mod }},
+        .imports = &.{.{ .name = "zhand", .module = lib_mod }},
     });
     const crash_test = b.addTest(.{ .name = "crash-recovery", .root_module = crash_mod });
     const run_crash = b.addRunArtifact(crash_test);
@@ -224,7 +224,7 @@ pub fn build(b: *std.Build) void {
         "--target-dir", b.pathFromRoot(".zig-cache/orig-target"), "--offline",       "--locked",
     });
     const diff_opts = b.addOptions();
-    diff_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "tokencode"));
+    diff_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "zhand"));
     diff_opts.addOption([]const u8, "ref_bin", b.pathFromRoot(".zig-cache/orig-target/debug/tokencode"));
     const diff_mod = b.createModule(.{
         .root_source_file = b.path("tests/differential.zig"),
@@ -232,7 +232,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
         .imports = &.{
-            .{ .name = "tokencode", .module = lib_mod },
+            .{ .name = "zhand", .module = lib_mod },
             .{ .name = "build_options", .module = diff_opts.createModule() },
         },
     });

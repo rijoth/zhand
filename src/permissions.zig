@@ -987,7 +987,7 @@ test "call digest normalization, approval states, binding and preview redaction"
     const io = std.testing.io;
     const rnd = try core.randomHex(io, std.testing.allocator, 6);
     defer std.testing.allocator.free(rnd);
-    const home = try std.fmt.allocPrint(std.testing.allocator, "/tmp/tokencode-perm-test-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(std.testing.allocator, "/tmp/zhand-perm-test-{s}", .{rnd});
     defer std.testing.allocator.free(home);
     fsutil.removeTree(io, home);
     fsutil.makePath(io, home);
@@ -1087,7 +1087,7 @@ test "effective policy intersects global, session, agent and fails closed on mal
     const io = std.testing.io;
     const rnd = try core.randomHex(io, std.testing.allocator, 6);
     defer std.testing.allocator.free(rnd);
-    const home = try std.fmt.allocPrint(std.testing.allocator, "/tmp/tokencode-perm-eff-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(std.testing.allocator, "/tmp/zhand-perm-eff-{s}", .{rnd});
     defer std.testing.allocator.free(home);
     fsutil.removeTree(io, home);
     fsutil.makePath(io, home);
@@ -1124,7 +1124,7 @@ test "broker wait returns approved once and canceled on interrupt" {
     const io = std.testing.io;
     const rnd = try core.randomHex(io, std.testing.allocator, 6);
     defer std.testing.allocator.free(rnd);
-    const home = try std.fmt.allocPrint(std.testing.allocator, "/tmp/tokencode-perm-wait-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(std.testing.allocator, "/tmp/zhand-perm-wait-{s}", .{rnd});
     defer std.testing.allocator.free(home);
     fsutil.removeTree(io, home);
     fsutil.makePath(io, home);

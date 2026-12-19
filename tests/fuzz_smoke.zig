@@ -2,7 +2,7 @@
 //! failures reproduce exactly; inputs are bounded and allocator-backed arenas reset per case.
 const std = @import("std");
 const Io = std.Io;
-const tk = @import("tokencode");
+const tk = @import("zhand");
 const JS = tk.json;
 const J = JS.J;
 
@@ -140,7 +140,7 @@ test "fuzz smoke mcp schema, expansion, and result codecs" {
         "{\"content\":[{\"type\":\"text\",\"text\":\"hello\"},{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///x\",\"text\":\"abc\"}},{\"type\":\"resource_link\",\"uri\":\"https://example.test/x\"}],\"structuredContent\":{\"ok\":true}}",
         "{\"type\":\"object\",\"properties\":{\"a\":{\"$ref\":\"#/defs/x\"}},\"additionalProperties\":false}",
     };
-    const media = "/tmp/tokencode-fuzz-mcp-media";
+    const media = "/tmp/zhand-fuzz-mcp-media";
     tk.fsutil.removeTree(std.testing.io, media);
     defer tk.fsutil.removeTree(std.testing.io, media);
     for (0..160) |_| {

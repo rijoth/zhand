@@ -1,4 +1,4 @@
-//! Embedded web assets copied from the freehand/tokencode web workbench (licenses preserved beside them).
+//! Embedded web assets copied from the freehand/zhand web workbench (licenses preserved beside them).
 const std = @import("std");
 pub const File = struct { path: []const u8, mime: []const u8, data: []const u8 };
 pub const files = [_]File{
@@ -24,7 +24,7 @@ pub const files = [_]File{
     .{ .path = "/suggestions.js", .mime = "text/javascript; charset=utf-8", .data = @embedFile("web/suggestions.js") },
     .{ .path = "/terminal.js", .mime = "text/javascript; charset=utf-8", .data = @embedFile("web/terminal.js") },
     .{ .path = "/timeline.js", .mime = "text/javascript; charset=utf-8", .data = @embedFile("web/timeline.js") },
-    .{ .path = "/tokencode.css", .mime = "text/css; charset=utf-8", .data = @embedFile("web/tokencode.css") },
+    .{ .path = "/zhand.css", .mime = "text/css; charset=utf-8", .data = @embedFile("web/zhand.css") },
     .{ .path = "/welcome-motion.js", .mime = "text/javascript; charset=utf-8", .data = @embedFile("web/welcome-motion.js") },
     .{ .path = "/workbench.css", .mime = "text/css; charset=utf-8", .data = @embedFile("web/workbench.css") },
     .{ .path = "/workbench.js", .mime = "text/javascript; charset=utf-8", .data = @embedFile("web/workbench.js") },

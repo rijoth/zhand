@@ -1,4 +1,4 @@
-# TokenCode Zig Redesign — Implementation Plan
+# zhand Zig Redesign — Implementation Plan
 
 | Field | Value |
 |---|---|
@@ -66,7 +66,7 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
-    const lib_mod = b.addModule("tokencode", .{
+    const lib_mod = b.addModule("zhand", .{
         .root_source_file = b.path("src/lib.zig"),
         .target = target,
         .optimize = optimize,
@@ -77,9 +77,9 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
-        .imports = &.{.{ .name = "tokencode", .module = lib_mod }},
+        .imports = &.{.{ .name = "zhand", .module = lib_mod }},
     });
-    const exe = b.addExecutable(.{ .name = "tokencode", .root_module = exe_mod });
+    const exe = b.addExecutable(.{ .name = "zhand", .root_module = exe_mod });
     b.installArtifact(exe);
 
     const unit = b.addTest(.{ .name = "unit", .root_module = lib_mod });
@@ -124,7 +124,7 @@ The real build will add separate test roots/modules for integration suites and g
 | Web once available | `zig build run -- web --no-open --port 0` |
 | Release-shaped build | `zig build -Doptimize=ReleaseSafe` |
 | Verify reference untouched | `git -C Orig status --short` (must print nothing) |
-| Optional baseline Rust tests | `cd Orig && CARGO_TARGET_DIR=/tmp/tokencode-rust-target cargo test --locked` (read-only source; output outside) |
+| Optional baseline Rust tests | `cd Orig && CARGO_TARGET_DIR=/tmp/zhand-rust-target cargo test --locked` (read-only source; output outside) |
 
 Test step names are contracts: each phase adds suites to the relevant step and CI invokes `zig build test` for blocking tests, with stress/fuzz/bench scheduled separately. A missing suite step must not be added as a no-op that reports success; steps exist only when tests exist.
 
@@ -575,7 +575,7 @@ Global DoD plus scripted headless-like engine runs and cancellation/session reco
 **Deliverables**
 
 - Real bash tool, process runner/spooler, workspace/path primitives, registry/executor/validator, permissions/approval/redactor, env policy, hook runner.
-- Minimal but genuine `tokencode -p` headless turn with API-key/env credentials and real bash.
+- Minimal but genuine `zhand -p` headless turn with API-key/env credentials and real bash.
 - Security/process integration suites and updated ADRs if behavior defaults differ from Orig.
 
 **Tests required**
@@ -630,7 +630,7 @@ Global DoD plus real headless turn with bash succeeds against a fake provider; s
 - Live transcript edit adoption: hash/revision watcher at all original points, tail semantics, candidate validation, diff/event/journal/trace/estimate updates, pending acceptance/revert on 400, conflict-safe replacement/compaction abort.
 - Context builder: environment block (OS/cwd/shell/date/git root), personal/project AGENTS/CLAUDE files, trust gating, skills front matter/discovery/path listing, MCP note generation, truncation limits, interactive suffix/prompt placeholders.
 - Compaction: settings/threshold/reserve/keep recent/model overrides; prepare/cut/split; summary requests without tools; validate/non-reducing rejection; archive; trace edit; concurrency/edit guard; events/journals/accounting.
-- Trace full writer/reader/verify/replay/edit/cache-point markers, CLI-ready data; export timeline/Markdown/HTML with stored CSS/assets/images/compaction notes; stats aggregation for TokenCode/FreeHand/Codex/Claude logs and pricing.
+- Trace full writer/reader/verify/replay/edit/cache-point markers, CLI-ready data; export timeline/Markdown/HTML with stored CSS/assets/images/compaction notes; stats aggregation for zhand/FreeHand/Codex/Claude logs and pricing.
 - Auth store: auth.json layout/modes/lock, OAuth PKCE loopback callback/state/nonce/ID-token checks/client ID rules/plan scope, token refresh rotation/margin/terminal errors, logout revoke; saved API keys precedence/session override; private host_id.
 - Connections/profiles/gateway routes; model list refresh, Anthropic model pagination/API headers, models.dev catalog sync, context-window lookup, pricing tables/generated tables.
 - Config reload/validation persistence through locked save; settings merge for new sessions and model overrides; profiles sync.
@@ -718,7 +718,7 @@ Global DoD plus parity backend data/services pass; minimal `-p` now uses full co
 - **6.1 Application service facade.** Finalize typed operations used by all interfaces: open/create/fork/session list; submit/queue/approval/cancel; subscribe/resume; config get/patch; compact/context/export. Ensure interfaces never construct Agent directly. Add command/result DTOs and error mapping; tests calling facade in-process.
 - **6.2 CLI parser/dispatch.** Port every flag/subcommand/usage/help/default validation from Orig CLI and account/sessions/trace/stats/skills commands; preserve stdout/stderr/exit codes. Add `--approval-policy` only as an explicit extension if approved in Q2; default parity. Tests table-drive parse success/failure and help text essentials; no clap-style dependency.
 - **6.3 Headless text/JSON.** Implement new/resume/fork flows, first-run context/task.md, credential/check before request, hooks attach/post_turn, output buffering semantics, NDJSON schema 1 event mapping (`session`, `text`, `reasoning`, `model_call`, `tool_start`, `tool_end`, `context_edit`, `retry`, `compaction*`, `result`), stdout-only final for text mode, errors to stderr/result. Golden tests from Orig `cli/print.rs`/JSON event tests and fake-server E2E; interruption exit/status and cancellation cleanup.
-- **6.4 Runtime/container mode.** Implement `tokencode runtime` using `$FREEHAND_SESSION`/default, injected prompt/config/task, crash recording on early stop, SIGINT translation. Test crash reason/result file and no interactive assumptions.
+- **6.4 Runtime/container mode.** Implement `zhand runtime` using `$FREEHAND_SESSION`/default, injected prompt/config/task, crash recording on early stop, SIGINT translation. Test crash reason/result file and no interactive assumptions.
 - **6.5 TUI core primitives.** Implement terminal raw-mode/cleanup (cursor/paste/color/OSC background where available), incremental key/paste decoder, UTF-8 editor with layout/history/kill/yank/word/soft-wrap/CJK/`$EDITOR`, generated width tables/tests, safe Markdown renderer/sanitizer. Unit tests pure; PTY tests restoration/split reads/resize.
 - **6.6 TUI reducer/render/presenter.** Implement typed event->view reducer; scrollback emission; bottom live region/activity/queue/input/menu/footer/context bar/cost/usage; tool card state by call ID with bounded live tail; approvals serialized dialog; pickers; notices; turn boundaries. Coalesce deltas without blocking input; no raw model control sequences. Snapshot tests different sizes/colors/modes plus PTY full-turn/stop/resume/queue tests.
 - **6.7 Commands and session navigation.** Implement built-in slash commands/aliases and usercommands/skills expansion, `@` index, `/copy`/export/context editor, model/effort/thinking/theme changes through service/config, session new/fork/resume/rename, `!` shell sharing/status, trust prompt and skills/mcp lists (MCP list can show configured servers before client Phase 7). Clearly retain original unported commands (`/diff`, `/undo`, rewind, in-session login) as typed “not available” until Phase 10 rather than fake them. Preserve original pause/busy command rules and queued input behavior.
@@ -837,8 +837,8 @@ Global DoD plus complete CLI/headless/TUI parity without web/MCP; all existing t
 
 The wrappers are real existing deliverables, not the agent core. Preserve their host code and workflow while replacing the embedded service binary; do not let wrapper work alter core semantics.
 
-- **7D.1 macOS WKWebView host.** Keep `desktop/macos/main.swift`, `Info.plist`, icons, native folder/save/notification bridge, menu/localization behavior, and lifecycle that starts/stops `tokencode web`. Update `desktop/macos/build.sh` to package the Zig release binary (universal/arch as supported), retain ad-hoc/Developer ID signing variables and bundle layout/licensing. Add a smoke test/checklist on a macOS runner that launches the app's service with a temp `$FREEHAND_HOME`, verifies the page loads and service stops on quit; notarization remains a Phase 11 distribution task when signing credentials exist.
-- **7D.2 Android wrapper.** Keep the existing Java WebView, `Agent`/`AgentService` foreground-service, trust bootstrap, notification, file-picker, and restart behavior. Update `mobile/android/build.sh` to cross-compile the Zig binary for the Android target (verify Zig 0.16 Android libc/linker support in a Phase 7 spike), package it under the required `libtokencode.so`/native-library path or an equivalent executable strategy that Android permits, and retain PATH/shell/cert env setup. Provide an emulator/device smoke checklist: start web service, load UI with auth token, run a fake-model turn, background service survives, stop cleans process; if no runner exists, at minimum build/lint APK and document the manual check. If Zig cannot target an Android executable that Android will launch, stop and resolve (cross-compile fix or documented blocker) rather than claiming parity.
+- **7D.1 macOS WKWebView host.** Keep `desktop/macos/main.swift`, `Info.plist`, icons, native folder/save/notification bridge, menu/localization behavior, and lifecycle that starts/stops `zhand web`. Update `desktop/macos/build.sh` to package the Zig release binary (universal/arch as supported), retain ad-hoc/Developer ID signing variables and bundle layout/licensing. Add a smoke test/checklist on a macOS runner that launches the app's service with a temp `$FREEHAND_HOME`, verifies the page loads and service stops on quit; notarization remains a Phase 11 distribution task when signing credentials exist.
+- **7D.2 Android wrapper.** Keep the existing Java WebView, `Agent`/`AgentService` foreground-service, trust bootstrap, notification, file-picker, and restart behavior. Update `mobile/android/build.sh` to cross-compile the Zig binary for the Android target (verify Zig 0.16 Android libc/linker support in a Phase 7 spike), package it under the required `libzhand.so`/native-library path or an equivalent executable strategy that Android permits, and retain PATH/shell/cert env setup. Provide an emulator/device smoke checklist: start web service, load UI with auth token, run a fake-model turn, background service survives, stop cleans process; if no runner exists, at minimum build/lint APK and document the manual check. If Zig cannot target an Android executable that Android will launch, stop and resolve (cross-compile fix or documented blocker) rather than claiming parity.
 - **7D.3 Shared assets/licenses.** Keep native wrapper licenses (MIT/FreeHand), icons/notices, and model icon/web embedded assets consistent between CLI and wrappers. Do not ship dev paths or credentials.
 
 **Acceptance:** both wrapper build scripts consume the Zig binary rather than Cargo; host UI/bridge source remains behaviorally intact; macOS smoke and Android build/device-or-documented-manual smoke are recorded in the M4 parity report. These requirements do not block Linux/macOS terminal parity if a mobile SDK is unavailable in CI, but the parity row remains visibly open until its build/smoke evidence exists.
@@ -969,7 +969,7 @@ Global DoD plus proposed multi-agent gate; feature disabled by default and parit
 - **9.7 Selector.** Implement versioned selection policy: hard gates, required validation, optional objective weights, judge scores/thresholds/tie rules, deterministic tie hash/order, `needs_human` on low confidence/no eligible. Pure property tests for score boundaries/ties/malformed judge output/no eligible; identities not used in score.
 - **9.8 Apply service.** Implement separate authorization/lease/verification: target still at expected base/revision, safeguard snapshot, dry-run/temp-index apply, path/mode validation, actual apply, post-apply checks, rollback on failure, idempotent decision digest. Tests target moved/conflict/dirty after race/crash mid-apply/rollback/reapply/idempotent success; no racer writes target.
 - **9.9 Cancellation/accounting/recovery/cleanup.** Wire race/racer cancel/deadline, child process cancellation, judge/validation stop, state barriers, ledger finalize/release unused, events. Sidecar recovery marks interrupted, lists orphan worktrees, never auto-applies. Cleanup preserves artifacts/winner patch, removes temp workspace only when safe; cleanup failure recorded. Tests cancel at every state, double cancel/late completions, budget reconciliation, crash restart, cleanup failures.
-- **9.10 Experimental UX.** Add `tokencode race` and TUI `/race`/status/picker behind `-Dexperimental-race` or runtime flag default off; progress per racer, validation/judge summaries, winner review, explicit Apply/Deny; web endpoint/UI additive after API Phase 10 can reuse service. Ensure parity tests/flags off unaffected; docs label experimental/proposed.
+- **9.10 Experimental UX.** Add `zhand race` and TUI `/race`/status/picker behind `-Dexperimental-race` or runtime flag default off; progress per racer, validation/judge summaries, winner review, explicit Apply/Deny; web endpoint/UI additive after API Phase 10 can reuse service. Ensure parity tests/flags off unaffected; docs label experimental/proposed.
 
 **Deliverables**
 
@@ -1101,7 +1101,7 @@ Global DoD plus the acceptance criteria for each subphase actually claimed as de
 - **10C.1 Versioned command/DTO layer.** Implement typed DTOs/errors/idempotency/pagination independent of legacy web/CLI objects; API v1 route table over app service; auth middleware reuse; schema snapshot tests; compatibility legacy routes unchanged.
 - **10C.2 Resumable SSE and session APIs.** Add cursor/replay/resync/backpressure, session/turn/approval/context/config/export endpoints, explicit feature capability health; ensure sequence journal/buffer semantics across closes/restarts (retained window policy). Tests reconnect at every gap/overflow, duplicate idempotency key, authorization, no drops/reordering.
 - **10C.3 A2A adapter.** Pin an A2A specification version after review; implement Agent Card (no secret/path leaks), JSON-RPC task/message/stream/get/cancel mapping to top-level agents/sessions, artifact/file bounds, auth/tenant/owner mapping, per-task workspace/policy/budget/concurrency, rate limits, audit. Disabled by default, no personal token exposure. Contract/security tests incl cross-tenant, cancellation, input-required approval, malformed parts, SSRF/file exfil attempts. Remote transport via reverse proxy TLS; no native public bind by default.
-- **10C.4 SDK.** Stabilize public Zig `tokencode` module API for embedders; add stdio JSON-RPC SDK mode exposing v1 commands/events with bounded framing/backpressure/cancellation/shutdown. Generate/author docs for language-neutral clients. Optional C ABI only if justified by a concrete consumer; otherwise defer. Tests echo same domain outcome across CLI/web/SDK, protocol version errors, concurrent requests.
+- **10C.4 SDK.** Stabilize public Zig `zhand` module API for embedders; add stdio JSON-RPC SDK mode exposing v1 commands/events with bounded framing/backpressure/cancellation/shutdown. Generate/author docs for language-neutral clients. Optional C ABI only if justified by a concrete consumer; otherwise defer. Tests echo same domain outcome across CLI/web/SDK, protocol version errors, concurrent requests.
 - **10C.5 Workflow engine.** Implement trusted versioned workflow definitions and bounded executor over AgentManager/tools/approvals (sequential/parallel fan-out/wait rules, typed branches, retries/budgets, cancellation, durable step journal, no arbitrary code). Integrate via app/API/CLI with feature flag. Tests graph validation/cycle, limits, failure/cancel/resume, no privilege expansion, deadlock caps.
 - **10C.6 Team/webhook adapters (conditional).** If prioritized, implement as out-of-process/optional adapters over SDK/API (identity mapping, signed webhook verification/replay protection/idempotency, rate limits, artifact links, explicit policy). No core dependency on a chat vendor. Tests signature/replay/tenant isolation. Otherwise defer with decision.
 
@@ -1155,7 +1155,7 @@ Cross-cutting: `src/core/*` ownership/cancellation/events review, `src/process/*
 - **11.6 Compatibility/upgrade validation.** Run checked-in goldens + optional differential against Orig/FreeHand + cross-directory resume using v1 shared home. Verify mixed-version file handling (Rust/FreeHand reading Zig files), v2 sidecar isolation, auth refresh interop, trace reader compatibility. Write upgrade/migration/rollback and downgrade-limitations docs (especially if v2 features used, newer schemas, default permission changes).
 - **11.7 Platform scope.** Finalize Linux/macOS packaging and CI. If Windows is in the release scope, execute a separate portability subproject (not a checkbox here): path/case/ACL/locks, console signals, ConPTY, Windows process/Job Object/sandbox, shell tool semantics, Git, web server, tests. It may ship as a later release if Q3 says so. The existing macOS and Android wrapper behavior is already preserved in Phase 7D; new iOS/desktop shells or broader mobile productization remain out unless separately scoped; web assets remain embeddable for a wrapper.
 - **11.8 Packaging/distribution.** Reproducible release builds, version/commit metadata, static/runtime dependency declaration, embedded asset licenses, no debug secrets, deterministic-ish build notes, checksums/signatures where distribution requires, install/update docs. No auto-update service unless separately designed/security-reviewed.
-- **11.9 Documentation and release notes.** User migration guide from Rust TokenCode: session compatibility, new default/security profile, changed mechanisms (in-process turns, TERM grace kill, Ctrl-C semantics), commands parity/known gaps, experimental flags, data locations. Maintain feature matrix statuses, ADR decisions/open questions resolved. Security guide and threat model pointer.
+- **11.9 Documentation and release notes.** User migration guide from Rust TokenCode to `zhand`: session compatibility, new default/security profile, changed mechanisms (in-process turns, TERM grace kill, Ctrl-C semantics), commands parity/known gaps, experimental flags, data locations. Maintain feature matrix statuses, ADR decisions/open questions resolved. Security guide and threat model pointer.
 - **11.10 Release gates and rollback.** Freeze scope, run full CI matrix/blocks, sign release checklist, tag candidate, smoke test install on supported platforms, verify rollback of migration/backups and no writes to reference. Publish known issues/deferred list.
 
 **Deliverables**
@@ -1241,7 +1241,7 @@ Verification references are repositories of tests/commands from §§4–5 and th
 | S12 | MCP configuration/context note and env expansion | `mcp.rs`, `session.rs` | 5, 7 | D | Config parse/expand/note snapshot tests |
 | S13 | Custom prompt replacements (`{transcript_path}`, `{image_part}`), interactive suffix, prompt reload policy | `load_prompt`, `session.rs::PROMPT` | 3, 5 | D | Prompt-specific tests/goldens |
 | S14 | Export timeline to Markdown/HTML with images, diffs, compaction/edit notes, CSS, escaping | `export.rs`, `webui.rs`, golden files | 5, 6 | D | All Orig golden export fixtures byte-identical; TUI/CLI command tests |
-| S15 | Stats across TokenCode/FreeHand, Codex, Claude Code logs with pricing | `stats.rs`, `pricing.rs` | 5, 6 | D | Golden stats fixtures + date/by-model/filter tests |
+| S15 | Stats across zhand/FreeHand, Codex, Claude Code logs with pricing | `stats.rs`, `pricing.rs` | 5, 6 | D | Golden stats fixtures + date/by-model/filter tests |
 | S16 | Title/next-message suggestions via one-shot model call; auto-title in web, settings off/cache/cancel | `suggestions.rs`, `_oneshot` | 7 | D | Fake model one-shot tests, slots/cancel/title cleaning; web integration |
 | S17 | Credentials/settings errors and locked settings writes/profiles | `settings.rs`, `auth.rs` | 5 | D | Broken settings refusal, lock/profile sync, secret-mode tests |
 | S18 | Trace CLI (`trace`, `--request`, `--verify`, output) and session/trace export stats commands | `tracecmd.rs`, `sessions.rs`, `stats.rs` | 6 | D | Golden trace/session/stats CLI tests incl tamper/missing |
@@ -1273,7 +1273,7 @@ Verification references are repositories of tests/commands from §§4–5 and th
 | I20 | Integrated PTY terminals: create/read/scrollback/UTF-8/resize/write/close/owner cleanup; web terminal renderer | `terminals.rs`, `web/terminal.js` | 7 | G (Unix) | Real PTY tests + browser JS unit/integration; Windows ConPTY later |
 | I21 | Web image attachments up to 8/4 MB, storage, provider parts, image_file endpoint | `control.rs`, `webui.rs`, `server.rs` | 7 | D | Upload limits/format/storage/provider-part tests |
 | I22 | Model icons page data/endpoints and header/footer/theme/web polish | `modelicons.rs`, `web/*.css/js` | 7 | D | API shape/golden assets, static CSP; unchanged UI screenshot/manual smoke |
-| I23 | macOS WKWebView app hosting/starting `tokencode web`, native panels/notifications/menus/lifecycle | `desktop/macos/main.swift`, `build.sh` | 7D | G (macOS runner) | Build packages Zig binary; app launch/service smoke checklist on macOS |
+| I23 | macOS WKWebView app hosting/starting `zhand web`, native panels/notifications/menus/lifecycle | `desktop/macos/main.swift`, `build.sh` | 7D | G (macOS runner) | Build packages Zig binary; app launch/service smoke checklist on macOS |
 | I24 | Android WebView app + foreground service + packaged executable/trust bootstrap | `mobile/android/java`, `build.sh` | 7D | G (Android SDK/device) | Cross-compiled Zig binary packaged; APK build/device-or-documented smoke |
 | I25 | Existing exported assets/licenses (CopyFreeHand/FreeHand license, icons, fonts, model icons) | `LICENSE*`, `web/*.LICENSE`, build.rs | 0, 7, 11 | D | License inventory/embedding check in packaging |
 

@@ -101,8 +101,8 @@ pub fn postSigned(io: Io, a: Allocator, url: []const u8, secret: []const u8, eve
     const sig_header = std.fmt.allocPrint(a, "sha256={s}", .{sig}) catch return .{ .err = "out of memory" };
     const headers = [_]std.http.Header{
         .{ .name = "Content-Type", .value = "application/json" },
-        .{ .name = "X-TokenCode-Timestamp", .value = ts },
-        .{ .name = "X-TokenCode-Signature", .value = sig_header },
+        .{ .name = "X-Zhand-Timestamp", .value = ts },
+        .{ .name = "X-Zhand-Signature", .value = sig_header },
     };
     switch (http.requestSimple(io, a, .POST, url, &headers, body) catch |e| return .{ .err = @errorName(e) }) {
         .response => |r| return .{ .ok = r.status },

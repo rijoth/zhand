@@ -57,11 +57,26 @@ fn readLine(io: Io, a: Allocator) ?[]const u8 {
     return a.dupe(u8, std.mem.trim(u8, line.items, " \t\r\n")) catch null;
 }
 
-fn serviceChoices() [17][]const u8 {
-    var names: [17][]const u8 = undefined;
+fn serviceChoices() [connections.SERVICES.len + 1][]const u8 {
+    var names: [connections.SERVICES.len + 1][]const u8 = undefined;
     names[0] = "chatgpt";
     for (connections.SERVICES, 1..) |s, i| names[i] = s.name;
     return names;
+}
+
+fn wantsHelp(args: []const []const u8) bool {
+    for (args) |x| if (std.mem.eql(u8, x, "-h") or std.mem.eql(u8, x, "--help")) return true;
+    return false;
+}
+
+fn serviceList(a: Allocator) []const u8 {
+    var text: std.ArrayList(u8) = .empty;
+    text.appendSlice(a, "chatgpt") catch return "chatgpt";
+    for (connections.SERVICES) |s| {
+        text.appendSlice(a, "|") catch return text.items;
+        text.appendSlice(a, s.name) catch return text.items;
+    }
+    return text.items;
 }
 
 fn planLine(a: Allocator) []const u8 {
@@ -175,6 +190,11 @@ fn saveKey(io: Io, a: Allocator, label: []const u8, provider: ?[]const u8, name:
 }
 
 pub fn runLogin(io: Io, a: Allocator, args: []const []const u8) i32 {
+    if (wantsHelp(args)) {
+        outln(io, "usage: zhand login [--key-env NAME] [--default] [--new-account] [--port PORT] [--no-browser] SERVICE");
+        outln(io, std.fmt.allocPrint(a, "services: {s}", .{serviceList(a)}) catch "services: chatgpt");
+        return 0;
+    }
     const parsed = switch (cliargs.parse(a, "login", args, &.{ "--key-env", "--port" }, &.{ "--default", "--new-account", "--no-browser" }) catch return 2) {
         .ok => |p| p,
         .code => |c| return c,
@@ -185,7 +205,7 @@ pub fn runLogin(io: Io, a: Allocator, args: []const []const u8) i32 {
     var port: u16 = auth.DEFAULT_PORT;
     if (parsed.value("--port")) |p| {
         port = std.fmt.parseInt(u16, p, 10) catch {
-            errln(io, std.fmt.allocPrint(a, "tokencode login: error: argument --port: invalid int value: '{s}'", .{p}) catch "");
+            errln(io, std.fmt.allocPrint(a, "zhand login: error: argument --port: invalid int value: '{s}'", .{p}) catch "");
             return 2;
         };
     }
@@ -207,9 +227,9 @@ pub fn runLogin(io: Io, a: Allocator, args: []const []const u8) i32 {
                     const prov = target.provider orelse "";
                     const base = if (connections.service(service)) |s| s.api_base else "";
                     if (base.len == 0) {
-                        outln(io, std.fmt.allocPrint(a, "Use it with `tokencode --provider {s}`, or make it the default: `tokencode login {s} --default`.", .{ prov, service }) catch "");
+                        outln(io, std.fmt.allocPrint(a, "Use it with `zhand --provider {s}`, or make it the default: `zhand login {s} --default`.", .{ prov, service }) catch "");
                     } else {
-                        outln(io, std.fmt.allocPrint(a, "Use it with `tokencode --provider {s} --api-base {s} --api-key-env {s}`, or make it the default: `tokencode login {s} --default`.", .{ prov, base, target.name, service }) catch "");
+                        outln(io, std.fmt.allocPrint(a, "Use it with `zhand --provider {s} --api-base {s} --api-key-env {s}`, or make it the default: `zhand login {s} --default`.", .{ prov, base, target.name, service }) catch "");
                     }
                 }
                 return 0;
@@ -259,11 +279,11 @@ pub fn runLogin(io: Io, a: Allocator, args: []const []const u8) i32 {
     };
     outln(io, std.fmt.allocPrint(a, "Signed in with ChatGPT as {s}.", .{who}) catch "");
     if (!JS.truthy(JS.get(acct, "plan_usage") orelse .null)) {
-        outln(io, "Plan usage was not granted, so tokencode cannot use your ChatGPT plan with this sign-in. Run `tokencode login` again and allow it, or use your own API key (`tokencode login openai`).");
+        outln(io, "Plan usage was not granted, so zhand cannot use your ChatGPT plan with this sign-in. Run `zhand login` again and allow it, or use your own API key (`zhand login openai`).");
         return 1;
     }
     if (ok.first) {
-        outln(io, std.fmt.allocPrint(a, "\nYou're using your ChatGPT plan\ntokencode's requests count toward your ChatGPT plan usage. You can cap its weekly share or check your usage at {s}\n", .{auth.USAGE_URL}) catch "");
+        outln(io, std.fmt.allocPrint(a, "\nYou're using your ChatGPT plan\nzhand's requests count toward your ChatGPT plan usage. You can cap its weekly share or check your usage at {s}\n", .{auth.USAGE_URL}) catch "");
     }
     outln(io, planLine(a));
     if (parsed.flag("--default")) {
@@ -283,6 +303,11 @@ pub fn runLogin(io: Io, a: Allocator, args: []const []const u8) i32 {
 }
 
 pub fn runLogout(io: Io, a: Allocator, args: []const []const u8) i32 {
+    if (wantsHelp(args)) {
+        outln(io, "usage: zhand logout [--key-env NAME] SERVICE");
+        outln(io, std.fmt.allocPrint(a, "services: {s}", .{serviceList(a)}) catch "services: chatgpt");
+        return 0;
+    }
     const parsed = switch (cliargs.parse(a, "logout", args, &.{"--key-env"}, &.{}) catch return 2) {
         .ok => |p| p,
         .code => |c| return c,
@@ -348,12 +373,12 @@ pub fn runStatus(io: Io, a: Allocator, args: []const []const u8) i32 {
         outln(io, std.fmt.allocPrint(a, "Signed in with ChatGPT as {s}", .{who}) catch "");
         if (JS.truthy(JS.get(ac, "plan_usage") orelse .null)) {
             outln(io, planLine(a));
-        } else outln(io, "Plan usage is not enabled for this sign-in; run `tokencode login` again and allow it.");
+        } else outln(io, "Plan usage is not enabled for this sign-in; run `zhand login` again and allow it.");
         const left = (JS.numberField(ac, "expires_at") orelse 0.0) - core.now();
         if (left > 0) {
             outln(io, std.fmt.allocPrint(a, "Access token: valid for {d} min (refreshed automatically)", .{@as(i64, @intFromFloat(@floor(left / 60.0)))}) catch "");
         } else outln(io, "Access token: expired (refreshed automatically)");
-    } else outln(io, "Not signed in with ChatGPT (`tokencode login`).");
+    } else outln(io, "Not signed in with ChatGPT (`zhand login`).");
     const saved = store.apiKeys();
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(a);
@@ -379,7 +404,7 @@ pub fn runStatus(io: Io, a: Allocator, args: []const []const u8) i32 {
             outln(io, std.fmt.allocPrint(a, "API key {s}: {s}", .{ name, if (in_env) "environment" else "saved" }) catch "");
         }
     }
-    if (found == 0) outln(io, "No API keys (`tokencode login openai`, `tokencode login anthropic`, or the environment).");
+    if (found == 0) outln(io, "No API keys (`zhand login openai`, `zhand login anthropic`, or the environment).");
     const cfg = settings.loadSettings(io, a);
     const provider = if (JS.string(cfg, "provider")) |p| (if (p.len != 0) p else "openai-responses") else "openai-responses";
     outln(io, std.fmt.allocPrint(a, "Provider of new sessions: {s}{s}", .{ provider, if (settings.gateway(cfg) != null) " (through the gateway in config.json)" else "" }) catch "");
@@ -407,12 +432,17 @@ pub fn runStatus(io: Io, a: Allocator, args: []const []const u8) i32 {
 }
 
 pub fn runModels(io: Io, a: Allocator, args: []const []const u8) i32 {
+    if (wantsHelp(args)) {
+        outln(io, "usage: zhand models [--provider NAME] [--sync] [--catalog-url URL]");
+        outln(io, std.fmt.allocPrint(a, "providers: {s}", .{providers.CHOICES_HELP}) catch "providers: openai-responses, anthropic, openai-chat");
+        return 0;
+    }
     const parsed = switch (cliargs.parse(a, "models", args, &.{ "--provider", "--catalog-url" }, &.{"--sync"}) catch return 2) {
         .ok => |p| p,
         .code => |c| return c,
     };
     if (parsed.value("--provider")) |p| {
-        if (cliargs.choice("models", "--provider", p, &providers.NAMES)) |code| return code;
+        if (cliargs.choice("models", "--provider", p, &providers.PRESET_NAMES)) |code| return code;
     }
     if (parsed.flag("--sync")) {
         const url = parsed.value("--catalog-url");
@@ -443,18 +473,21 @@ pub fn runModels(io: Io, a: Allocator, args: []const []const u8) i32 {
     const configured = if (JS.string(config_j, "provider")) |p| (if (p.len != 0) p else "openai-responses") else "openai-responses";
     const name = requested orelse configured;
     const prov = providers.Kind.parse(name) catch {
-        errln(io, std.fmt.allocPrint(a, "unknown provider '{s}'; choose one of openai-responses, anthropic, openai-chat", .{name}) catch "");
+        errln(io, std.fmt.allocPrint(a, "unknown provider '{s}'; choose one of {s}", .{ name, providers.CHOICES_HELP }) catch "");
         return 1;
     };
-    const mine = std.mem.eql(u8, configured, name);
+    const chosen = providers.preset(name);
+    const mine = std.mem.eql(u8, providers.identityName(configured), providers.identityName(name));
     const base: []const u8 = blk: {
         if (gateway) |g| if (JS.string(g, "api_base")) |b| if (JS.truthy(JS.str(b))) break :blk b;
         if (mine) if (JS.string(config_j, "api_base")) |b| if (b.len != 0) break :blk b;
+        if (chosen) |pr| if (pr.api_base.len != 0) break :blk pr.api_base;
         break :blk prov.apiBase();
     };
     const env_name: []const u8 = blk: {
         if (gateway) |g| if (JS.string(g, "api_key_env")) |b| if (JS.truthy(JS.str(b))) break :blk b;
         if (mine) if (JS.string(config_j, "api_key_env")) |b| if (b.len != 0) break :blk b;
+        if (chosen) |pr| if (pr.api_key_env.len != 0) break :blk pr.api_key_env;
         break :blk prov.apiKeyEnv();
     };
     if (base.len == 0) {
@@ -467,7 +500,7 @@ pub fn runModels(io: Io, a: Allocator, args: []const []const u8) i32 {
     };
     var listed: std.ArrayList(auth.ModelEntry) = .empty;
     defer listed.deinit(a);
-    if (std.mem.eql(u8, name, providers.Kind.responses.name()) and gateway == null and auth.Store.hasLogin(io, a)) {
+    if (prov == .responses and gateway == null and auth.Store.hasLogin(io, a)) {
         const access = store.accessToken(false) catch {
             errln(io, "Could not list models: cannot refresh sign-in");
             return 1;
@@ -493,12 +526,14 @@ pub fn runModels(io: Io, a: Allocator, args: []const []const u8) i32 {
                 return 1;
             },
         }
-        _ = models.refreshModels(io, a, token, base, name) catch {};
+        _ = models.refreshModels(io, a, token, base, prov.name()) catch {};
     } else {
         const key = auth.sessionKey(io, a, env_name);
         if (key == null and std.mem.eql(u8, std.mem.trimEnd(u8, base, "/"), std.mem.trimEnd(u8, prov.apiBase(), "/"))) {
             var cfg_tmp = JS.obj();
             JS.putStr(a, &cfg_tmp, "provider", name) catch {};
+            JS.putStr(a, &cfg_tmp, "api_key_env", env_name) catch {};
+            providers.canonicalizeConfig(a, &cfg_tmp) catch {};
             const cfg_c = config.Config.fromJson(a, cfg_tmp) catch config.Config{ .v = cfg_tmp, .a = a };
             if (settings.credentialsProblem(io, a, &cfg_c)) |m| {
                 errln(io, m);
@@ -506,8 +541,8 @@ pub fn runModels(io: Io, a: Allocator, args: []const []const u8) i32 {
             return 1;
         }
         const used_key = key orelse "";
-        if (std.mem.eql(u8, name, providers.Kind.anthropic.name())) {
-            const refreshed = models.refreshModels(io, a, used_key, base, name) catch |e| {
+        if (prov == .anthropic) {
+            const refreshed = models.refreshModels(io, a, used_key, base, prov.name()) catch |e| {
                 errln(io, std.fmt.allocPrint(a, "Could not list models: {s}", .{@errorName(e)}) catch "");
                 return 1;
             };
@@ -561,12 +596,12 @@ pub fn runSessions(io: Io, a: Allocator, args: []const []const u8) i32 {
     var limit: i64 = 30;
     if (parsed.value("--limit")) |l| {
         limit = std.fmt.parseInt(i64, l, 10) catch {
-            errln(io, std.fmt.allocPrint(a, "tokencode sessions: error: argument --limit: invalid int value: '{s}'", .{l}) catch "");
+            errln(io, std.fmt.allocPrint(a, "zhand sessions: error: argument --limit: invalid int value: '{s}'", .{l}) catch "");
             return 2;
         };
     }
     if (parsed.positional.items.len > 2) {
-        errln(io, std.fmt.allocPrint(a, "tokencode sessions: error: unrecognized arguments: {s}", .{parsed.positional.items[2]}) catch "");
+        errln(io, std.fmt.allocPrint(a, "zhand sessions: error: unrecognized arguments: {s}", .{parsed.positional.items[2]}) catch "");
         return 2;
     }
     if (std.mem.eql(u8, action, "rm") or std.mem.eql(u8, action, "export")) {
@@ -574,7 +609,7 @@ pub fn runSessions(io: Io, a: Allocator, args: []const []const u8) i32 {
         const dir_opt: ?[]const u8 = if (id) |sid| (session.find(io, a, sid) catch null) else null;
         const dir = dir_opt orelse {
             const quoted = if (id) |sid| (JS.pyRepr(a, sid) catch sid) else "None";
-            errln(io, std.fmt.allocPrint(a, "No single session matches {s} (see `tokencode sessions`).", .{quoted}) catch "");
+            errln(io, std.fmt.allocPrint(a, "No single session matches {s} (see `zhand sessions`).", .{quoted}) catch "");
             return 1;
         };
         const name = std.fs.path.basename(dir);
@@ -702,7 +737,7 @@ fn turnEnd(io: Io, a: Allocator, fields: J) i32 {
     return 0;
 }
 
-/// `tokencode _turn SESSION_DIR`: one turn of a session for the web server, in its own process.
+/// `zhand _turn SESSION_DIR`: one turn of a session for the web server, in its own process.
 pub fn runTurnRole(io: Io, a: Allocator, args: []const []const u8) i32 {
     core.installSigint();
     if (args.len == 0) return 2;

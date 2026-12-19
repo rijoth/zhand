@@ -327,7 +327,7 @@ pub fn note(a: Allocator, names: []const []const u8, command: []const u8) ![]u8 
 
 pub fn ownCommand(a: Allocator) []const u8 {
     _ = a;
-    return "tokencode";
+    return "zhand";
 }
 
 pub fn contextNote(io: Io, a: Allocator, cwd: []const u8) ?[]const u8 {
@@ -352,12 +352,12 @@ const sse = @import("providers/sse.zig");
 const providers = @import("providers.zig");
 
 pub const USAGE =
-    \\usage: tokencode mcp [list]
-    \\       tokencode mcp add NAME [--url URL] [--header NAME=VALUE]... [--env NAME=VALUE]... [--persistent] [-- COMMAND [ARGS...]]
-    \\       tokencode mcp remove NAME
-    \\       tokencode mcp status [--json]
-    \\       tokencode mcp tools NAME [TOOL] [--json] [--timeout SECONDS]
-    \\       tokencode mcp call NAME TOOL ['{"key": "value"}' | -] [--timeout SECONDS]
+    \\usage: zhand mcp [list]
+    \\       zhand mcp add NAME [--url URL] [--header NAME=VALUE]... [--env NAME=VALUE]... [--persistent] [-- COMMAND [ARGS...]]
+    \\       zhand mcp remove NAME
+    \\       zhand mcp status [--json]
+    \\       zhand mcp tools NAME [TOOL] [--json] [--timeout SECONDS]
+    \\       zhand mcp call NAME TOOL ['{"key": "value"}' | -] [--timeout SECONDS]
     \\
 ;
 pub const DAEMON_IDLE_S: f64 = 300.0;
@@ -435,7 +435,7 @@ const Stdio = struct {
             if (cw.len != 0) cwd_opt = .{ .path = cw };
         }
         const rnd = core.randomHex(io, a, 6) catch "000000";
-        const err_path = std.fmt.allocPrint(a, "/tmp/tokencode-mcp-err-{s}", .{rnd}) catch return .{ .err = "out of memory" };
+        const err_path = std.fmt.allocPrint(a, "/tmp/zhand-mcp-err-{s}", .{rnd}) catch return .{ .err = "out of memory" };
         const err_file = Io.Dir.cwd().createFile(io, err_path, .{ .truncate = true }) catch return .{ .err = "cannot create stderr file" };
         var child = std.process.spawn(io, .{
             .argv = argv_list.items,
@@ -645,7 +645,7 @@ const HttpTransport = struct {
         defer headers_buf.deinit(self.a);
         headers_buf.append(self.a, .{ .name = "Content-Type", .value = "application/json" }) catch {};
         headers_buf.append(self.a, .{ .name = "Accept", .value = "application/json, text/event-stream" }) catch {};
-        headers_buf.append(self.a, .{ .name = "User-Agent", .value = "tokencode/0.1.1" }) catch {};
+        headers_buf.append(self.a, .{ .name = "User-Agent", .value = "zhand/0.1.1" }) catch {};
         for (self.headers) |h| headers_buf.append(self.a, .{ .name = h.name, .value = h.value }) catch {};
         if (self.session) |s| headers_buf.append(self.a, .{ .name = "Mcp-Session-Id", .value = s }) catch {};
         if (self.version) |v| headers_buf.append(self.a, .{ .name = "MCP-Protocol-Version", .value = v }) catch {};
@@ -767,7 +767,7 @@ pub const Client = struct {
         JS.putStr(self.a, &params, "protocolVersion", PROTOCOL) catch {};
         JS.put(self.a, &params, "capabilities", JS.obj()) catch {};
         var ci = JS.obj();
-        JS.putStr(self.a, &ci, "name", "tokencode") catch {};
+        JS.putStr(self.a, &ci, "name", "zhand") catch {};
         JS.putStr(self.a, &ci, "version", "0.1.1") catch {};
         JS.put(self.a, &params, "clientInfo", ci) catch {};
         const hello = switch (self.request("initialize", params)) {
@@ -955,7 +955,7 @@ pub fn socketPath(io: Io, a: Allocator, name: []const u8, spec: J) ![]u8 {
     const path = try std.fmt.allocPrint(a, "{s}/{s}-{s}.sock", .{ root, short.items, short_sig });
     if (path.len > SOCKET_PATH_LIMIT) {
         const uid = std.c.getuid();
-        return std.fmt.allocPrint(a, "/tmp/tokencode-mcp-{d}-{s}.sock", .{ uid, short_sig });
+        return std.fmt.allocPrint(a, "/tmp/zhand-mcp-{d}-{s}.sock", .{ uid, short_sig });
     }
     return path;
 }
@@ -1337,7 +1337,7 @@ fn base64DecodeBounded(a: Allocator, text: []const u8, max_bytes: usize) ?[]u8 {
 
 fn freshTempDir(io: Io, a: Allocator) []const u8 {
     const rnd = core.randomHex(io, a, 6) catch "000000";
-    const dir = std.fmt.allocPrint(a, "/tmp/tokencode-mcp-{s}", .{rnd}) catch "/tmp";
+    const dir = std.fmt.allocPrint(a, "/tmp/zhand-mcp-{s}", .{rnd}) catch "/tmp";
     fsutil.makePath(io, dir);
     return dir;
 }
@@ -1631,7 +1631,7 @@ pub fn runCli(io: Io, a: Allocator, args: []const []const u8) i32 {
                 };
                 writeStdoutLn(io, std.fmt.allocPrint(a, "{s}  {s}{s}", .{ srv.name, desc, tags.items }) catch "");
             }
-            if (known.len == 0) writeStdoutLn(io, "No MCP servers. Add one with `tokencode mcp add NAME -- COMMAND [ARGS...]` or `tokencode mcp add NAME --url URL`.");
+            if (known.len == 0) writeStdoutLn(io, "No MCP servers. Add one with `zhand mcp add NAME -- COMMAND [ARGS...]` or `zhand mcp add NAME --url URL`.");
             return 0;
         }
         if (reports_list.len == 0) writeStdoutLn(io, "No MCP servers configured.");
@@ -1693,7 +1693,7 @@ pub fn runCli(io: Io, a: Allocator, args: []const []const u8) i32 {
             writeStderrLn(io, msg);
             return 2;
         }
-        writeStdoutLn(io, std.fmt.allocPrint(a, "Added {s}: {s}\nNew sessions are told about it; `tokencode mcp tools {s}` checks that it answers.", .{ name, describe(a, spec) catch "", name }) catch "");
+        writeStdoutLn(io, std.fmt.allocPrint(a, "Added {s}: {s}\nNew sessions are told about it; `zhand mcp tools {s}` checks that it answers.", .{ name, describe(a, spec) catch "", name }) catch "");
         return 0;
     }
     if (std.mem.eql(u8, action, "remove")) {
@@ -1717,7 +1717,7 @@ pub fn runCli(io: Io, a: Allocator, args: []const []const u8) i32 {
     };
     const spec = spec_opt orelse {
         if (known.len == 0) {
-            writeStderrLn(io, std.fmt.allocPrint(a, "No MCP server is called '{s}'; none is set up (`tokencode mcp add`).", .{name}) catch "");
+            writeStderrLn(io, std.fmt.allocPrint(a, "No MCP server is called '{s}'; none is set up (`zhand mcp add`).", .{name}) catch "");
         } else {
             var names: std.ArrayList(u8) = .empty;
             defer names.deinit(a);
@@ -1956,7 +1956,7 @@ test "MCP resultText bounds text, resources, images, and part counts" {
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = try core.randomHex(io, a, 4);
-    const dir = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-result-{s}", .{rnd});
+    const dir = try std.fmt.allocPrint(a, "/tmp/zhand-mcp-result-{s}", .{rnd});
     fsutil.makePath(io, dir);
     defer fsutil.removeTree(io, dir);
 
@@ -2027,7 +2027,7 @@ test "MCP socket path is inside a 0700 directory and disabled sessions are rejec
     const a = arena.allocator();
     const io = std.testing.io;
     const rnd = try core.randomHex(io, a, 4);
-    const home = try std.fmt.allocPrint(a, "/tmp/tokencode-mcp-sock-{s}", .{rnd});
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-mcp-sock-{s}", .{rnd});
     const old_home = env.test_home_override;
     defer env.test_home_override = old_home;
     defer fsutil.removeTree(io, home);

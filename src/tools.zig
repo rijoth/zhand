@@ -1180,7 +1180,7 @@ test "typed read write edit ls glob grep and escape rejection" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const root = "/tmp/tokencode-tools-test";
+    const root = "/tmp/zhand-tools-test";
     fsutil.removeTree(io, root);
     fsutil.makePath(io, root);
     defer fsutil.removeTree(io, root);
@@ -1340,7 +1340,7 @@ test "disabled MCP server call returns a typed server error" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const root = "/tmp/tokencode-mcp-disabled";
+    const root = "/tmp/zhand-mcp-disabled";
     fsutil.makePath(io, root);
     defer fsutil.removeTree(io, root);
     var spec = JS.obj();

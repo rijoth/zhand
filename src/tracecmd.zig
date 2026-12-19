@@ -1,4 +1,4 @@
-//! `tokencode trace`: what each model call of a session was sent and got back, rebuilt from its call trace.
+//! `zhand trace`: what each model call of a session was sent and got back, rebuilt from its call trace.
 
 const std = @import("std");
 const Io = std.Io;
@@ -44,7 +44,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
     var request_n: ?i64 = null;
     if (parsed.value("--request")) |text| {
         request_n = std.fmt.parseInt(i64, text, 10) catch {
-            eprint(io, std.fmt.allocPrint(a, "tokencode trace: error: argument --request: invalid int value: '{s}'\n", .{text}) catch "");
+            eprint(io, std.fmt.allocPrint(a, "zhand trace: error: argument --request: invalid int value: '{s}'\n", .{text}) catch "");
             return 2;
         };
     }
@@ -60,7 +60,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
     const dir = dir_opt orelse {
         if (id) |sid| {
             const quoted = JS.pyRepr(a, sid) catch sid;
-            eprint(io, std.fmt.allocPrint(a, "No single session matches {s} (see `tokencode sessions`).\n", .{quoted}) catch "");
+            eprint(io, std.fmt.allocPrint(a, "No single session matches {s} (see `zhand sessions`).\n", .{quoted}) catch "");
         } else eprint(io, "No session here yet (pass a session ID).\n");
         return 1;
     };
@@ -189,6 +189,6 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
         } else "no outcome (cut short)";
         stdout(io, std.fmt.allocPrint(a, "{d:>4}  {d:>4}  {d:>5}  {d:>4}  {s}\n", .{ @as(u64, @intCast(@max(rec.n, 0))), @as(u64, @intCast(@max(rec.turn, 0))), @as(u64, @intCast(@max(rec.items, 0))), rec.added, what }) catch "");
     }
-    stdout(io, "tokencode trace ID --request N prints a request exactly as sent; --verify checks them all.\n");
+    stdout(io, "zhand trace ID --request N prints a request exactly as sent; --verify checks them all.\n");
     return 0;
 }

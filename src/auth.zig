@@ -1,4 +1,4 @@
-//! Sign in with ChatGPT (OAuth PKCE loopback) and the credential store both FreeHand and tokencode read:
+//! Sign in with ChatGPT (OAuth PKCE loopback) and the credential store both FreeHand and zhand read:
 //! $FREEHAND_HOME/auth.json, written atomically with mode 0600. Tokens are never logged or printed.
 
 const std = @import("std");
@@ -22,7 +22,7 @@ pub const USAGE_URL = "https://chatgpt.com/settings/usage";
 const REFRESH_MARGIN_S: f64 = 300.0;
 const TERMINAL_REFRESH_ERRORS = [_][]const u8{ "invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired", "refresh_token_invalidated", "refresh_token_reused" };
 const TIMEOUT_S: f64 = 60.0;
-pub const SESSION_KEY_ENV = "TOKENCODE_API_KEY";
+pub const SESSION_KEY_ENV = "ZHAND_API_KEY";
 
 pub const AuthError = union(enum) {
     need_login: []const u8,
@@ -249,7 +249,7 @@ pub const Store = struct {
     }
 
     pub fn accessToken(self: Store, force_refresh: bool) !union(enum) { ok: []const u8, err: AuthError } {
-        const need = "not signed in with ChatGPT; run `tokencode login`";
+        const need = "not signed in with ChatGPT; run `zhand login`";
         const fresh = struct {
             fn f(a: Allocator, acct: J) bool {
                 const exp = JS.numberField(acct, "expires_at") orelse 0.0;
@@ -308,7 +308,7 @@ pub const Store = struct {
                                 accounts.object.put(self.a, subject, acct) catch {};
                                 data.object.put(self.a, "accounts", accounts) catch {};
                                 self.save(data) catch {};
-                                return .{ .err = .{ .need_login = try std.fmt.allocPrint(self.a, "the ChatGPT sign-in is no longer valid ({s}); run `tokencode login`", .{code.?}) } };
+                                return .{ .err = .{ .need_login = try std.fmt.allocPrint(self.a, "the ChatGPT sign-in is no longer valid ({s}); run `zhand login`", .{code.?}) } };
                             }
                         }
                     }
@@ -761,7 +761,7 @@ pub fn login(io: Io, a: Allocator, store: Store, opts: LoginOptions) !union(enum
     const token = switch (reply) {
         .ok => |t| t,
         .fail => |f| switch (f) {
-            .status => |s| return .{ .err = .{ .failed = try std.fmt.allocPrint(a, "code exchange failed (HTTP {d}, {s}); run `tokencode login` again", .{ s.code, errorCode(a, s.body) orelse "no error code" }) } },
+            .status => |s| return .{ .err = .{ .failed = try std.fmt.allocPrint(a, "code exchange failed (HTTP {d}, {s}); run `zhand login` again", .{ s.code, errorCode(a, s.body) orelse "no error code" }) } },
             .transport => |m| return .{ .err = .{ .failed = try std.fmt.allocPrint(a, "code exchange failed: {s}", .{m}) } },
             .not_json => return .{ .err = .{ .failed = try a.dupe(u8, "code exchange failed (JSONDecodeError)") } },
         },
@@ -776,7 +776,7 @@ pub fn login(io: Io, a: Allocator, store: Store, opts: LoginOptions) !union(enum
     const subject = JS.string(claims, "sub") orelse "";
     if (reauth) {
         if (existing) |e| if (textField(e, "subject")) |known| {
-            if (!std.mem.eql(u8, known, subject)) return .{ .err = .{ .failed = try a.dupe(u8, "signed in as a different account; use `tokencode login --new-account` to add it") } };
+            if (!std.mem.eql(u8, known, subject)) return .{ .err = .{ .failed = try a.dupe(u8, "signed in as a different account; use `zhand login --new-account` to add it") } };
         };
     }
     var data = store.load() catch return .{ .err = .{ .failed = try a.dupe(u8, "cannot read auth.json") } };

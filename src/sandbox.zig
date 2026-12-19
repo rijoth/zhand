@@ -366,19 +366,19 @@ pub fn reportJ(a: Allocator, profile: Profile) !J {
 }
 
 /// Locate an executable that implements the hidden `_sandbox_*` modes. Production uses the
-/// tokencode binary itself; embedders can point TOKENCODE_SANDBOX_HELPER at the CLI, otherwise a
-/// `tokencode` on PATH is used. If no helper is found the caller must fail closed.
+/// zhand binary itself; embedders can point ZHAND_SANDBOX_HELPER at the CLI, otherwise a
+/// `zhand` on PATH is used. If no helper is found the caller must fail closed.
 pub fn helperPath(io: Io, a: Allocator) ?[]const u8 {
-    if (env.get("TOKENCODE_SANDBOX_HELPER")) |p| {
+    if (env.get("ZHAND_SANDBOX_HELPER")) |p| {
         if (p.len != 0 and fsutil.exists(io, p)) return a.dupe(u8, p) catch p;
     }
     const exe = std.process.executablePathAlloc(io, a) catch "";
-    if (std.mem.eql(u8, std.fs.path.basename(exe), "tokencode")) return exe;
+    if (std.mem.eql(u8, std.fs.path.basename(exe), "zhand")) return exe;
     const path = env.get("PATH") orelse return null;
     var it = std.mem.splitScalar(u8, path, ':');
     while (it.next()) |dir| {
         if (dir.len == 0) continue;
-        const cand = std.fs.path.join(a, &.{ dir, "tokencode" }) catch continue;
+        const cand = std.fs.path.join(a, &.{ dir, "zhand" }) catch continue;
         if (fsutil.exists(io, cand)) return cand;
     }
     return null;
@@ -642,7 +642,7 @@ fn writeErr(io: Io, msg: []const u8) void {
 
 fn activationError(io: Io, msg: []const u8) i32 {
     var buf: [768]u8 = undefined;
-    const line = std.fmt.bufPrint(&buf, "tokencode sandbox: activation failed: {s}\n", .{msg}) catch "tokencode sandbox: activation failed\n";
+    const line = std.fmt.bufPrint(&buf, "zhand sandbox: activation failed: {s}\n", .{msg}) catch "zhand sandbox: activation failed\n";
     writeErr(io, line);
     return 126;
 }
@@ -678,7 +678,7 @@ fn setupCgroup(io: Io, a: Allocator, cfg: WrapperCfg) union(enum) { ok: CgroupSe
     if (!cgroupAvailable()) return .{ .err = "delegated cgroup v2 pids isolation is unavailable" };
     const parent = cgroupBaseAlloc(io, a) orelse return .{ .err = "current cgroup path could not be read" };
     const rnd = core.randomHex(io, a, 6) catch return .{ .err = "out of memory" };
-    const dir = std.fmt.allocPrint(a, "{s}/tokencode-sb-{d}-{s}", .{ parent, std.c.getpid(), rnd }) catch return .{ .err = "out of memory" };
+    const dir = std.fmt.allocPrint(a, "{s}/zhand-sb-{d}-{s}", .{ parent, std.c.getpid(), rnd }) catch return .{ .err = "out of memory" };
     Io.Dir.cwd().createDir(io, dir, @enumFromInt(0o700)) catch return .{ .err = "could not create cgroup" };
     var ok = true;
     const max_path = std.fmt.allocPrint(a, "{s}/pids.max", .{dir}) catch return .{ .err = "out of memory" };
@@ -700,7 +700,7 @@ fn cleanupCgroup(io: Io, a: Allocator, cg: *const CgroupSetup) void {
     const procs_path = std.fmt.allocPrint(a, "{s}/cgroup.procs", .{cg.parent}) catch return;
     const pid_s = std.fmt.allocPrint(a, "{d}\n", .{std.c.getpid()}) catch return;
     if (!writeRawFile(io, procs_path, pid_s)) {
-        writeErr(io, "tokencode sandbox: warning: could not leave the sandbox cgroup; cleanup uncertain\n");
+        writeErr(io, "zhand sandbox: warning: could not leave the sandbox cgroup; cleanup uncertain\n");
     }
     Io.Dir.cwd().deleteDir(io, cg.dir) catch {};
 }
@@ -760,7 +760,7 @@ fn runWrapper(io: Io, a: Allocator, args: []const []const u8) i32 {
         .err => |m| return activationError(io, m),
     };
     const rnd = core.randomHex(io, a, 6) catch "000000";
-    const temp_leaf = std.fmt.allocPrint(a, "{s}/.tokencode-sb-{d}-{s}", .{ base, std.c.getpid(), rnd }) catch return activationError(io, "out of memory");
+    const temp_leaf = std.fmt.allocPrint(a, "{s}/.zhand-sb-{d}-{s}", .{ base, std.c.getpid(), rnd }) catch return activationError(io, "out of memory");
     Io.Dir.cwd().createDir(io, temp_leaf, @enumFromInt(0o700)) catch return activationError(io, "could not create private temp directory");
     defer Io.Dir.cwd().deleteTree(io, temp_leaf) catch {};
     var cg: CgroupSetup = .{};
@@ -786,12 +786,12 @@ fn runWrapper(io: Io, a: Allocator, args: []const []const u8) i32 {
         .stderr = .inherit,
     }) catch |e| {
         var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "tokencode sandbox: cannot start confined child: {s}\n", .{@errorName(e)}) catch "tokencode sandbox: cannot start confined child\n";
+        const line = std.fmt.bufPrint(&buf, "zhand sandbox: cannot start confined child: {s}\n", .{@errorName(e)}) catch "zhand sandbox: cannot start confined child\n";
         writeErr(io, line);
         return 127;
     };
     const term = process.waitChild(io, &child, null, false);
-    if (term.cleanup.uncertain) writeErr(io, "tokencode sandbox: warning: supervisor process-tree cleanup uncertain\n");
+    if (term.cleanup.uncertain) writeErr(io, "zhand sandbox: warning: supervisor process-tree cleanup uncertain\n");
     if (term.code) |c| return c;
     if (term.signal) |s| return 128 + s;
     return 1;
@@ -826,12 +826,12 @@ fn runChild(io: Io, a: Allocator, args: []const []const u8) i32 {
         .stderr = .inherit,
     }) catch |e| {
         var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "tokencode sandbox: cannot start command: {s}\n", .{@errorName(e)}) catch "tokencode sandbox: cannot start command\n";
+        const line = std.fmt.bufPrint(&buf, "zhand sandbox: cannot start command: {s}\n", .{@errorName(e)}) catch "zhand sandbox: cannot start command\n";
         writeErr(io, line);
         return 127;
     };
     const term = process.waitChild(io, &child, null, false);
-    if (term.cleanup.uncertain) writeErr(io, "tokencode sandbox: warning: process-tree cleanup uncertain\n");
+    if (term.cleanup.uncertain) writeErr(io, "zhand sandbox: warning: process-tree cleanup uncertain\n");
     if (term.code) |c| return c;
     if (term.signal) |s| return 128 + s;
     return 1;
@@ -857,12 +857,12 @@ fn runInit(io: Io, a: Allocator, args: []const []const u8) i32 {
         .stderr = .inherit,
     }) catch |e| {
         var buf: [256]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "tokencode sandbox: cannot start command: {s}\n", .{@errorName(e)}) catch "tokencode sandbox: cannot start command\n";
+        const line = std.fmt.bufPrint(&buf, "zhand sandbox: cannot start command: {s}\n", .{@errorName(e)}) catch "zhand sandbox: cannot start command\n";
         writeErr(io, line);
         return 127;
     };
     const term = process.waitChild(io, &child, null, false);
-    if (term.cleanup.uncertain) writeErr(io, "tokencode sandbox: warning: init process-tree cleanup uncertain\n");
+    if (term.cleanup.uncertain) writeErr(io, "zhand sandbox: warning: init process-tree cleanup uncertain\n");
     if (term.code) |c| return c;
     if (term.signal) |s| return 128 + s;
     return 1;
@@ -898,7 +898,7 @@ test "sandbox profile parsing, reporting, and fail-closed availability" {
         .ok => return error.TestUnexpectedResult,
         .err => {},
     }
-    const wrapped = try buildWrappedArgv(a, "/bin/tokencode", strict, &.{ "sh", "-lc", "true" });
+    const wrapped = try buildWrappedArgv(a, "/bin/zhand", strict, &.{ "sh", "-lc", "true" });
     try std.testing.expect(wrapped.len >= 11);
     try std.testing.expectEqualStrings(EXEC_MODE, wrapped[1]);
 
@@ -927,7 +927,7 @@ test "sandbox profile parsing, reporting, and fail-closed availability" {
     try std.testing.expect(bad_root.invalid);
     const bad_type = parse(try JS.parse(a, "{\"mode\":\"strict\",\"read_only_paths\":\"nope\"}"));
     try std.testing.expect(bad_type.invalid);
-    const argv2 = try buildWrappedArgv(a, "/bin/tokencode", obj, &.{ "sh", "-c", "true" });
+    const argv2 = try buildWrappedArgv(a, "/bin/zhand", obj, &.{ "sh", "-c", "true" });
     var saw_ro = false;
     for (argv2) |x| if (std.mem.eql(u8, x, "ro=/opt/readonly")) {
         saw_ro = true;

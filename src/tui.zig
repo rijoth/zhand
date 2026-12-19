@@ -27,54 +27,530 @@ const tui_render = @import("tui_render.zig");
 const MAX_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_FILE_BYTES: f64 = 20_000_000.0;
 
+const ThinkingMode = enum { titles, full, off };
+
+fn parseThinking(s: []const u8) ?ThinkingMode {
+    if (std.mem.eql(u8, s, "titles")) return .titles;
+    if (std.mem.eql(u8, s, "full")) return .full;
+    if (std.mem.eql(u8, s, "off")) return .off;
+    return null;
+}
+
+fn thinkingName(mode: ThinkingMode) []const u8 {
+    return switch (mode) {
+        .titles => "titles",
+        .full => "full",
+        .off => "off",
+    };
+}
+
+fn takeChars(a: Allocator, s: []const u8, limit: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < s.len and n < limit) : (n += 1) {
+        const blen = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        const step = @min(blen, s.len - i);
+        try out.appendSlice(a, s[i .. i + step]);
+        i += step;
+    }
+    return out.toOwnedSlice(a);
+}
+
+const MAX_TUI_LINE_BYTES: usize = 8192;
+const MAX_TUI_BLOCK_BYTES: usize = 262_144;
+
+const Phase = enum { thinking, writing, tool };
+
+fn fmtDuration(a: Allocator, seconds: f64) ![]u8 {
+    const s: u64 = @intFromFloat(@max(seconds, 0.0));
+    if (s < 60) return std.fmt.allocPrint(a, "{d}s", .{s});
+    if (s < 3600) return std.fmt.allocPrint(a, "{d}m {d:0>2}s", .{ s / 60, s % 60 });
+    return std.fmt.allocPrint(a, "{d}h {d:0>2}m", .{ s / 3600, (s % 3600) / 60 });
+}
+
+fn fmtCount(a: Allocator, n: usize) ![]u8 {
+    const f: f64 = @floatFromInt(n);
+    if (f >= 1_000_000.0) return std.fmt.allocPrint(a, "{d:.1}M", .{f / 1_000_000.0});
+    if (f >= 1_000.0) return std.fmt.allocPrint(a, "{d:.1}K", .{f / 1_000.0});
+    return std.fmt.allocPrint(a, "{d}", .{n});
+}
+
+fn countCodepoints(s: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(s) catch s.len;
+}
+
+/// Status-bar values matching Orig's `App::footer`: context use only with a positive window and
+/// last request, cost only when known, after at least one request, and at least $0.01.
+fn statusFromValues(
+    model: ?[]const u8,
+    effort: ?[]const u8,
+    context_window: ?f64,
+    last_context_tokens: f64,
+    cost_known: bool,
+    input_tokens: f64,
+    cost_usd: f64,
+    auth_kind: ?[]const u8,
+) tui_input.StatusInfo {
+    var st = tui_input.StatusInfo{
+        .model = model orelse "",
+        .effort = effort orelse "",
+    };
+    if (context_window) |window| {
+        if (window > 0 and last_context_tokens > 0) {
+            st.context_level = @min(last_context_tokens / window, 1.0);
+        }
+    }
+    if (cost_known and input_tokens > 0 and cost_usd >= 0.01) {
+        st.cost_usd = cost_usd;
+        st.cost_approx = std.mem.eql(u8, auth_kind orelse "", "chatgpt");
+    }
+    return st;
+}
+
+fn statusFromAgent(ag: *const agent_mod.Agent) tui_input.StatusInfo {
+    const cost_known = if (JS.get(ag.meta, "cost_known")) |v| JS.truthy(v) else true;
+    return statusFromValues(
+        ag.cfg.text("model"),
+        ag.cfg.text("reasoning_effort"),
+        ag.cfg.number("context_window"),
+        JS.numberField(ag.meta, "last_context_tokens") orelse 0,
+        cost_known,
+        JS.numberField(ag.meta, "input_tokens") orelse 0,
+        JS.numberField(ag.meta, "cost_usd") orelse 0,
+        JS.string(ag.meta, "auth"),
+    );
+}
+
 const TuiCtx = struct {
     io: Io,
     a: Allocator,
-    stdout_stream: tui_render.MarkdownStream,
-    stderr_stream: tui_render.MarkdownStream,
+    theme: tui_render.Theme = .{},
+    thinking_mode: ThinkingMode = .full,
+    cols: usize = 80,
+    rows: usize = 24,
+    printed: bool = false,
     streamed_any: bool = false,
     saw_text: bool = false,
+    in_reply: bool = false,
+
+    // The assistant reply being streamed: complete lines are held in a Markdown block
+    // until a blank line or closing fence (just like Orig's Thread::emit).
+    partial: std.ArrayList(u8) = .empty,
+    partial_truncated: bool = false,
+    block_lines: std.ArrayList([]u8) = .empty,
+    block_bytes: usize = 0,
+    fence: bool = false,
+
+    // The reasoning summary of the current model call.
+    summary: std.ArrayList(u8) = .empty,
+    summary_title: ?[]u8 = null,
+    summary_shown: usize = 0,
+
+    // The full-screen in-place live region at the bottom of the terminal: finished lines are
+    // committed above it and the pending preview, activity and input are repainted in place.
+    screen: tui_input.Screen = .{},
+    live_active: bool = false,
+    commit_lines: std.ArrayList([]u8) = .empty,
+    phase: Phase = .thinking,
+    turn_t0: f64 = 0,
+    stream_chars: usize = 0,
+    model: []const u8 = "",
+    effort: []const u8 = "",
+    /// Live agent for the status bar's context/cost values and config; null falls back to
+    /// `model`/`effort` only.
+    agent: ?*agent_mod.Agent = null,
+    tool_label: ?[]u8 = null,
+    tool_started: f64 = 0,
 
     fn init(io: Io, a: Allocator) TuiCtx {
-        return .{
-            .io = io,
-            .a = a,
-            .stdout_stream = tui_render.MarkdownStream.init(a),
-            .stderr_stream = tui_render.MarkdownStream.init(a),
-        };
+        return .{ .io = io, .a = a };
     }
 
     fn deinit(self: *TuiCtx) void {
-        self.stdout_stream.deinit();
-        self.stderr_stream.deinit();
+        if (self.live_active) self.screen.clear(self.io);
+        self.discardDrafts();
+        self.freeCommits();
+        self.clearTool();
+        self.commit_lines.deinit(self.a);
+        self.partial.deinit(self.a);
+        self.summary.deinit(self.a);
+        self.block_lines.deinit(self.a);
     }
 
-    fn flushStdout(self: *TuiCtx) void {
-        const bytes = self.stdout_stream.finish() catch return;
-        defer self.a.free(bytes);
-        if (bytes.len == 0) return;
-        writeOut(self.io, bytes);
+    fn clearBlockLines(self: *TuiCtx) void {
+        for (self.block_lines.items) |line| self.a.free(line);
+        self.block_lines.clearRetainingCapacity();
+        self.block_bytes = 0;
+    }
+
+    fn clearSummary(self: *TuiCtx) void {
+        if (self.summary_title) |t| {
+            self.a.free(t);
+            self.summary_title = null;
+        }
+        self.summary.clearRetainingCapacity();
+        self.summary_shown = 0;
+    }
+
+    fn clearTool(self: *TuiCtx) void {
+        if (self.tool_label) |t| {
+            self.a.free(t);
+            self.tool_label = null;
+        }
+    }
+
+    fn freeCommits(self: *TuiCtx) void {
+        for (self.commit_lines.items) |line| self.a.free(line);
+        self.commit_lines.clearRetainingCapacity();
+    }
+
+    fn queueCommitLine(self: *TuiCtx, line: []const u8) void {
+        const copy = self.a.dupe(u8, line) catch return;
+        self.commit_lines.append(self.a, copy) catch self.a.free(copy);
+    }
+
+    fn discardDrafts(self: *TuiCtx) void {
+        self.partial.clearRetainingCapacity();
+        self.partial_truncated = false;
+        self.clearBlockLines();
+        self.fence = false;
+        self.clearSummary();
+    }
+
+    fn beginTurn(self: *TuiCtx, model: []const u8, effort: []const u8) void {
+        self.discardDrafts();
+        self.freeCommits();
+        self.streamed_any = false;
+        self.saw_text = false;
+        self.in_reply = false;
+        self.printed = true;
+        self.model = model;
+        self.effort = effort;
+        self.phase = .thinking;
+        self.turn_t0 = core.now();
+        self.stream_chars = 0;
+        self.clearTool();
+        self.live_active = tui_input.isTty();
+        self.paintLive();
+    }
+
+    fn gap(self: *TuiCtx) void {
+        if (!self.printed) return;
+        if (self.live_active) self.queueCommitLine("") else writeOut(self.io, "\n");
+        self.printed = true;
+    }
+
+    /// Multi-line text becomes finished lines above the live area while a turn is live;
+    /// otherwise it is written straight to the chosen stream.
+    fn commitText(self: *TuiCtx, to_stdout: bool, text: []const u8) void {
+        if (!self.live_active) {
+            if (to_stdout) writeOut(self.io, text) else writeErr(self.io, text);
+            return;
+        }
+        var start: usize = 0;
+        var i: usize = 0;
+        while (i < text.len) : (i += 1) {
+            if (text[i] == '\n') {
+                self.queueCommitLine(text[start..i]);
+                start = i + 1;
+            }
+        }
+        if (start < text.len) self.queueCommitLine(text[start..]);
+    }
+
+    fn emitCommitLine(self: *TuiCtx, to_stdout: bool, prefix: []const u8, line: []const u8) void {
+        if (!self.live_active) {
+            if (to_stdout) {
+                writeOut(self.io, prefix);
+                writeOut(self.io, line);
+                writeOut(self.io, "\n");
+            } else {
+                writeErr(self.io, prefix);
+                writeErr(self.io, line);
+                writeErr(self.io, "\n");
+            }
+            return;
+        }
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.a);
+        buf.appendSlice(self.a, prefix) catch return;
+        buf.appendSlice(self.a, line) catch return;
+        self.queueCommitLine(buf.items);
+    }
+
+    fn pushBlockLine(self: *TuiCtx, line: []const u8) void {
+        const clipped = line[0..@min(line.len, MAX_TUI_LINE_BYTES)];
+        if (self.block_lines.items.len >= 2048 or self.block_bytes + clipped.len > MAX_TUI_BLOCK_BYTES) {
+            self.flushAssistantBlock();
+        }
+        const copy = self.a.dupe(u8, clipped) catch return;
+        self.block_lines.append(self.a, copy) catch {
+            self.a.free(copy);
+            return;
+        };
+        self.block_bytes += clipped.len;
+    }
+
+    fn emitAssistantLine(self: *TuiCtx, line_in: []const u8, truncated: bool) void {
+        var owned: ?[]u8 = null;
+        defer if (owned) |o| self.a.free(o);
+        var line = std.mem.trimEnd(u8, line_in, "\r");
+        if (truncated) {
+            if (std.fmt.allocPrint(self.a, "{s} …", .{line})) |with_mark| {
+                owned = with_mark;
+                line = with_mark;
+            } else |_| {}
+        }
+        const stripped = std.mem.trim(u8, line, " \t\r");
+        if (std.mem.startsWith(u8, stripped, "```") or std.mem.startsWith(u8, stripped, "~~~")) {
+            self.pushBlockLine(line);
+            self.fence = !self.fence;
+            if (!self.fence) self.flushAssistantBlock();
+        } else if (self.fence) {
+            self.pushBlockLine(line);
+        } else if (stripped.len == 0) {
+            self.flushAssistantBlock();
+        } else {
+            self.pushBlockLine(line);
+        }
+    }
+
+    fn flushAssistantBlock(self: *TuiCtx) void {
+        if (self.block_lines.items.len == 0) return;
+        var source: std.ArrayList(u8) = .empty;
+        defer source.deinit(self.a);
+        for (self.block_lines.items, 0..) |line, i| {
+            if (i > 0) source.append(self.a, '\n') catch {};
+            source.appendSlice(self.a, line) catch {};
+        }
+        self.clearBlockLines();
+        if (std.mem.trim(u8, source.items, " \t\r\n").len == 0) return;
+        const total_cells = @max(self.cols -| 1, 20);
+        const content_cells = total_cells -| 3;
+        const lines = tui_render.renderMarkdownLines(self.a, source.items, content_cells, self.theme, MAX_TUI_BLOCK_BYTES) catch return;
+        defer tui_render.freeAnsiLines(self.a, lines);
+        if (lines.len == 0) return;
+        self.gap();
+        for (lines, 0..) |line, i| {
+            const first = i == 0 and !self.in_reply;
+            const prefix: []const u8 = if (first) " ● " else "   ";
+            if (first) self.in_reply = true;
+            self.emitCommitLine(true, prefix, line);
+        }
+        self.printed = true;
         self.streamed_any = true;
     }
 
-    fn flushStderr(self: *TuiCtx) void {
-        const bytes = self.stderr_stream.finish() catch return;
-        defer self.a.free(bytes);
-        if (bytes.len == 0) return;
-        writeErr(self.io, bytes);
+    fn writeAssistantDelta(self: *TuiCtx, delta: []const u8) void {
+        self.saw_text = true;
+        for (delta) |b| {
+            if (b == '\n') {
+                self.emitAssistantLine(self.partial.items, self.partial_truncated);
+                self.partial.clearRetainingCapacity();
+                self.partial_truncated = false;
+                continue;
+            }
+            if (self.partial.items.len < MAX_TUI_LINE_BYTES) {
+                self.partial.append(self.a, b) catch break;
+            } else {
+                self.partial_truncated = true;
+            }
+        }
+    }
+
+    fn closeAssistantLine(self: *TuiCtx) void {
+        if (self.partial.items.len > 0 or self.partial_truncated) {
+            self.emitAssistantLine(self.partial.items, self.partial_truncated);
+            self.partial.clearRetainingCapacity();
+            self.partial_truncated = false;
+        }
+        self.flushAssistantBlock();
+    }
+
+    fn outputWholeReply(self: *TuiCtx, text: []const u8) void {
+        self.writeAssistantDelta(text);
+        self.closeAssistantLine();
+    }
+
+    fn findTitle(self: *TuiCtx, last: bool) void {
+        if (self.summary_title != null) return;
+        const full = self.summary.items;
+        var off: usize = 0;
+        while (off < full.len and (full[off] == ' ' or full[off] == '\t' or full[off] == '\r' or full[off] == '\n')) off += 1;
+        const s = full[off..];
+        if (s.len >= 2 and s[0] == '*' and s[1] == '*') {
+            if (std.mem.indexOfPos(u8, s, 2, "**")) |end| {
+                const title = std.mem.trim(u8, s[2..end], " \t\r\n");
+                self.summary_title = self.a.dupe(u8, title) catch null;
+                self.summary_shown = off + end + 2;
+                return;
+            }
+        }
+        if (!last or std.mem.trim(u8, s, " \t\r\n").len == 0) return;
+        var pos: usize = 0;
+        var first_line: []const u8 = "";
+        while (pos < s.len) {
+            const line_end = std.mem.indexOfScalarPos(u8, s, pos, '\n') orelse s.len;
+            const line = s[pos..line_end];
+            if (std.mem.trim(u8, line, " \t\r").len > 0) {
+                first_line = line;
+                break;
+            }
+            pos = line_end + 1;
+        }
+        if (first_line.len == 0) return;
+        self.summary_title = takeChars(self.a, first_line, 100) catch null;
+        self.summary_shown = off + pos + first_line.len;
+    }
+
+    fn settleThinking(self: *TuiCtx, finished: bool) void {
+        self.findTitle(true);
+        const title = self.summary_title orelse {
+            self.summary.clearRetainingCapacity();
+            self.summary_shown = 0;
+            return;
+        };
+        self.summary_title = null;
+        defer self.a.free(title);
+        const body_raw: []const u8 = if (self.summary_shown <= self.summary.items.len) self.summary.items[self.summary_shown..] else "";
+        const body = std.mem.trim(u8, body_raw, " \t\r\n");
+        const title_trim = std.mem.trim(u8, title, " \t\r\n");
+        if (self.thinking_mode != .off and title_trim.len > 0) {
+            const show_body = self.thinking_mode == .full;
+            if (tui_render.renderThinkingLines(self.a, title_trim, body, show_body, finished, self.cols, self.theme, MAX_TUI_BLOCK_BYTES)) |lines| {
+                defer tui_render.freeAnsiLines(self.a, lines);
+                if (lines.len > 0) {
+                    self.gap();
+                    for (lines) |line| self.emitCommitLine(false, "", line);
+                    self.printed = true;
+                }
+            } else |_| {}
+        }
+        self.summary.clearRetainingCapacity();
+        self.summary_shown = 0;
     }
 
     fn flushAll(self: *TuiCtx) void {
-        self.flushStdout();
-        self.flushStderr();
+        self.settleThinking(true);
+        self.closeAssistantLine();
     }
 
-    fn beginTurn(self: *TuiCtx) void {
-        self.flushAll();
-        self.streamed_any = false;
-        self.saw_text = false;
-        self.stdout_stream.in_code = false;
-        self.stderr_stream.in_code = false;
+    fn buildActivity(self: *TuiCtx, ar: Allocator, w: usize) ![]const u8 {
+        const secs = @max(core.now() - self.turn_t0, 0.0);
+        const dur = try fmtDuration(ar, secs);
+        const tokens: usize = if (self.stream_chars > 0) @intFromFloat(@round(@as(f64, @floatFromInt(self.stream_chars)) / 4.0)) else 0;
+        var tail_buf: std.ArrayList(u8) = .empty;
+        try tail_buf.appendSlice(ar, dur);
+        if (tokens > 0) {
+            const ks = try fmtCount(ar, tokens);
+            try tail_buf.appendSlice(ar, " · ↓ ");
+            try tail_buf.appendSlice(ar, ks);
+            try tail_buf.appendSlice(ar, " tokens");
+        }
+        if (!core.requested()) try tail_buf.appendSlice(ar, " · ctrl-c interrupts");
+        const min_doing: usize = 12;
+        const tail_cap = w -| 3 -| 2 -| min_doing;
+        const tail = try tui_render.truncateCells(ar, tail_buf.items, tail_cap, true);
+        const tail_w = tui_render.displayWidth(tail);
+        const doing0: []const u8 = if (core.requested()) "Stopping" else switch (self.phase) {
+            .thinking => "Thinking",
+            .writing => "Writing",
+            .tool => "Running",
+        };
+        const doing_full = try std.fmt.allocPrint(ar, "{s}…", .{doing0});
+        const allowed = w -| 3 -| 2 -| tail_w;
+        const doing = try tui_render.truncateCells(ar, doing_full, allowed, true);
+        var out: std.ArrayList(u8) = .empty;
+        try tui_render.appendStyled(ar, &out, " ", .{}, self.theme);
+        try tui_render.appendStyled(ar, &out, "●", .{ .fg = .{ .role = .accent } }, self.theme);
+        try tui_render.appendStyled(ar, &out, " ", .{}, self.theme);
+        try tui_render.appendStyled(ar, &out, doing, .{}, self.theme);
+        if (tail_w > 0) {
+            try tui_render.appendStyled(ar, &out, "  ", .{}, self.theme);
+            try tui_render.appendStyled(ar, &out, tail, .{ .fg = .{ .role = .dim } }, self.theme);
+        }
+        return out.items;
+    }
+
+    fn buildToolLine(self: *TuiCtx, ar: Allocator, w: usize) !?[]const u8 {
+        if (self.phase != .tool) return null;
+        const label = self.tool_label orelse return null;
+        const secs = @max(core.now() - self.tool_started, 0.0);
+        const clock = try std.fmt.allocPrint(ar, " · {s}", .{try fmtDuration(ar, secs)});
+        const clock_w = tui_render.displayWidth(clock);
+        const allowed = w -| 7 -| clock_w;
+        if (allowed < 4) return null;
+        const label_fit = try tui_render.truncateCells(ar, label, allowed, true);
+        var out: std.ArrayList(u8) = .empty;
+        try tui_render.appendStyled(ar, &out, "   $ ", .{ .fg = .{ .role = .faint } }, self.theme);
+        try tui_render.appendStyled(ar, &out, label_fit, .{}, self.theme);
+        try tui_render.appendStyled(ar, &out, clock, .{ .fg = .{ .role = .dim } }, self.theme);
+        return out.items;
+    }
+
+    fn paintLive(self: *TuiCtx) void {
+        if (!self.live_active) return;
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena_state.deinit();
+        self.paintLiveArena(arena_state.allocator());
+    }
+
+    fn paintLiveArena(self: *TuiCtx, ar: Allocator) void {
+        const size = tui_input.terminalSize();
+        const width = @max(size.cols, 20);
+        const height = @max(size.rows, 6);
+        self.cols = width;
+        self.rows = height;
+        const w = @max(width - 1, 20);
+        const box = tui_input.renderInputBox(ar, w, "", 0, "The model is working · ctrl-c interrupts", self.theme) catch return;
+        var busy: std.ArrayList([]const u8) = .empty;
+        if (self.buildActivity(ar, w)) |line| busy.append(ar, line) catch {} else |_| {}
+        const tool_opt = self.buildToolLine(ar, w) catch null;
+        if (tool_opt) |line| busy.append(ar, line) catch {};
+        const status = if (self.agent) |ag| statusFromAgent(ag) else tui_input.StatusInfo{ .model = self.model, .effort = self.effort };
+        const footer = tui_input.renderStatusBar(ar, w, status, self.theme) catch null;
+        const footer_count: usize = if (footer != null) 1 else 0;
+        const fixed = box.lines.len + footer_count + busy.items.len;
+        const room = height -| (fixed + 3);
+        const pending_rows = @min(room, height / 2);
+        const pending: []const []u8 = tui_render.pendingPreview(ar, self.block_lines.items, self.partial.items, self.partial_truncated, self.in_reply, self.printed, width, pending_rows) catch &[_][]u8{};
+        var live: std.ArrayList([]const u8) = .empty;
+        for (pending) |line| live.append(ar, line) catch {};
+        live.append(ar, "") catch {};
+        for (busy.items) |line| live.append(ar, line) catch {};
+        if (busy.items.len > 0) live.append(ar, "") catch {};
+        const input_start = live.items.len;
+        for (box.lines) |line| live.append(ar, line) catch {};
+        if (footer) |line| live.append(ar, line) catch {};
+        var cursor_row: ?usize = input_start + box.cursor_row;
+        const cursor_col = box.cursor_col;
+        const max_rows = @max(height -| 1, 3);
+        var live_slice: []const []const u8 = live.items;
+        if (live_slice.len > max_rows) {
+            const cut = live_slice.len - max_rows;
+            live_slice = live_slice[cut..];
+            if (cursor_row) |r| cursor_row = if (r >= cut) r - cut else null;
+        }
+        var commits: std.ArrayList([]const u8) = .empty;
+        for (self.commit_lines.items) |line| commits.append(ar, line) catch {};
+        const cursor: ?tui_input.Cursor = if (cursor_row) |r| .{ .row = r, .col = cursor_col } else null;
+        self.screen.paint(self.io, commits.items, live_slice, cursor);
+        self.freeCommits();
+    }
+
+    /// Flushes finished lines and takes the live region off the screen.
+    fn endLive(self: *TuiCtx) void {
+        if (!self.live_active) return;
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        var commits: std.ArrayList([]const u8) = .empty;
+        for (self.commit_lines.items) |line| commits.append(ar, line) catch {};
+        self.screen.paint(self.io, commits.items, &.{}, null);
+        self.freeCommits();
+        self.live_active = false;
     }
 };
 
@@ -105,80 +581,113 @@ fn printErrMsg(io: Io, a: Allocator, text: []const u8) void {
 
 fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
     const tc: *TuiCtx = @ptrCast(@alignCast(ctx));
-    const io = tc.io;
     const cols = @max(40, tui_input.terminalWidth());
+    tc.cols = cols;
     if (std.mem.eql(u8, kind, "stream")) {
         const ev = JS.string(data, "event") orelse return;
         if (std.mem.eql(u8, ev, "response.output_text.delta")) {
             const inner = JS.get(data, "data") orelse return;
             if (JS.string(inner, "delta")) |d| {
-                tc.saw_text = true;
-                const out = tc.stdout_stream.feed(d) catch return;
-                defer tc.a.free(out);
-                if (out.len > 0) {
-                    writeOut(io, out);
-                    tc.streamed_any = true;
-                }
+                tc.settleThinking(true);
+                tc.phase = .writing;
+                tc.stream_chars += countCodepoints(d);
+                tc.writeAssistantDelta(d);
             }
         } else if (std.mem.eql(u8, ev, "response.reasoning_summary_text.delta")) {
             const inner = JS.get(data, "data") orelse return;
             if (JS.string(inner, "delta")) |d| {
-                const out = tc.stderr_stream.feed(d) catch return;
-                defer tc.a.free(out);
-                if (out.len > 0) writeErr(io, out);
+                tc.stream_chars += countCodepoints(d);
+                tc.summary.appendSlice(tc.a, d) catch return;
+                if (tc.summary.items.len > MAX_TUI_BLOCK_BYTES) {
+                    const cut = tc.summary.items.len - MAX_TUI_BLOCK_BYTES;
+                    std.mem.copyForwards(u8, tc.summary.items[0..MAX_TUI_BLOCK_BYTES], tc.summary.items[cut..]);
+                    tc.summary.shrinkRetainingCapacity(MAX_TUI_BLOCK_BYTES);
+                }
+                tc.findTitle(false);
             }
-        } else if (std.mem.eql(u8, ev, "response.output_item.done")) {
-            tc.flushAll();
+        } else if (std.mem.eql(u8, ev, "response.reasoning_summary_part.added")) {
+            tc.settleThinking(true);
+        } else if (std.mem.eql(u8, ev, "response.reasoning_summary_part.done")) {
+            tc.findTitle(true);
+        } else if (std.mem.eql(u8, ev, "response.output_item.done") or std.mem.eql(u8, ev, "response.completed")) {
+            tc.settleThinking(true);
+            tc.closeAssistantLine();
         }
+    } else if (std.mem.eql(u8, kind, "model_call")) {
+        tc.settleThinking(true);
+        tc.closeAssistantLine();
+        tc.in_reply = false;
+        tc.phase = .thinking;
+        tc.clearTool();
     } else if (std.mem.eql(u8, kind, "tool_start")) {
+        tc.settleThinking(true);
+        tc.closeAssistantLine();
         const args = JS.get(data, "args") orelse JS.obj();
         const shown = JS.string(args, "description") orelse JS.string(args, "command") orelse JS.string(data, "name") orelse "";
         const safe = tui_render.oneLine(tc.a, shown, cols - 4) catch return;
         defer tc.a.free(safe);
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(tc.a);
-        line.appendSlice(tc.a, "\n● ") catch return;
-        line.appendSlice(tc.a, safe) catch return;
-        line.append(tc.a, '\n') catch return;
-        writeErr(io, line.items);
+        tc.phase = .tool;
+        tc.tool_started = core.now();
+        tc.clearTool();
+        const cmd = JS.string(args, "command") orelse shown;
+        if (tui_render.oneLine(tc.a, cmd, cols - 4)) |label| {
+            tc.tool_label = label;
+        } else |_| {}
+        tc.gap();
+        tc.emitCommitLine(false, "● ", safe);
+        tc.printed = true;
     } else if (std.mem.eql(u8, kind, "tool_end")) {
         const result = JS.string(data, "result") orelse "";
         const preview = tui_render.foldToolPreview(tc.a, result, cols - 4) catch return;
         defer tc.a.free(preview);
-        var line: std.ArrayList(u8) = .empty;
-        defer line.deinit(tc.a);
-        line.appendSlice(tc.a, "  ") catch return;
-        line.appendSlice(tc.a, preview) catch return;
-        line.append(tc.a, '\n') catch return;
-        writeErr(io, line.items);
+        tc.phase = .thinking;
+        tc.clearTool();
+        tc.emitCommitLine(false, "  ", preview);
+        tc.printed = true;
     } else if (std.mem.eql(u8, kind, "retry")) {
+        const had = tc.partial.items.len > 0 or tc.block_lines.items.len > 0 or tc.summary.items.len > 0;
+        if (had) {
+            tc.discardDrafts();
+            tc.in_reply = false;
+            tc.gap();
+            tc.commitText(false, "The reply was cut off; it starts again below.\n");
+            tc.printed = true;
+        }
         const reason = JS.string(data, "reason") orelse "";
         const safe = tui_render.oneLine(tc.a, reason, cols - 16) catch return;
         defer tc.a.free(safe);
         const line = std.fmt.allocPrint(tc.a, "  retrying: {s}\n", .{safe}) catch return;
-        writeErr(io, line);
+        tc.commitText(false, line);
     } else if (std.mem.eql(u8, kind, "transcript_edit")) {
         const line = std.fmt.allocPrint(tc.a, "  ↺ context edited ({d} -> {d} items)\n", .{ JS.intField(data, "before"), JS.intField(data, "after") }) catch return;
-        writeErr(io, line);
+        tc.commitText(false, line);
     } else if (std.mem.eql(u8, kind, "compaction")) {
         const line = std.fmt.allocPrint(tc.a, "  context compacted ({d} -> {d} items)\n", .{ JS.intField(data, "old_items"), JS.intField(data, "new_items") }) catch return;
-        writeErr(io, line);
+        tc.commitText(false, line);
     } else if (std.mem.eql(u8, kind, "compaction_failed")) {
         const err_text = JS.string(data, "error") orelse "";
         const safe = tui_render.oneLine(tc.a, err_text, cols - 24) catch return;
         defer tc.a.free(safe);
         const line = std.fmt.allocPrint(tc.a, "  compaction failed: {s}\n", .{safe}) catch return;
-        writeErr(io, line);
+        tc.commitText(false, line);
     }
+    tc.paintLive();
 }
 
 fn tuiAsk(ctx: *anyopaque, a: Allocator, ap: permissions.Approval) permissions.PromptDecision {
     const tc: *TuiCtx = @ptrCast(@alignCast(ctx));
+    const was_live = tc.live_active;
+    if (was_live) tc.endLive();
     const preview = tui_render.oneLine(a, ap.preview, 160) catch null;
     defer if (preview) |p| a.free(p);
     const prompt = std.fmt.allocPrint(a, "\nApproval required: {s} {s}\nApprove this exact call? [y/N] ", .{ ap.tool, preview orelse "" }) catch "Approve? [y/N] ";
     writeErr(tc.io, prompt);
-    const answer = readLine(tc.io, a) orelse return .denied;
+    const answer_opt = readLine(tc.io, a);
+    if (was_live) {
+        tc.live_active = true;
+        tc.paintLive();
+    }
+    const answer = answer_opt orelse return .denied;
     const t = std.mem.trim(u8, answer, " \t\r\n");
     if (std.ascii.eqlIgnoreCase(t, "y") or std.ascii.eqlIgnoreCase(t, "yes")) return .approved;
     return .denied;
@@ -220,6 +729,7 @@ const UiCtx = struct {
     agent: *agent_mod.Agent,
     tctx: *TuiCtx,
     attachments: *std.ArrayList(Attachment),
+    files: *tui_input.FileIndex,
     history: *tui_input.History,
     fresh: *bool,
     prefill: *?[]const u8,
@@ -236,6 +746,8 @@ const UiCtx = struct {
         };
         configureAgent(&next, self.tctx);
         self.agent.* = next;
+        self.tctx.agent = self.agent;
+        self.files.setRoot(self.agent.cfg.text("workdir") orelse self.cwd);
         self.session_dir = new_dir;
         self.fresh.* = false;
         self.attachments.clearRetainingCapacity();
@@ -256,6 +768,7 @@ fn initAgent(io: Io, a: Allocator, dir: []const u8, cwd: []const u8) !agent_mod.
 }
 
 fn configureAgent(ag: *agent_mod.Agent, tctx: *TuiCtx) void {
+    tctx.agent = ag;
     ag.setObserver(.{ .ctx = @ptrCast(tctx), .cb = renderTui });
     ag.approval_prompt = .{ .ctx = @ptrCast(tctx), .ask = tuiAsk };
 }
@@ -423,6 +936,8 @@ fn maybeAutoAttach(ui: *UiCtx, text: []const u8) bool {
     const explicit = trimmed[0] == '@';
     const unquoted = normalizeAttachPath(trimmed);
     if (!explicit and !hasImageExtension(unquoted)) return false;
+    // `@path` is a file mention unless it names an image; normal files are sent as text.
+    if (explicit and !hasImageExtension(unquoted) and !std.mem.startsWith(u8, unquoted, "data:image/")) return false;
     _ = reportAttachment(ui, attachPath(ui, trimmed));
     return true;
 }
@@ -519,6 +1034,28 @@ fn pickEffort(ui: *UiCtx) void {
     JS.putStr(a, &ui.agent.cfg.v, "reasoning_effort", chosen) catch {};
     const msg = std.fmt.allocPrint(a, "effort: {s}\n", .{chosen}) catch return;
     writeOut(io, msg);
+}
+
+fn applyThinking(ui: *UiCtx, mode: ThinkingMode) void {
+    ui.tctx.thinking_mode = mode;
+    const name = thinkingName(mode);
+    _ = settings.saveSetting(ui.io, ui.a, "show_thinking", JS.str(name)) catch null;
+    const msg = std.fmt.allocPrint(ui.a, "Reasoning summaries: {s} (the full text is always kept in the transcript)\n", .{name}) catch return;
+    writeOut(ui.io, msg);
+}
+
+fn pickThinking(ui: *UiCtx) void {
+    const modes = [_]ThinkingMode{ .titles, .full, .off };
+    const labels = [_][]const u8{ "titles", "full", "off" };
+    const details = [_][]const u8{ "title only (the default)", "each step's whole summary in the conversation", "nothing anywhere" };
+    var items: [modes.len]tui_input.PickerItem = undefined;
+    var initial: usize = 0;
+    for (modes, 0..) |m, i| {
+        if (m == ui.tctx.thinking_mode) initial = i;
+        items[i] = .{ .label = labels[i], .detail = details[i] };
+    }
+    const idx = tui_input.pickAt(ui.io, ui.a, "Reasoning summaries", &items, initial) orelse return;
+    applyThinking(ui, modes[idx]);
 }
 
 fn sessionItem(a: Allocator, si: session.SessionInfo, current_path: []const u8, out_items: *std.ArrayList(tui_input.PickerItem), out_paths: *std.ArrayList([]const u8)) void {
@@ -669,6 +1206,7 @@ fn handleLogin(ui: *UiCtx, rest: []const u8) void {
     var service: ?[]const u8 = null;
     var key_env: ?[]const u8 = null;
     var make_default = false;
+    var wants_help = false;
     var i: usize = 0;
     while (i < toks.len) : (i += 1) {
         const tok = toks[i];
@@ -687,8 +1225,30 @@ fn handleLogin(ui: *UiCtx, rest: []const u8) void {
             make_default = true;
             continue;
         }
+        if (std.mem.eql(u8, tok, "--help") or std.mem.eql(u8, tok, "-h")) {
+            wants_help = true;
+            continue;
+        }
         if (std.mem.startsWith(u8, tok, "-")) continue;
         if (service == null) service = tok;
+    }
+    if (wants_help) {
+        _ = commands.runLogin(io, a, toks);
+        return;
+    }
+    // Bare `/login` offers every provider the CLI can sign in or save a key for.
+    if (key_env == null and service == null) {
+        var items: [connections.SERVICES.len + 1]tui_input.PickerItem = undefined;
+        items[0] = .{ .label = "ChatGPT", .detail = "sign in with ChatGPT" };
+        for (connections.SERVICES, 1..) |spec, idx| {
+            items[idx] = .{ .label = spec.label, .detail = spec.api_key_env };
+        }
+        const picked = tui_input.pick(io, a, "Sign in with ChatGPT or save an API key", &items) orelse return;
+        if (picked == 0) {
+            _ = commands.runLogin(io, a, toks);
+            return;
+        }
+        service = connections.SERVICES[picked - 1].name;
     }
     var label: []const u8 = "";
     var service_spec: ?connections.Service = null;
@@ -893,7 +1453,7 @@ fn handleRace(ui: *UiCtx, rest_in: []const u8) void {
     const a = ui.a;
     const st = settings.loadSettings(io, a);
     if (!features.enabledJ(st, .race)) {
-        writeOut(io, "race is experimental and disabled; enable race_enabled or TOKENCODE_RACE=1\n");
+        writeOut(io, "race is experimental and disabled; enable race_enabled or ZHAND_RACE=1\n");
         return;
     }
     const rest = std.mem.trim(u8, rest_in, " \t\r\n");
@@ -978,6 +1538,21 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
             JS.putStr(a, &ui.agent.cfg.v, "model", val) catch {};
             const msg = std.fmt.allocPrint(a, "model: {s}\n", .{val}) catch return .handled;
             writeSanitized(io, a, true, msg, 1024);
+        }
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/thinking")) {
+        pickThinking(ui);
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/thinking ")) {
+        const val = std.mem.trim(u8, trimmed["/thinking ".len..], " \t");
+        if (val.len == 0) {
+            pickThinking(ui);
+        } else if (parseThinking(val)) |mode| {
+            applyThinking(ui, mode);
+        } else {
+            writeOut(io, "use one of: titles, full, off\n");
         }
         return .handled;
     }
@@ -1147,10 +1722,17 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
     };
     var tctx = TuiCtx.init(io, a);
     defer tctx.deinit();
+    const tui_settings = settings.loadSettings(io, a);
+    tctx.theme = tui_render.detectTheme(if (JS.string(tui_settings, "theme")) |t| t else null);
+    if (JS.string(tui_settings, "show_thinking")) |s| {
+        if (parseThinking(s)) |m| tctx.thinking_mode = m;
+    }
     configureAgent(&agent, &tctx);
 
     var history = tui_input.History.init(a);
     defer history.deinit();
+    var file_index = tui_input.FileIndex.init(io, a, agent.cfg.text("workdir") orelse cwd);
+    defer file_index.deinit();
     var attachments: std.ArrayList(Attachment) = .empty;
     defer attachments.deinit(a);
     var prefill: ?[]const u8 = null;
@@ -1162,6 +1744,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         .agent = &agent,
         .tctx = &tctx,
         .attachments = &attachments,
+        .files = &file_index,
         .history = &history,
         .fresh = &fresh,
         .prefill = &prefill,
@@ -1180,7 +1763,13 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 std.fmt.allocPrint(a, "› [{d} image{s}] ", .{ attachments.items.len, if (attachments.items.len == 1) "" else "s" }) catch "› ";
             const initial = prefill orelse "";
             prefill = null;
-            switch (tui_input.readLineEvent(io, a, prompt, &history, true, initial)) {
+            const status = statusFromAgent(&agent);
+            switch (tui_input.readLineEventStyled(io, a, prompt, &history, true, initial, .{
+                .theme = tctx.theme,
+                .status = status,
+                .cwd = agent.cfg.text("workdir") orelse cwd,
+                .files = &file_index,
+            })) {
                 .eof => {
                     writeOut(io, "\n");
                     return 0;
@@ -1217,9 +1806,10 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         var snaps = snapshotFor(&ui);
         const label = snapshotLabel(a, trimmed);
         const commit_id = snaps.checkpoint(label);
-        tctx.beginTurn();
+        tctx.beginTurn(agent.cfg.text("model") orelse "", agent.cfg.text("reasoning_effort") orelse "");
         const res = agent.submitParts(final_message, parts);
         tctx.flushAll();
+        tctx.paintLive();
         if (commit_id) |cid| {
             switch (snaps.commit("after")) {
                 .ok => |end_id| snaps.finish(cid, end_id),
@@ -1231,37 +1821,35 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             .ok => |o| {
                 const done = std.mem.eql(u8, o.status, "replied") or std.mem.eql(u8, o.status, "done");
                 if (!done) {
+                    tctx.endLive();
                     writeOut(io, "\n[");
                     writeSanitized(io, a, true, o.status, 128);
                     writeOut(io, "] ");
                     writeSanitizedLine(io, a, true, o.summary, 8192);
                 } else if (!tctx.streamed_any) {
-                    const md = tui_render.renderMarkdown(a, o.summary, 65536) catch null;
-                    defer if (md) |m| a.free(m);
-                    if (md) |m| {
-                        writeOut(io, m);
-                        if (m.len == 0 or m[m.len - 1] != '\n') writeOut(io, "\n");
-                    } else {
-                        writeSanitized(io, a, true, o.summary, 65536);
-                        writeOut(io, "\n");
-                    }
+                    tctx.outputWholeReply(o.summary);
+                    tctx.endLive();
                 }
             },
-            .stop => |st| switch (st) {
-                .cancelled => {
-                    writeOut(io, "\n[interrupted]\n");
-                    agent.interrupted();
-                },
-                .model => |err| {
-                    const msg = agent.failureText(err);
-                    writeSanitizedLine(io, a, false, msg, 8192);
-                },
-                .need_login => |m| {
-                    writeSanitizedLine(io, a, false, m, 8192);
-                    writeOut(io, "Use /login in this session (or run `tokencode login`).\n");
-                },
+            .stop => |st| {
+                tctx.endLive();
+                switch (st) {
+                    .cancelled => {
+                        writeOut(io, "\n[interrupted]\n");
+                        agent.interrupted();
+                    },
+                    .model => |err| {
+                        const msg = agent.failureText(err);
+                        writeSanitizedLine(io, a, false, msg, 8192);
+                    },
+                    .need_login => |m| {
+                        writeSanitizedLine(io, a, false, m, 8192);
+                        writeOut(io, "Use /login in this session (or run `zhand login`).\n");
+                    },
+                }
             },
         }
+        tctx.endLive();
     }
 }
 
@@ -1274,7 +1862,7 @@ test "image magic detection and bounded attachment building" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
-    const root = "/tmp/tokencode-tui-att-test";
+    const root = "/tmp/zhand-tui-att-test";
     defer fsutil.removeTree(io, root);
     fsutil.makePath(io, root);
     const png = "\x89PNG\r\n\x1a\n" ++ "test-png-body";
@@ -1357,4 +1945,34 @@ test "canonical attachment parts convert to provider-specific image formats" {
     const chat = try providers.user(a, .chat, &parts);
     const chat_s = JS.compact(a, chat) catch "";
     try testing.expect(std.mem.indexOf(u8, chat_s, "\"image_url\":{\"url\":\"data:image/png;base64,") != null);
+}
+
+test "status values mirror Orig context and cost visibility rules" {
+    // Model/effort always present; context requires a window and a previous request.
+    const base = statusFromValues("model-x", "max", 100_000, 42_000, true, 7, 0.12, null);
+    try testing.expectEqualStrings("model-x", base.model);
+    try testing.expectEqualStrings("max", base.effort);
+    try testing.expectEqual(@as(?f64, 0.42), base.context_level);
+    try testing.expectEqual(@as(?f64, 0.12), base.cost_usd);
+    try testing.expect(!base.cost_approx);
+
+    // ChatGPT sign-in renders the estimated cost with ≈.
+    const chatgpt = statusFromValues("model-x", "high", 10, 7, true, 7, 0.05, "chatgpt");
+    try testing.expectEqual(@as(?f64, 0.7), chatgpt.context_level);
+    try testing.expectEqual(@as(?f64, 0.05), chatgpt.cost_usd);
+    try testing.expect(chatgpt.cost_approx);
+
+    // Context clamps at 100%; missing window/usage hides it.
+    const clamped = statusFromValues("m", "", 100, 200, true, 1, 0.01, null);
+    try testing.expectEqual(@as(?f64, 1.0), clamped.context_level);
+    try testing.expectEqual(@as(?f64, 0.01), clamped.cost_usd);
+    try testing.expect(statusFromValues("m", "", null, 50, true, 1, 0.02, null).context_level == null);
+    try testing.expect(statusFromValues("m", "", 0, 50, true, 1, 0.02, null).context_level == null);
+    try testing.expect(statusFromValues("m", "", 100, 0, true, 1, 0.02, null).context_level == null);
+
+    // Cost is hidden when unknown, before any request, or below one cent.
+    try testing.expect(statusFromValues("m", "", 100, 10, false, 7, 0.12, null).cost_usd == null);
+    try testing.expect(statusFromValues("m", "", 100, 10, true, 0, 0.12, null).cost_usd == null);
+    try testing.expect(statusFromValues("m", "", 100, 10, true, 7, 0.009, null).cost_usd == null);
+    try testing.expect(statusFromValues("m", "", 100, 10, true, 7, 0.01, null).cost_usd != null);
 }

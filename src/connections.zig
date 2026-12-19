@@ -1,4 +1,4 @@
-//! Connection profiles (`connections` in config.json) and the services `tokencode login` knows.
+//! Connection profiles (`connections` in config.json) and the services `zhand login` knows.
 
 const std = @import("std");
 const Io = std.Io;
@@ -20,23 +20,31 @@ pub const Service = struct {
     model: []const u8,
 };
 
-pub const SERVICES = [_]Service{
-    .{ .name = "openai", .label = "OpenAI", .provider = "openai-responses", .api_key_env = "OPENAI_API_KEY", .api_base = "", .model = "" },
-    .{ .name = "anthropic", .label = "Anthropic", .provider = "anthropic", .api_key_env = "ANTHROPIC_API_KEY", .api_base = "", .model = "" },
-    .{ .name = "openrouter", .label = "OpenRouter", .provider = "openai-chat", .api_key_env = "OPENROUTER_API_KEY", .api_base = "https://openrouter.ai/api/v1", .model = "anthropic/claude-opus-5.5" },
-    .{ .name = "gemini", .label = "Google Gemini", .provider = "openai-chat", .api_key_env = "GEMINI_API_KEY", .api_base = "https://generativelanguage.googleapis.com/v1beta/openai", .model = "gemini-4-neon" },
-    .{ .name = "deepseek", .label = "DeepSeek", .provider = "openai-chat", .api_key_env = "DEEPSEEK_API_KEY", .api_base = "https://api.deepseek.com/v1", .model = "deepseek-v4-pro" },
-    .{ .name = "kimi", .label = "Moonshot Kimi", .provider = "openai-chat", .api_key_env = "MOONSHOT_API_KEY", .api_base = "https://api.moonshot.ai/v1", .model = "kimi-k3.1-pro" },
-    .{ .name = "kimi-cn", .label = "Moonshot Kimi (CN)", .provider = "openai-chat", .api_key_env = "MOONSHOT_API_KEY", .api_base = "https://api.moonshot.cn/v1", .model = "kimi-k3.1-pro" },
-    .{ .name = "qwen", .label = "Alibaba Qwen", .provider = "openai-chat", .api_key_env = "DASHSCOPE_API_KEY", .api_base = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", .model = "qwen3.8-max" },
-    .{ .name = "qwen-cn", .label = "Alibaba Qwen (CN)", .provider = "openai-chat", .api_key_env = "DASHSCOPE_API_KEY", .api_base = "https://dashscope.aliyuncs.com/compatible-mode/v1", .model = "qwen3.8-max" },
-    .{ .name = "zai", .label = "Z.ai GLM", .provider = "openai-chat", .api_key_env = "ZAI_API_KEY", .api_base = "https://api.z.ai/api/paas/v4", .model = "glm-5.3" },
-    .{ .name = "zhipu", .label = "Zhipu GLM (CN)", .provider = "openai-chat", .api_key_env = "ZHIPU_API_KEY", .api_base = "https://open.bigmodel.cn/api/paas/v4", .model = "glm-5.3" },
-    .{ .name = "minimax", .label = "MiniMax", .provider = "openai-chat", .api_key_env = "MINIMAX_API_KEY", .api_base = "https://api.minimax.io/v1", .model = "MiniMax-M3" },
-    .{ .name = "minimax-cn", .label = "MiniMax (CN)", .provider = "openai-chat", .api_key_env = "MINIMAX_API_KEY", .api_base = "https://api.minimax.cn/v1", .model = "MiniMax-M3" },
-    .{ .name = "xai", .label = "xAI", .provider = "openai-chat", .api_key_env = "XAI_API_KEY", .api_base = "https://api.x.ai/v1", .model = "grok-4.7" },
-    .{ .name = "groq", .label = "Groq", .provider = "openai-chat", .api_key_env = "GROQ_API_KEY", .api_base = "https://api.groq.com/openai/v1", .model = "openai/gpt-oss-120b" },
-    .{ .name = "mistral", .label = "Mistral", .provider = "openai-chat", .api_key_env = "MISTRAL_API_KEY", .api_base = "https://api.mistral.ai/v1", .model = "mistral-large-4" },
+const SERVICE_COUNT = blk: {
+    var n: usize = 0;
+    for (providers.PRESETS) |p| if (p.service) {
+        n += 1;
+    };
+    break :blk n;
+};
+
+/// The login/logout service presets, derived from `providers.PRESETS` in the original services-table order.
+pub const SERVICES: [SERVICE_COUNT]Service = blk: {
+    var out: [SERVICE_COUNT]Service = undefined;
+    var i: usize = 0;
+    for (providers.PRESETS) |p| {
+        if (!p.service) continue;
+        out[i] = .{
+            .name = p.name,
+            .label = p.label,
+            .provider = p.kind.name(),
+            .api_key_env = p.api_key_env,
+            .api_base = p.api_base,
+            .model = p.model,
+        };
+        i += 1;
+    }
+    break :blk out;
 };
 
 pub fn service(name: []const u8) ?Service {
@@ -73,13 +81,21 @@ fn textOr(a: Allocator, cfg: J, key: []const u8, def: []const u8) []const u8 {
 fn identity(a: Allocator, cfg: J) !union(enum) { ok: Identity, err: []const u8 } {
     const name = textOr(a, cfg, "provider", providers.Kind.responses.name());
     const kind = providers.Kind.parse(name) catch return .{ .err = try std.fmt.allocPrint(a, "unknown provider '{s}'", .{name}) };
-    const base = std.mem.trimEnd(u8, textOr(a, cfg, "api_base", kind.apiBase()), "/");
+    const p = providers.preset(name);
+    const base_default = if (p) |x| (if (x.api_base.len != 0) x.api_base else kind.apiBase()) else kind.apiBase();
+    const env_default = if (p) |x| (if (x.api_key_env.len != 0) x.api_key_env else kind.apiKeyEnv()) else kind.apiKeyEnv();
+    const base = std.mem.trimEnd(u8, textOr(a, cfg, "api_base", base_default), "/");
     var mode = textOr(a, cfg, "auth", "auto");
+    if (std.mem.eql(u8, mode, "auto")) {
+        if (p) |x| if (!std.mem.eql(u8, x.auth, "auto")) {
+            mode = x.auth;
+        };
+    }
     if (std.mem.eql(u8, mode, "auto") and (kind != .responses or !std.mem.eql(u8, base, std.mem.trimEnd(u8, kind.apiBase(), "/")))) mode = "api_key";
     return .{ .ok = .{
-        .name = name,
+        .name = kind.name(),
         .base = base,
-        .env_name = textOr(a, cfg, "api_key_env", kind.apiKeyEnv()),
+        .env_name = textOr(a, cfg, "api_key_env", env_default),
         .mode = mode,
         .gateway = JS.get(cfg, "gateway") orelse .null,
     } };
@@ -182,6 +198,11 @@ fn switchProvider(io: Io, a: Allocator, settings_j: J, name: []const u8, extra: 
         var it = extra.object.iterator();
         while (it.next()) |e| {
             if (e.value_ptr.* != .null) try cfg.object.put(a, e.key_ptr.*, e.value_ptr.*);
+        }
+    }
+    if (providers.preset(name)) |p| {
+        if (!std.mem.eql(u8, p.name, p.kind.name())) {
+            providers.canonicalizeConfig(a, &cfg) catch return .{ .err = "out of memory" };
         }
     }
     const new_id = switch (try identity(a, cfg)) {

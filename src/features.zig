@@ -21,17 +21,17 @@ pub const Feature = enum {
 
     pub fn envName(self: Feature) []const u8 {
         return switch (self) {
-            .extended_tools => "TOKENCODE_EXTENDED_TOOLS",
-            .mcp_tools => "TOKENCODE_MCP_TOOLS",
-            .network_tools => "TOKENCODE_NETWORK_TOOLS",
-            .agents => "TOKENCODE_AGENTS",
-            .race => "TOKENCODE_RACE",
-            .api_v1 => "TOKENCODE_API_V1",
-            .a2a => "TOKENCODE_A2A",
-            .sdk_rpc => "TOKENCODE_SDK_RPC",
-            .workflows => "TOKENCODE_WORKFLOWS",
-            .webhooks => "TOKENCODE_WEBHOOKS",
-            .parallel_read => "TOKENCODE_PARALLEL_READ",
+            .extended_tools => "ZHAND_EXTENDED_TOOLS",
+            .mcp_tools => "ZHAND_MCP_TOOLS",
+            .network_tools => "ZHAND_NETWORK_TOOLS",
+            .agents => "ZHAND_AGENTS",
+            .race => "ZHAND_RACE",
+            .api_v1 => "ZHAND_API_V1",
+            .a2a => "ZHAND_A2A",
+            .sdk_rpc => "ZHAND_SDK_RPC",
+            .workflows => "ZHAND_WORKFLOWS",
+            .webhooks => "ZHAND_WEBHOOKS",
+            .parallel_read => "ZHAND_PARALLEL_READ",
         };
     }
 

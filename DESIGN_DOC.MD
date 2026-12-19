@@ -1,4 +1,4 @@
-# TokenCode Zig Redesign — Technical Design Document
+# zhand Zig Redesign — Technical Design Document
 
 | Field | Value |
 |---|---|
@@ -7,7 +7,7 @@
 | Reference implementation | `Orig/` at commit `c157660` (TokenCode v0.1.0, Rust port of FreeHand) |
 | Selected compiler | Zig 0.16.0 (`/home/rijo/.zvm/0.16.0/zig`) |
 | Companion document | [`IMPLEMENTATION_PLAN.MD`](IMPLEMENTATION_PLAN.MD) |
-| Scope | Design for a native Zig implementation, preserving real TokenCode behavior and explicitly separating proposed capabilities |
+| Scope | Design for a native Zig implementation named `zhand`, preserving real TokenCode behavior and explicitly separating proposed capabilities |
 
 > **Evidence rule used in this document.** Everything in the “existing” sections was verified from `Orig/src`, `Orig/tests`, `Orig/web`, and the existing suite (184 tests passed with build output outside `Orig/`). Multi-agent orchestration, `/race`, A2A, workflows, SDKs, a general permission engine, and typed built-in tools other than `bash` do **not** exist in this reference revision. They are designed below as **proposed extensions** and are never presented as parity requirements.
 
@@ -15,7 +15,7 @@
 
 ## 1. Executive summary
 
-TokenCode is a deliberately small terminal coding agent. Its defining idea is stronger and simpler than a conventional tool-rich assistant: the model receives one editable transcript, one tool (`bash`), and one loop. The model decides what to put in its context, edits that context itself, runs shell commands, and stops by replying without a tool call. Around that loop the current Rust implementation adds production concerns: three model APIs, retries and protocol repairs, compaction, token/cost accounting, persistent resumable sessions, OAuth and saved API keys, MCP/skills/commands, hooks, security-sensitive local web UI, Git-backed snapshots and worktrees, integrated PTYs, and a terminal UI.
+zhand preserves the deliberately small TokenCode terminal coding agent. Its defining idea is stronger and simpler than a conventional tool-rich assistant: the model receives one editable transcript, one tool (`bash`), and one loop. The model decides what to put in its context, edits that context itself, runs shell commands, and stops by replying without a tool call. Around that loop the current Rust implementation adds production concerns: three model APIs, retries and protocol repairs, compaction, token/cost accounting, persistent resumable sessions, OAuth and saved API keys, MCP/skills/commands, hooks, security-sensitive local web UI, Git-backed snapshots and worktrees, integrated PTYs, and a terminal UI.
 
 The Zig redesign keeps that identity. It does **not** translate the Rust module graph line for line. It changes four foundations:
 
@@ -36,7 +36,7 @@ The Zig architecture is layered around ports that matter: model providers, tool 
 
 ### 2.1 Goals
 
-1. **Retain TokenCode’s minimal loop and model-controlled context.** The runtime still sends a transcript, executes tool calls in order, appends results, and stops on a final reply. Editing the transcript remains a supported control mechanism, not an accident.
+1. **Retain zhand’s minimal loop and model-controlled context.** The runtime still sends a transcript, executes tool calls in order, appends results, and stops on a final reply. Editing the transcript remains a supported control mechanism, not an accident.
 2. **Preserve observable single-agent behavior where it is intentional.** CLI names, defaults, stop statuses, recovery behavior, provider protocol details, session layout, and event meanings are captured by conformance tests before refactoring.
 3. **Separate policy from mechanism.** The engine decides *what* happens; providers encode protocols; tools execute capabilities; permissions authorize; UIs render; persistence stores.
 4. **Make memory and lifetimes explicit.** Every allocation has an owner, an arena scope, or a reference count. Outputs too large for context are files, not retained byte slices.
@@ -59,7 +59,7 @@ The Zig architecture is layered around ports that matter: model providers, tool 
 
 ### 2.3 Compatibility posture
 
-TokenCode’s compatibility with FreeHand is part of its identity: both programs read the same `$FREEHAND_HOME`, session directories, config, auth store, hooks, skills, MCP settings, trace directory, and web workbench state. The Zig design therefore uses **two representations**:
+zhand’s compatibility with FreeHand is part of its identity: both programs read the same `$FREEHAND_HOME`, session directories, config, auth store, hooks, skills, MCP settings, trace directory, and web workbench state. The Zig design therefore uses **two representations**:
 
 - an internal typed model used by every core subsystem; and
 - a versioned persistence/transport layer that reads and writes the FreeHand-compatible v1 files byte-for-byte where the existing tests or external tools depend on it.
@@ -127,7 +127,7 @@ A special design feature is that `prompt.md` tells the model it may edit `transc
 
 Other “tools” do not go through tool dispatch:
 
-- MCP servers are controlled by `tokencode mcp ...`; the model is told how to call that CLI via `bash`.
+- MCP servers are controlled by `zhand mcp ...`; the model is told how to call that CLI via `bash`.
 - Skills, `AGENTS.md`, user instructions, and user-defined slash commands are prompt/context text.
 - Hooks run around `bash`, session start, and interactive post-turn.
 
@@ -187,7 +187,7 @@ The reference ships 136 unit tests and 48 integration tests across auth, MCP CLI
 
 Classification used below:
 
-- **Core** — required for TokenCode’s basic identity.
+- **Core** — required for zhand’s basic identity.
 - **Supporting** — needed for a usable, compatible product but not the central loop.
 - **Advanced** — substantial existing capabilities beyond a minimal agent.
 - **Experimental/partial** — implemented but limited/unfinished.
@@ -242,7 +242,7 @@ All rows here are **Core** because model integration is required for the product
 | MCP client/CLI | Supporting | MCP stdio/streamable HTTP client; config/list/tools/call commands; persistent daemon for stdio | `mcp.rs`, `daemon.rs` | subprocess/HTTP, JSON-RPC, settings, Unix sockets, server config | `Client`, `McpSession::{tools,call}`, `open_client`; `mcp` CLI; daemon socket | Model reaches it only through bash; Unix daemon; images saved to disk; protocol one version | Yes; first-class exposure proposed |
 | Prompt/system customization | Core | Loads `prompt.md`, substitutes transcript path/image wording, adds progress/interactive text | `prompt.md`, `Agent::load_prompt` | session file, provider kind | File `prompt.md`; `Agent.prompt`; reload on start | No template engine; model can edit prompt file like any workspace file if permissions allow | Yes |
 | Export | Supporting | Reconstructs timeline from journal/outputs/transcript into Markdown/HTML pages/CSS/images | `export.rs`, `webui.rs` | journal, spool files, snapshots/images, pyjson, markdown/HTML helpers | `export_markdown`, `export_html`, `timeline`; `sessions export`/TUI `/export` | Depends on journal consistency; formats are golden compatibility contracts | Yes |
-| Stats | Supporting | Aggregates usage from TokenCode/FreeHand, Codex, Claude Code logs with pricing estimates | `stats.rs`, `pricing.rs` | external log layouts, pricing/model data, filesystem walk | `collect(days)`, `report`, `stats` CLI | External format drift; estimated cost; no live query | Yes |
+| Stats | Supporting | Aggregates usage from zhand/FreeHand, Codex, Claude Code logs with pricing estimates | `stats.rs`, `pricing.rs` | external log layouts, pricing/model data, filesystem walk | `collect(days)`, `report`, `stats` CLI | External format drift; estimated cost; no live query | Yes |
 | Suggestions/auto-title | Supporting | Separate one-shot process asks model for next-message/title; cache/cancel slots | `suggestions.rs` | HTTP/provider, session context, files, process spawn | `_oneshot` role; `request`, `auto_title`, `cancel`; web integration | Model latency/cost; web mostly; no TUI auto-title parity | Yes |
 | Auth/account/models | Core | OAuth PKCE loopback login, token refresh/revoke, key store, profiles/gateway routes, model list/catalog sync | `auth.rs`, `account.rs`, `models.rs`, `connections.rs` | auth HTTP endpoints, browser callback server, filesystem modes/locks, certs | `Store`, `login`, `logout`, `run_login/status/models`; auth.json/models.json; provider credential resolver | Subscription usage limits; native cert/TLS runtime; token formats provider-specific; gateway heuristics | Yes |
 
@@ -252,7 +252,7 @@ All rows here are **Core** because model integration is required for the product
 |---|---|---|---|---|---|---|---|
 | Inline TUI | Advanced | Raw-mode input/editor, streaming Markdown/tool cards, activity/footer, pickers, commands, queue | `tui/*.rs` | termios/ANSI, Agent worker thread, channels, events, export/history | `tui::run`; interactive CLI; terminal keys/commands | Partial feature set (see below); Unix TTY; inline scrollback/no full-screen | Yes |
 | Headless JSON | Supporting | Emits one JSON event per line for streamed text/tool/retry/edit/compaction plus final result | `cli/print.rs` | observer events, pyjson, Agent | `-p --json`, schema version 1 | No cursor/resume protocol; event mapping drops unlisted kinds; stdout format stability | Yes, versioned |
-| Local web server/UI | Advanced | Loopback HTTP server, random token/cookie, embedded SPA assets, API/SSE, sessions/settings/auth UI | `server.rs`, `web/*` | TcpListener/threads, controllers, auth/settings, embedded assets | `tokencode web`; HTTP routes/SSE; browser page | 127.0.0.1 only; custom parser; no TLS/background daemon; web/desktop state limits | Yes |
+| Local web server/UI | Advanced | Loopback HTTP server, random token/cookie, embedded SPA assets, API/SSE, sessions/settings/auth UI | `server.rs`, `web/*` | TcpListener/threads, controllers, auth/settings, embedded assets | `zhand web`; HTTP routes/SSE; browser page | 127.0.0.1 only; custom parser; no TLS/background daemon; web/desktop state limits | Yes |
 | Controller/turn subprocess | Advanced | Hub controllers sequence events; each turn runs `_turn` child with JSONL stdin/stdout; SIGINT cancellation | `control.rs`, `turn.rs` | processes/signals, locks, Agent, snapshots, hooks | `_turn` stdin `{text,parts,fresh,notes,inbox,cwd}`/queue/unqueue; stdout `{ev}`/end | Heavy per-turn threads/process; Unix signals; internal protocol not public stable | Behavior yes; mechanism replaced/optional |
 | Workbench files/Git/trash/workspaces | Advanced | Human-authenticated file tree/read/write/upload/download/search/trash/workspaces/scripts; Git status/diff/branch/commit/push/PR | `workbench.rs`, `gitflow.rs`, `web/workbench.js` | server/auth, fs, Git/gh, settings, state JSON | `/api/workbench/*`, project/session actions, web UI | Local-check path validation; external git/gh; custom shell/CSV parsing; not model tools | Yes |
 | File snapshots/undo/rewind | Advanced | Per-user-turn Git-backed checkpoint store outside project repo; diff/undo/revert paths/rewind/branch | `snapshots.rs`, `control.rs` | `git` plumbing, session/messages/images, filesystem limits | `Snapshots::{checkpoint,finish,diff,undo,restore}`, controller API | Git required; exclusions/size limits; overlapping turns ambiguous; Unix paths | Yes |
@@ -260,7 +260,7 @@ All rows here are **Core** because model integration is required for the product
 | Integrated terminals | Advanced | Per-owner PTY shell, reader thread, scrollback ring, UTF-8 decoder, resize/write/close/cleanup | `terminals.rs`, `web/terminal.js` | POSIX PTY/libc, threads, server ownership, xterm-like JS screen | Terminal HTTP GET/POST lifecycle, web terminal UI | Unix PTY; bounded memory scrollback; human-only, not model tool | Yes |
 | Image inputs | Advanced | Web accepts up to 8 base64 images <=4 MB, stores session files, creates provider image parts | `control.rs`, `webui.rs`, provider user funcs | server body/request, filesystem, base64, provider formats | Web message POST `images`; `image_file`; provider parts | TUI lacks image input; model byte/size/provider restrictions apply | Yes |
 | Web workbench state | Supporting | Shared browser state keyed by client/revision through bootstrap JS/API | `workbench.rs`, `web/state.js` | JSON file + process lock, HTTP routes, browser storage | `/api/workbench/bootstrap.js`/state endpoints | No SQLite; drafts not shared with FreeHand workbench DB | Yes in JSON compat mode |
-| macOS/Android shells | Advanced/Partial | Swift WKWebView host starts/stops `tokencode web`; Android WebView + foreground service launches packaged executable | `desktop/macos`, `mobile/android` | macOS WebKit/AppKit bundle or Android SDK/JDK/NDK, embedded binary, shared web assets | Build scripts produce `.app`/APK; native bridge/foreground service; shared `$FREEHAND_HOME` layout | Platform-specific packaging/tooling; Android substitutes `/system/bin/sh` for bash; partial native integration | Yes in Phase 7D; not core |
+| macOS/Android shells | Advanced/Partial | Swift WKWebView host starts/stops `zhand web`; Android WebView + foreground service launches packaged executable | `desktop/macos`, `mobile/android` | macOS WebKit/AppKit bundle or Android SDK/JDK/NDK, embedded binary, shared web assets | Build scripts produce `.app`/APK; native bridge/foreground service; shared `$FREEHAND_HOME` layout | Platform-specific packaging/tooling; Android substitutes `/system/bin/sh` for bash; partial native integration | Yes in Phase 7D; not core |
 | Model icons | Advanced/presentation | Serves generated/packaged model SVG/icon metadata for UI | `modelicons.rs`, `web/model-icons.json` | embedded web asset JSON, API routes | `/api/model-icons`, `/api/model-icons/*.svg` | Presentation only; model naming coverage/asset licensing | Yes for web parity |
 
 ### 4.5 Implemented but partial / explicit gaps
@@ -369,7 +369,7 @@ Two small compile probes against the installed compiler verified: (a) `main(init
 - **No dynamic trait objects where a closed tagged union is clearer.** Closed kernel values (content blocks, stream events, stop reasons) use tagged unions. Open adapters (providers, tools, transports, VCS) use small `ptr + vtable` interfaces or comptime-generic functions where no runtime swap is needed.
 - **No actor framework or external runtime.** The scheduler is a project module built on verified `Io` primitives. This is less code than adapting a framework whose thread/cancellation semantics would have to be verified anyway.
 - **No SQLite for source of truth.** Session documents and append-only events remain directly inspectable and FreeHand-compatible. Large-session indexes are derived caches and can be deleted/rebuilt.
-- **No libgit2.** TokenCode already depends on the `git` executable and its worktree semantics; invoking it through a hardened process adapter is smaller and matches snapshots/worktrees. Git absence is a typed capability error, not a crash.
+- **No libgit2.** zhand already depends on the `git` executable and its worktree semantics; invoking it through a hardened process adapter is smaller and matches snapshots/worktrees. Git absence is a typed capability error, not a crash.
 - **Single binary with embedded web assets.** `@embedFile` replaces `build.rs` generated includes. Assets are compiled in a generated Zig module or a manifest of embedded files.
 
 ### 6.3 Compile-time use
@@ -1305,7 +1305,7 @@ The retry decorator emits `retry_scheduled` with layer, attempt, max, wait, reas
 
 The provider receives only a resolved authorization material (Bearer token/API key header) and a `chatgpt` boolean for profile differences. `auth` decides:
 
-1. `TOKENCODE_API_KEY` session override when set;
+1. `ZHAND_API_KEY` session override when set;
 2. ChatGPT sign-in only for the default Responses host under `auto`/`chatgpt` with no conflicting key/gateway;
 3. otherwise the configured env variable or saved key;
 4. otherwise no Authorization where permitted (gateway/local).
@@ -2019,7 +2019,7 @@ Threats considered:
 - resource exhaustion (tokens, cost, processes, disk, memory, queue/thread growth) by single or multi-agent runs;
 - untrusted race/judge content influencing selection or writing outside an isolated workspace.
 
-Non-goals/limits: TokenCode is not an anti-malware sandbox. A user who grants `full_access` or chooses the compatibility profile can run code with their own permissions. Security claims must match the active enforcement adapter and platform capabilities.
+Non-goals/limits: zhand is not an anti-malware sandbox. A user who grants `full_access` or chooses the compatibility profile can run code with their own permissions. Security claims must match the active enforcement adapter and platform capabilities.
 
 ### 19.2 Permission modes
 
@@ -2081,8 +2081,8 @@ For `bash` and process-backed tools:
 ### 19.6 Secret handling and redaction
 
 - `Secret` wraps credential bytes with a custom formatter that prints `[redacted]`; copying is explicit and scoped. Secrets live in auth store/config adapter only; provider adapters receive the header value at call time.
-- File modes: `$FREEHAND_HOME` and subdirectories for credentials 0700 where created by TokenCode; `auth.json`, host id/token files 0600; atomic replace without exposing a world-readable temp file. Lock around refresh rotation; on Windows use user-scoped ACLs in the later adapter.
-- Precedence remains: `TOKENCODE_API_KEY` session override, then mode/auto logic, saved keys/env. ChatGPT token is only sent to the default OpenAI endpoint under `plan_signs` rules, never to arbitrary gateways. Trace/request capture excludes Authorization headers and key-bearing query strings; URL/error formatters redact known values and common patterns.
+- File modes: `$FREEHAND_HOME` and subdirectories for credentials 0700 where created by zhand; `auth.json`, host id/token files 0600; atomic replace without exposing a world-readable temp file. Lock around refresh rotation; on Windows use user-scoped ACLs in the later adapter.
+- Precedence remains: `ZHAND_API_KEY` session override, then mode/auto logic, saved keys/env. ChatGPT token is only sent to the default OpenAI endpoint under `plan_signs` rules, never to arbitrary gateways. Trace/request capture excludes Authorization headers and key-bearing query strings; URL/error formatters redact known values and common patterns.
 - `Redactor` is constructed with registered secrets from the active credential/session plus conservative patterns (Bearer tokens, key-like query params). It scans bounded tool output/error/log text before persistence/event publication. This is defense in depth, not a guarantee against a command that transforms/encodes secrets; true protection depends on not granting env/files/network access to secrets.
 - Exports, trace listing, stats, web settings, and debug logs never print saved key values. Auth status reports only variable names/masked state.
 - Child agents/racers receive no raw secrets; provider calls happen through the parent runtime's auth port with a credential scope, so a child does not receive the access token in its conversation/workspace.
@@ -2161,7 +2161,7 @@ Tests are layered: pure width/editor/input/reducer/render snapshot unit tests; M
 Persistence has three levels:
 
 1. **FreeHand v1 compatibility:** shared files/format/layout and semantics that `freehand` may read/write: session/config/prompt/transcript/meta/journal/auth/models/settings/hooks/traces/titles/messages. Codec and formatting tests are golden. For JSON, v1 keeps the original observable conventions (indentation, key order where tools/tests depend on it, Python-style Unicode escaping/float formatting where exact output is required). A dedicated `compat/freehand_v1` JSON formatter may be necessary; `std.json` alone will not reproduce every Python spacing/float choice.
-2. **TokenCode v2 additive sidecars:** versioned event/agent/race/approval/scheduler records and richer typed config/state. Older readers must be able to ignore them. Files carry `schema_version` and optional `min_reader`. Unknown fields are preserved when TokenCode rewrites v1 files.
+2. **zhand v2 additive sidecars:** versioned event/agent/race/approval/scheduler records and richer typed config/state. Older readers must be able to ignore them. Files carry `schema_version` and optional `min_reader`. Unknown fields are preserved when zhand rewrites v1 files.
 3. **Ephemeral runtime state:** queues, active effect futures, UI state, parsed response DOM, and scheduler timers. Not persisted unless a feature explicitly defines restart semantics.
 
 Every persistent artifact states its format/version and owner. No accidental cache becomes authoritative.
@@ -2179,7 +2179,7 @@ Every persistent artifact states its format/version and owner. No accidental cac
 
 - Atomic write: unique temp in same directory -> write all -> fsync -> rename -> fsync parent directory where available. Temp files are cleaned on failure. Permissions/ACL set before content is exposed. JSONL appends use one write of a complete record where possible; recovery ignores/quarantines an incomplete trailing record and logs it.
 - Settings/auth/model caches used by multiple processes are written under a lock and unique temp file; session mutations use the session lease/revision contract (§16.6). Read-modify-write is always lock -> read -> validate -> check revision -> modify -> atomic write -> unlock.
-- `session.lock` remains compatible enough for old TokenCode/FreeHand to respect it: new code uses the same lock file path for the compatibility lease where possible, plus revision checks for v2 writes. Lock files contain advisory OS locks; owner metadata is diagnostic, not the lock itself.
+- `session.lock` remains compatible enough for old zhand/FreeHand to respect it: new code uses the same lock file path for the compatibility lease where possible, plus revision checks for v2 writes. Lock files contain advisory OS locks; owner metadata is diagnostic, not the lock itself.
 - Trace and snapshot stores use immutable blob names/content hashes; indexes append/replace atomically and can be rebuilt by scanning blobs. A missing/corrupt index must not corrupt traces.
 
 ### 21.4 Versioning and migration
@@ -2253,7 +2253,7 @@ Terminal/workbench human actions are authorized as the local user. They are stil
 A2A is not present in `Orig/`. The design makes it an **inbound/outbound adapter over AgentManager/Turn service**, disabled by default and never a privileged back door.
 
 - **Agent Card:** `GET /.well-known/agent-card.json` describes agent identity/capabilities/skills, supported transports/content types, authentication schemes, and limits. It must not leak local paths, session IDs, model credentials, or tool internals. Capabilities reflect policy (e.g. no file writes or no spawning if not enabled).
-- **Task mapping:** an A2A `Task` maps to a TokenCode task handled by a dedicated top-level agent/session namespace. A2A message parts map to text/data/file references after schema/size validation; unsupported parts get a typed error. Task state maps: `submitted -> submitted/working`; `working` while turn/child agents run; `input-required` for approval/clarification; `completed` on final reply; `failed` on terminal error; `canceled` on cancellation. Artifacts are bounded content or explicit download handles, never arbitrary host paths.
+- **Task mapping:** an A2A `Task` maps to a zhand task handled by a dedicated top-level agent/session namespace. A2A message parts map to text/data/file references after schema/size validation; unsupported parts get a typed error. Task state maps: `submitted -> submitted/working`; `working` while turn/child agents run; `input-required` for approval/clarification; `completed` on final reply; `failed` on terminal error; `canceled` on cancellation. Artifacts are bounded content or explicit download handles, never arbitrary host paths.
 - **Transport:** JSON-RPC 2.0 methods (`message/send`, `message/stream`, `tasks/get`, `tasks/cancel`, push-notification config if supported) over HTTPS/HTTP as configured. Streaming reuses the event/sequence projection; resumability is explicitly specified rather than assumed by the A2A version.
 - **Authorization/tenant isolation:** inbound authentication/authorization is configured (bearer/OIDC/reverse-proxy asserted identity) and mapped to an owner/tenant. Each A2A task gets its own namespace/session/workspace capability, budget, tool policy (never automatically user-equivalent shell), rate limits, and concurrency quota. Two inbound tenants cannot see each other’s sessions/events/artifacts. Untrusted text is data/instructions in task context but cannot alter policy.
 - **Security:** no direct exposure to the personal local web token; no shell/network tools unless explicitly granted to the A2A profile; SSRF-safe artifact fetch/push; audit identity and task IDs; outbound callbacks validated/allowlisted. Remote TLS terminates at the server adapter/reverse proxy; native server TLS is not required in the first A2A phase.
@@ -2262,8 +2262,8 @@ A2A is not present in `Orig/`. The design makes it an **inbound/outbound adapter
 
 The first stable SDK is the **application service API inside the Zig package**, not a stable C ABI of internal structs.
 
-- **Zig module:** exported `tokencode` module with `App.init`, session/turn/agent/race operations, event subscription, allocators/Io supplied by the embedder. Types needed by callers are public and documented; internal modules remain private. Evolving pre-1.0 APIs follows semantic versioning with deprecation notes.
-- **Language-neutral SDK:** a stdio JSON-RPC 2.0 process mode (`tokencode sdk`) exposes the same versioned commands and event notifications, reusing HTTP DTOs. This is simpler and safer than a C ABI and supports Python/Node/Go/Rust editors. Framing is newline-delimited JSON or Content-Length JSON-RPC; one documented framing, bounded messages, stderr logs separated from protocol.
+- **Zig module:** exported `zhand` module with `App.init`, session/turn/agent/race operations, event subscription, allocators/Io supplied by the embedder. Types needed by callers are public and documented; internal modules remain private. Evolving pre-1.0 APIs follows semantic versioning with deprecation notes.
+- **Language-neutral SDK:** a stdio JSON-RPC 2.0 process mode (`zhand sdk`) exposes the same versioned commands and event notifications, reusing HTTP DTOs. This is simpler and safer than a C ABI and supports Python/Node/Go/Rust editors. Framing is newline-delimited JSON or Content-Length JSON-RPC; one documented framing, bounded messages, stderr logs separated from protocol.
 - **C ABI (later, optional):** only if a native embedding use case justifies a small opaque-handle API. Do not expose Zig structs/Slices/allocators across C; wrap create/open/send/cancel/next-event/free with a documented owner and thread model.
 - **Plugin ABI:** not in scope. External capabilities use MCP, tools compiled into a distribution, or workflow definitions. This avoids ABI/version/sandbox problems before the runtime stabilizes.
 
@@ -2308,7 +2308,7 @@ The default build should contain **no third-party Zig packages** in the core run
 | `bash` or POSIX `sh` | Existing bash tool | Typed tool result/error; do not silently substitute a different shell semantics |
 | `git` | Snapshots, worktree flow, proposed race Git isolation/apply | Core agent still runs; Git features disabled with explicit message; race requires Git or approved isolated copy |
 | `$EDITOR` | TUI `/context` editing | Error notice; manual path guidance |
-| Browser opener (`open`/`xdg-open`) | `tokencode web` convenience | Print URL; `--no-open` works |
+| Browser opener (`open`/`xdg-open`) | `zhand web` convenience | Print URL; `--no-open` works |
 | `gh` / remote credentials | Original optional PR creation | Return explanatory failure; core Git operations unaffected |
 | OS sandbox facility | Enforced process confinement (proposed) | Policy must fail closed if sandbox required; otherwise report `unsandboxed` explicitly |
 
@@ -2425,7 +2425,7 @@ The reference is Unix-centric at compile time and runtime: `std::os::unix`, libc
 | macOS (arm64/x86_64) | Yes | Full | Full | Full + existing opener | POSIX PTY | Seatbelt/container where supported; otherwise explicit | CA/cert, file locks, process group semantics tested |
 | Windows x86_64 | Later, only if Q3 places it in scope (after Phase 7 parity; Phase 11 decision) | Core/headless initially | Console adapter later | Web server/workbench maybe before TUI | ConPTY later | AppContainer/Job Objects later | PowerShell/cmd vs bash: bash tool only if a compatible shell is configured; command semantics differ, must not pretend parity. Path locking/ACLs/rename atomicity differences |
 | Android | Not first parity | Possible core library via cross-compile and termux-style shell | No | Mobile shell uses web assets | No | OS app sandbox | The existing packaging wrapper is not a product architecture requirement; decide separately |
-| WASI/browser | No | Not suitable for spawning Git/shell | No | No | No | Host capabilities | Could host a constrained provider-only library later, not TokenCode agent |
+| WASI/browser | No | Not suitable for spawning Git/shell | No | No | No | Host capabilities | Could host a constrained provider-only library later, not zhand agent |
 
 ### 26.3 Portability rules
 

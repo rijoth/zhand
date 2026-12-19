@@ -2125,8 +2125,8 @@ test "definitions, budgets, isolation, rollup, mailbox and cleanup" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const base = "/tmp/tokencode-agents-base";
-    const state = "/tmp/tokencode-agents-state";
+    const base = "/tmp/zhand-agents-base";
+    const state = "/tmp/zhand-agents-state";
     fsutil.removeTree(io, base);
     fsutil.removeTree(io, state);
     fsutil.makePath(io, base);
@@ -2170,8 +2170,8 @@ test "capability escalation, caps, depth and budget rejection" {
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const base = "/tmp/tokencode-agents-base2";
-    const state = "/tmp/tokencode-agents-state2";
+    const base = "/tmp/zhand-agents-base2";
+    const state = "/tmp/zhand-agents-state2";
     fsutil.removeTree(io, base);
     fsutil.removeTree(io, state);
     fsutil.makePath(io, base);
@@ -2215,8 +2215,8 @@ test "write leases, mailbox bounds, cancellation cascade, scheduler waits and re
     defer arena.deinit();
     const a = arena.allocator();
     const io = std.testing.io;
-    const base = "/tmp/tokencode-agents-base3";
-    const state = "/tmp/tokencode-agents-state3";
+    const base = "/tmp/zhand-agents-base3";
+    const state = "/tmp/zhand-agents-state3";
     fsutil.removeTree(io, base);
     fsutil.removeTree(io, state);
     fsutil.makePath(io, base);
@@ -2227,7 +2227,7 @@ test "write leases, mailbox bounds, cancellation cascade, scheduler waits and re
     const limits = Limits{ .max_agents = 64, .max_depth = 3, .max_children = 8 };
     var mgr = try Manager.init(io, a, state, base, reg, limits, .{ .tokens = 100_000, .cost_usd = 100, .turns = 1000, .tools = 1000 });
     // Same write workspace override is exclusive.
-    const shared_dest = "/tmp/tokencode-agents-sharedwrite";
+    const shared_dest = "/tmp/zhand-agents-sharedwrite";
     fsutil.removeTree(io, shared_dest);
     fsutil.makePath(io, shared_dest);
     defer fsutil.removeTree(io, shared_dest);
@@ -2321,8 +2321,8 @@ test "agent scheduler bounds concurrency, provider cap, waits, cancellation and 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const base = "/tmp/tokencode-agents-conc-base";
-    const state = "/tmp/tokencode-agents-conc-state";
+    const base = "/tmp/zhand-agents-conc-base";
+    const state = "/tmp/zhand-agents-conc-state";
     fsutil.removeTree(io, base);
     fsutil.removeTree(io, state);
     fsutil.makePath(io, base);
@@ -2426,14 +2426,14 @@ test "agent scheduler bounds concurrency, provider cap, waits, cancellation and 
             return .{ .outcome = .completed, .summary = "ok" };
         }
     };
-    var wait_mgr = try Manager.init(io, a, "/tmp/tokencode-agents-conc-wait-state", base, reg, .{
+    var wait_mgr = try Manager.init(io, a, "/tmp/zhand-agents-conc-wait-state", base, reg, .{
         .max_agents = 4,
         .max_active = 1,
         .provider_limit = 1,
         .interactive_reserved = 0,
     }, .{ .tokens = 10_000, .cost_usd = 10, .turns = 100, .tools = 100 });
-    defer fsutil.removeTree(io, "/tmp/tokencode-agents-conc-wait-state");
-    fsutil.removeTree(io, "/tmp/tokencode-agents-conc-wait-state");
+    defer fsutil.removeTree(io, "/tmp/zhand-agents-conc-wait-state");
+    fsutil.removeTree(io, "/tmp/zhand-agents-conc-wait-state");
     const w1 = switch (wait_mgr.spawnCustom(null, def, "wait1", .{})) {
         .ok => |id| id,
         .err => return error.TestUnexpectedResult,
@@ -2499,7 +2499,7 @@ test "agent scheduler fairness across roots and reserved interactive capacity un
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const base = "/tmp/tokencode-agents-fair-base";
+    const base = "/tmp/zhand-agents-fair-base";
     fsutil.removeTree(io, base);
     fsutil.makePath(io, base);
     defer fsutil.removeTree(io, base);
@@ -2524,7 +2524,7 @@ test "agent scheduler fairness across roots and reserved interactive capacity un
     };
 
     // Deterministic round-robin service across independent roots (max_active=1).
-    const state1 = "/tmp/tokencode-agents-fair-state1";
+    const state1 = "/tmp/zhand-agents-fair-state1";
     fsutil.removeTree(io, state1);
     defer fsutil.removeTree(io, state1);
     var fair = try Manager.init(io, a, state1, base, reg, .{
@@ -2574,7 +2574,7 @@ test "agent scheduler fairness across roots and reserved interactive capacity un
 
     // 64-agent batch fan-out with 8 worker slots: batch is capped at 7 to reserve one slot for an
     // interactive agent that arrives mid-run and starts before the batch drains.
-    const state2 = "/tmp/tokencode-agents-fair-state2";
+    const state2 = "/tmp/zhand-agents-fair-state2";
     fsutil.removeTree(io, state2);
     defer fsutil.removeTree(io, state2);
     var mgr = try Manager.init(io, a, state2, base, reg, .{
@@ -2667,8 +2667,8 @@ test "agent resume policy, recovery reservation reconciliation and orphan cleanu
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const base = "/tmp/tokencode-agents-resume-base";
-    const state = "/tmp/tokencode-agents-resume-state";
+    const base = "/tmp/zhand-agents-resume-base";
+    const state = "/tmp/zhand-agents-resume-state";
     fsutil.removeTree(io, base);
     fsutil.removeTree(io, state);
     fsutil.makePath(io, base);
@@ -2780,8 +2780,8 @@ test "manager Git worktree binding, inherited depth/tool caps and persisted defi
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const repo = "/tmp/tokencode-agents-wt-repo";
-    const state = "/tmp/tokencode-agents-wt-state";
+    const repo = "/tmp/zhand-agents-wt-repo";
+    const state = "/tmp/zhand-agents-wt-state";
     fsutil.removeTree(io, repo);
     fsutil.removeTree(io, state);
     fsutil.makePath(io, repo);
@@ -2868,8 +2868,8 @@ test "agent GC cleans managed terminal workspaces while preserving audit and unk
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const base = "/tmp/tokencode-agents-gc-base";
-    const state = "/tmp/tokencode-agents-gc-state";
+    const base = "/tmp/zhand-agents-gc-base";
+    const state = "/tmp/zhand-agents-gc-state";
     fsutil.removeTree(io, base);
     fsutil.removeTree(io, state);
     fsutil.makePath(io, base);

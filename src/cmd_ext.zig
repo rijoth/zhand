@@ -1,5 +1,5 @@
 //! Experimental Phase 8-10 CLI commands: race, workflow, agents, and sdk/stdio JSON-RPC.
-//! Each is gated by its trusted feature flag (config.json or TOKENCODE_* environment variable).
+//! Each is gated by its trusted feature flag (config.json or ZHAND_* environment variable).
 
 const std = @import("std");
 const Io = std.Io;
@@ -63,12 +63,12 @@ pub fn runRace(io: Io, a: Allocator, args: []const []const u8) i32 {
     if (!requireFeature(io, a, st, .race, "race")) return 2;
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         out(io,
-            \\usage: tokencode race start --task TEXT [--repo DIR] [--racers N] [--validation CMD]... [--judge-model M]
+            \\usage: zhand race start --task TEXT [--repo DIR] [--racers N] [--validation CMD]... [--judge-model M]
             \\                            [--judges N] [--tie-policy needs_human|highest_confidence|lowest_label]
             \\                            [--judge-agreement 0.67] [--objective-weight 0] [--json]
-            \\       tokencode race status ID [--json] | list [--json]
-            \\       tokencode race apply ID --yes | cancel ID | cleanup ID | recover
-            \\       tokencode race gc [--dry-run] [--days N] [--keep N] [--max-bytes N] [--json]
+            \\       zhand race status ID [--json] | list [--json]
+            \\       zhand race apply ID --yes | cancel ID | cleanup ID | recover
+            \\       zhand race gc [--dry-run] [--days N] [--keep N] [--max-bytes N] [--json]
             \\Experimental Phase 9: each racer runs in an isolated Git worktree (or bounded copy for non-Git folders),
             \\is validated, and judged blind. The target is modified only by an explicit `race apply ID --yes`.
             \\
@@ -293,7 +293,7 @@ fn printRaceResult(io: Io, a: Allocator, v: J, as_json: bool) void {
 }
 
 fn usageErr(io: Io, a: Allocator, msg: []const u8) i32 {
-    errOut(io, std.fmt.allocPrint(a, "tokencode: error: {s}\n", .{msg}) catch "error\n");
+    errOut(io, std.fmt.allocPrint(a, "zhand: error: {s}\n", .{msg}) catch "error\n");
     return 2;
 }
 
@@ -315,9 +315,9 @@ pub fn runWorkflow(io: Io, a: Allocator, args: []const []const u8) i32 {
     if (!requireFeature(io, a, st, .workflows, "workflows")) return 2;
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         out(io,
-            \\usage: tokencode workflow validate FILE|-
-            \\       tokencode workflow run FILE|- [--json]
-            \\       tokencode workflow status ID | list | cancel ID | resume ID | recover
+            \\usage: zhand workflow validate FILE|-
+            \\       zhand workflow run FILE|- [--json]
+            \\       zhand workflow status ID | list | cancel ID | resume ID | recover
             \\Trusted versioned JSON definitions only (version 1); no arbitrary code.
             \\
         );
@@ -439,12 +439,12 @@ pub fn runAgents(io: Io, a: Allocator, args: []const []const u8) i32 {
     if (!requireFeature(io, a, st, .agents, "agents")) return 2;
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         out(io,
-            \\usage: tokencode agents list [--json]
-            \\       tokencode agents spawn --definition NAME --task TEXT [--cwd DIR] [--keep-workspace] [--budget TOKENS]
-            \\       tokencode agents run ID | status ID | cancel ID | recover
-            \\       tokencode agents resume ID --policy retry-interrupted
-            \\       tokencode agents cleanup [ID | --orphans] [--json]
-            \\       tokencode agents gc [--dry-run] [--days N] [--keep N] [--max-bytes N] [--json]
+            \\usage: zhand agents list [--json]
+            \\       zhand agents spawn --definition NAME --task TEXT [--cwd DIR] [--keep-workspace] [--budget TOKENS]
+            \\       zhand agents run ID | status ID | cancel ID | recover
+            \\       zhand agents resume ID --policy retry-interrupted
+            \\       zhand agents cleanup [ID | --orphans] [--json]
+            \\       zhand agents gc [--dry-run] [--days N] [--keep N] [--max-bytes N] [--json]
             \\Experimental Phase 8/10: bounded logical agents with isolated workspaces and budgets.
             \\
         );
@@ -597,7 +597,7 @@ pub fn runAgents(io: Io, a: Allocator, args: []const []const u8) i32 {
 pub fn runSdk(io: Io, a: Allocator, args: []const []const u8) i32 {
     if (args.len > 0 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
         out(io,
-            \\usage: tokencode sdk [--stdio]
+            \\usage: zhand sdk [--stdio]
             \\Reads newline-delimited JSON-RPC 2.0 requests on stdin and writes responses on stdout.
             \\Methods: initialize, capabilities, session.*, tools.list, models.list, agent.*, race.*, workflow.*, shutdown.
             \\
@@ -612,7 +612,7 @@ pub fn runSdk(io: Io, a: Allocator, args: []const []const u8) i32 {
 pub fn runPermissions(io: Io, a: Allocator, args: []const []const u8) i32 {
     if (args.len > 0 and (std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h"))) {
         out(io,
-            \\usage: tokencode permissions [--session DIR] [--agent NAME] [--tool TOOL] [--json]
+            \\usage: zhand permissions [--session DIR] [--agent NAME] [--tool TOOL] [--json]
             \\Show the effective permission profile, policy source, confinement, and optional tool decision.
             \\
         );
@@ -665,11 +665,11 @@ pub fn runPermissions(io: Io, a: Allocator, args: []const []const u8) i32 {
 pub fn runApprovals(io: Io, a: Allocator, args: []const []const u8) i32 {
     if (args.len == 0 or std.mem.eql(u8, args[0], "--help") or std.mem.eql(u8, args[0], "-h")) {
         out(io,
-            \\usage: tokencode approvals list [--session ID] [--status STATE] [--json]
-            \\       tokencode approvals show ID [--json]
-            \\       tokencode approvals approve ID [--reason TEXT]
-            \\       tokencode approvals deny ID [--reason TEXT]
-            \\       tokencode approvals cancel ID [--reason TEXT]
+            \\usage: zhand approvals list [--session ID] [--status STATE] [--json]
+            \\       zhand approvals show ID [--json]
+            \\       zhand approvals approve ID [--reason TEXT]
+            \\       zhand approvals deny ID [--reason TEXT]
+            \\       zhand approvals cancel ID [--reason TEXT]
             \\List and resolve pending permission approvals (file broker).
             \\
         );

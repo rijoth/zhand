@@ -33,7 +33,10 @@
   `cmd_ext.zig` experimental CLI commands; `c_api.zig` optional C ABI over the SDK.
 - **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` + `tui_render.zig` (raw-mode line editor with bounded history,
   Ctrl-R incremental search, cell-width CJK layout, bracketed paste and filtered `/` command menu; safe streaming
-  Markdown/tool-preview renderer; pickers and image attachments), `web.zig` + `web_journal.zig` + embedded assets under
+  Markdown/tool-preview renderer; pickers and image attachments; Orig-style in-place live region with a persistent
+  boxed input/footer and, during turns, a bounded plain pending-reply preview above it via synchronized `Screen`
+  paint/commit/cursor tracking),
+  `web.zig` + `web_journal.zig` + embedded assets under
   `src/web/` (API v1, durable bounded resumable SSE journal, structured audit/rate limits, A2A/webhook routes gated off
   by default).
 
@@ -56,7 +59,7 @@ the bounded SSE journal/audit log and rate limiter own c-allocator state (journa
   descriptors/results, reconnect HTTP sessions or persistent proxies once on disconnect, and use bounded parallel
   discovery with per-server exponential backoff (1s..60s) for failed servers. Retry loops use the configured retry
   budgets/limits and backoff.
-- Web turn workers run as separate `tokencode _turn` child processes, giving each turn its own cancellation flag and
+- Web turn workers run as separate `zhand _turn` child processes, giving each turn its own cancellation flag and
   session lock; interrupt signals the child's process group. SDK stdio requests run in bounded worker threads with a
   thread-local request token (`core.request_cancel`) layered under the global cancellation flag.
 
@@ -135,7 +138,7 @@ the bounded SSE journal/audit log and rate limiter own c-allocator state (journa
   Process cleanup uses `PR_SET_CHILD_SUBREAPER` + `/proc` identity snapshots to kill/reap daemonized descendants on
   normal/timeout/cancel completion and reports descendant counts/cleanup uncertainty; timeout/cancel process-group
   SIGKILL behavior is unchanged. Other platforms fail closed.
-- Phase 8-10 routes/commands/tools are feature-gated (config keys or `TOKENCODE_*`); API v1 requires `--api-v1`, A2A
+- Phase 8-10 routes/commands/tools are feature-gated (config keys or `ZHAND_*`); API v1 requires `--api-v1`, A2A
   requires `--a2a`, webhooks require `--webhooks` plus a configured HMAC secret. API v1 requires the local loopback
   token/cookie/Bearer with Host/Origin/JSON checks, fixed-window rate limiting, bounded headers/bodies, and writes only
   structured non-secret audit metadata (no headers/query/body/tokens). A2A accepts the local token plus optional

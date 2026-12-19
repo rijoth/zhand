@@ -873,10 +873,10 @@ test "workflow runs sequential, parallel, retry, branch, budget cap, cancel and 
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    env.test_home_override = "/tmp/tokencode-wf-home";
+    env.test_home_override = "/tmp/zhand-wf-home";
     defer env.test_home_override = null;
-    fsutil.removeTree(io, "/tmp/tokencode-wf-home");
-    defer fsutil.removeTree(io, "/tmp/tokencode-wf-home");
+    fsutil.removeTree(io, "/tmp/zhand-wf-home");
+    defer fsutil.removeTree(io, "/tmp/zhand-wf-home");
     var fc = FakeRunnerCtx{};
     const runner = Runner{ .ctx = @ptrCast(&fc), .run_agent = fakeRunAgent };
     const def = try JS.parse(a,
@@ -930,7 +930,7 @@ test "workflow runs sequential, parallel, retry, branch, budget cap, cancel and 
         .ok => |x| x,
         .err => return error.TestUnexpectedResult,
     };
-    const dir = std.fs.path.join(a, &.{ "/tmp/tokencode-wf-home/workflows", rr.id }) catch "";
+    const dir = std.fs.path.join(a, &.{ "/tmp/zhand-wf-home/workflows", rr.id }) catch "";
     const loaded = load(io, a, dir).?;
     loaded.status = .interrupted;
     loaded.cursor = 1; // pretend step 1 completed? test resume runs from cursor
@@ -951,7 +951,7 @@ test "workflow crash injection preserves evidence and never auto-runs interrupte
     defer arena.deinit();
     const a = arena.allocator();
     const old_home = env.test_home_override;
-    const home = "/tmp/tokencode-wf-crash-home";
+    const home = "/tmp/zhand-wf-crash-home";
     env.test_home_override = home;
     defer env.test_home_override = old_home;
     fsutil.removeTree(io, home);
