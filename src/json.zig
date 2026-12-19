@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const core = @import("core.zig");
 
 pub const J = std.json.Value;
 pub const Obj = std.json.ObjectMap;
@@ -301,9 +302,10 @@ fn writeValue(w: *std.Io.Writer, v: J, style: Style, depth: usize) !void {
 
 fn writeString(w: *std.Io.Writer, s: []const u8, ascii: bool) !void {
     try w.writeByte('"');
-    var view = std.unicode.Utf8View.initUnchecked(s);
-    var it = view.iterator();
-    while (it.nextCodepoint()) |c| {
+    var i: usize = 0;
+    while (i < s.len) {
+        const step = core.utf8Step(s[i..]);
+        const c: u21 = step.cp orelse 0xfffd;
         switch (c) {
             '"' => try w.writeAll("\\\""),
             '\\' => try w.writeAll("\\\\"),
@@ -331,6 +333,7 @@ fn writeString(w: *std.Io.Writer, s: []const u8, ascii: bool) !void {
                 }
             },
         }
+        i += step.len;
     }
     try w.writeByte('"');
 }

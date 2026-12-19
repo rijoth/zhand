@@ -155,7 +155,10 @@ pub const Response = struct {
             if (out.items.len + n > limit) return error.StreamTooLong;
             try out.appendSlice(out_a, buf[0..n]);
         }
-        return out.toOwnedSlice(out_a);
+        const raw = try out.toOwnedSlice(out_a);
+        // Orig's `http::read_all` decodes bodies with `String::from_utf8_lossy`.
+        if (std.unicode.utf8ValidateSlice(raw)) return raw;
+        return core.lossyUtf8(out_a, raw);
     }
 
     pub fn deinit(self: *Response) void {
@@ -347,7 +350,9 @@ pub fn requestSimple(io: Io, a: Allocator, method: std.http.Method, url: []const
         if (out.items.len + n > 16 * 1024 * 1024) return .{ .failed = try a.dupe(u8, "response too large") };
         try out.appendSlice(a, buf[0..n]);
     }
-    return .{ .response = .{ .status = status, .body = try out.toOwnedSlice(a), .content_type = ctype, .session_id = sess, .retry_after = ra } };
+    const raw = try out.toOwnedSlice(a);
+    const resp_body = core.lossyUtf8OrSelf(a, raw);
+    return .{ .response = .{ .status = status, .body = resp_body, .content_type = ctype, .session_id = sess, .retry_after = ra } };
 }
 
 fn fromSimpleErr(a: Allocator, err: anyerror) SimpleError {

@@ -337,12 +337,13 @@ fn mistralId(a: Allocator, raw: J, mapping: *std.StringHashMapUnmanaged([]const 
     if (mapping.get(s)) |id| return id;
     var clean: std.ArrayList(u8) = .empty;
     defer clean.deinit(a);
-    var view = std.unicode.Utf8View.initUnchecked(s);
-    var it = view.iterator();
-    while (it.nextCodepoint()) |cp| {
-        if (cp < 128 and std.ascii.isAlphanumeric(@intCast(cp))) {
-            try clean.append(a, @intCast(cp));
+    var i: usize = 0;
+    while (i < s.len) {
+        const step = core.utf8Step(s[i..]);
+        if (step.cp) |cp| {
+            if (cp < 128 and std.ascii.isAlphanumeric(@intCast(cp))) try clean.append(a, @intCast(cp));
         }
+        i += step.len;
     }
     const hash = try core.sha256Hex(a, s);
     var cand: []const u8 = undefined;

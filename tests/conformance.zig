@@ -911,6 +911,95 @@ test "interactive TUI history, Ctrl-R, bracketed paste, CJK, images, secret logi
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
+test "interactive TUI hides reasoning except in full thinking mode" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-think-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-think-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    const sse1 = try reasoningReplySse(a, "**Inspecting hidden defaults**\n\nSecret default body.", "default answer");
+    const sse2 = try reasoningReplySse(a, "**Checking titles mode**\n\nSecret titles body.", "titles answer");
+    const sse3 = try reasoningReplySse(a, "**Checking off mode**\n\nSecret off body.", "off answer");
+    const sse4 = try reasoningReplySse(a, "**Inspecting full mode**\n\nVisible full body.", "full answer");
+    const responses = [_][]const u8{ sse1, sse2, sse3, sse4 };
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &responses, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // Unset show_thinking defaults to titles: reasoning stays out of the conversation.
+    mark = buf.items.len;
+    ptySend(pty.master, "default run\r");
+    try ptyExpect(pty.master, &buf, a, "default answer", mark, 10000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], " ◇ ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret default body.") == null);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "/thinking titles\r");
+    try ptyExpect(pty.master, &buf, a, "Reasoning summaries: titles", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "titles run\r");
+    try ptyExpect(pty.master, &buf, a, "titles answer", mark, 10000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], " ◇ ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret titles body.") == null);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "/thinking off\r");
+    try ptyExpect(pty.master, &buf, a, "Reasoning summaries: off", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "off run\r");
+    try ptyExpect(pty.master, &buf, a, "off answer", mark, 10000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], " ◇ ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret off body.") == null);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "/thinking full\r");
+    try ptyExpect(pty.master, &buf, a, "Reasoning summaries: full", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "full run\r");
+    try ptyExpect(pty.master, &buf, a, "full answer", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, " ◇ ", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "Inspected full mode", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "Visible full body.", mark, 5000);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 4), ctx.requests.items.len);
+}
+
 test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc rewind" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -48,6 +48,99 @@ test "json python-compatible formatting" {
     try std.testing.expectEqualStrings("1e-05", try JS.floatRepr(a, 0.00001));
 }
 
+test "utf8 lossy decoding and json serialization survive invalid bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const repl = "\xef\xbf\xbd";
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "plain \xc3\xa9 \xf0\x9f\x98\x80", .expected = "plain \xc3\xa9 \xf0\x9f\x98\x80" },
+        .{ .input = "\xff", .expected = repl },
+        .{ .input = "a\xffb", .expected = "a" ++ repl ++ "b" },
+        .{ .input = "\xe2\x82", .expected = repl },
+        .{ .input = "\xe2\x28\xa1", .expected = repl ++ "(" ++ repl },
+        .{ .input = "\xed\xa0\x80", .expected = repl ++ repl ++ repl },
+        .{ .input = "\xf0\x80\x80\x80", .expected = repl ++ repl ++ repl ++ repl },
+        .{ .input = "\xf4\x90\x80\x80", .expected = repl ++ repl ++ repl ++ repl },
+        .{ .input = "\xc0\x80", .expected = repl ++ repl },
+        .{ .input = "\xe2\x82A", .expected = repl ++ "A" },
+    };
+    for (cases) |c| {
+        const got = try core.lossyUtf8(a, c.input);
+        try std.testing.expectEqualStrings(c.expected, got);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(got));
+        try std.testing.expectEqualStrings(c.expected, core.lossyUtf8OrSelf(a, c.input));
+        var i: usize = 0;
+        while (i < c.input.len) {
+            const step = core.utf8Step(c.input[i..]);
+            try std.testing.expect(step.len > 0 and i + step.len <= c.input.len);
+            i += step.len;
+        }
+        try std.testing.expectEqual(c.input.len, i);
+    }
+    var obj = JS.obj();
+    try JS.putStr(a, &obj, "raw", "a\xffb");
+    try JS.putStr(a, &obj, "dup", "\xed\xa0\x80");
+    try JS.putStr(a, &obj, "ok", "é");
+    const unicode_text = try JS.unicode(a, obj);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(unicode_text));
+    try std.testing.expectEqualStrings("{\"raw\": \"a\xef\xbf\xbdb\", \"dup\": \"\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\", \"ok\": \"é\"}", unicode_text);
+    const ascii_text = try JS.default(a, obj);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(ascii_text));
+    try std.testing.expectEqualStrings("{\"raw\": \"a\\ufffdb\", \"dup\": \"\\ufffd\\ufffd\\ufffd\", \"ok\": \"\\u00e9\"}", ascii_text);
+    const parsed = try JS.parse(a, unicode_text);
+    try std.testing.expectEqualStrings("a\xef\xbf\xbdb", JS.string(parsed, "raw").?);
+    var bad_key = JS.obj();
+    try JS.put(a, &bad_key, "k\xff", JS.int(1));
+    try std.testing.expectEqualStrings("{\"k\xef\xbf\xbd\": 1}", try JS.unicode(a, bad_key));
+    const path = try tmpPath(a, "jsonlossy");
+    defer fsutil.removeTree(io, path);
+    const raw_json = try fsutil.writeJson(io, a, path, obj);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(raw_json));
+    try std.testing.expect(std.mem.indexOf(u8, raw_json, "a\xef\xbf\xbdb") != null);
+    try std.testing.expectEqualStrings("a\xef\xbf\xbdb", try export_mod.lossyDup(a, "a\xffb"));
+
+    // Other formerly-unchecked UTF-8 iterators (compaction roles, Mistral ids, MCP names) are safe.
+    var role_item = JS.obj();
+    try JS.putStr(a, &role_item, "role", "a\xffb");
+    try JS.putStr(a, &role_item, "content", "hi");
+    const role_items = [_]J{role_item};
+    const prompt_text = try compaction.prompt(a, &role_items, .responses, "", false);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(prompt_text));
+    try std.testing.expect(std.mem.indexOf(u8, prompt_text, "[A\xef\xbf\xbdB]: hi") != null);
+
+    var cfg = try config.Config.defaults(a);
+    try cfg.set("api_base", JS.str("https://api.mistral.ai/v1"));
+    try cfg.set("model", JS.str("mistral-large-4"));
+    var call = JS.obj();
+    try JS.putStr(a, &call, "id", "c\xffd");
+    var calls = JS.arr(a);
+    try calls.array.append(call);
+    var amsg = JS.obj();
+    try JS.putStr(a, &amsg, "role", "assistant");
+    try JS.put(a, &amsg, "tool_calls", calls);
+    const chat_items = [_]J{amsg};
+    var ends: std.ArrayList(usize) = .empty;
+    defer ends.deinit(a);
+    var no_stream = false;
+    const breq = providers.Request{ .cfg = &cfg, .prompt = "sys", .items = &chat_items, .tools = JS.arr(a), .session_id = "s", .request_ends = &ends, .no_stream_options = &no_stream, .token = null, .chatgpt = false };
+    const chat_body_text = try JS.unicode(a, try providers.chat.body(a, breq));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(chat_body_text));
+    try std.testing.expect(std.mem.indexOf(u8, chat_body_text, "\"role\": \"assistant\"") != null);
+
+    const mcp_home = try tmpPath(a, "mcputf8");
+    defer fsutil.removeTree(io, mcp_home);
+    fsutil.makePath(io, mcp_home);
+    const old_home = env.test_home_override;
+    env.test_home_override = mcp_home;
+    defer env.test_home_override = old_home;
+    var sb = JS.obj();
+    try JS.putStr(a, &sb, "command", "python3");
+    const sock = try mcp.socketPath(io, a, "srv\xffname", sb);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(sock));
+    try std.testing.expect(std.mem.indexOf(u8, std.fs.path.basename(sock), "srv_name-") != null);
+}
+
 test "config defaults and overlay preserve unknown keys" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -268,6 +361,26 @@ test "sse parser handles split reads, comments, multi-data, and EOF tails" {
     try std.testing.expectEqualStrings("-|tail", ctx.seen.items[2]);
 }
 
+test "sse parser lossily decodes invalid utf8 in data lines" {
+    const sse = @import("providers/sse.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Ctx = struct {
+        a: std.mem.Allocator,
+        parsed: ?J = null,
+        fn cb(self: *@This(), _: ?[]const u8, data: []const u8) !bool {
+            self.parsed = JS.parseMaybe(self.a, data);
+            return true;
+        }
+    };
+    var ctx = Ctx{ .a = a };
+    var reader = Io.Reader.fixed("data: {\"text\":\"a\xffb\"}\n\n");
+    try sse.forEach(a, &reader, &ctx, Ctx.cb);
+    try std.testing.expect(ctx.parsed != null);
+    try std.testing.expectEqualStrings("a\xef\xbf\xbdb", JS.string(ctx.parsed.?, "text").?);
+}
+
 test "responses stream assembles indexed output and reports failures" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -469,6 +582,14 @@ test "agent bash tool runs, times out groups, and truncates output" {
     const largs = try JS.parse(a, "{\"command\":\"python3 -c 'print(\\\"x\\\"*100)'\",\"description\":\"Print\"}");
     const lres = agent.toolBashForTest(largs, 3);
     try std.testing.expect(lres == .ok and std.mem.indexOf(u8, lres.ok, "chars truncated") != null);
+    // Non-UTF-8 command output is decoded like Rust's from_utf8_lossy instead of poisoning JSON.
+    var bargs = JS.obj();
+    try JS.putStr(a, &bargs, "command", "printf 'a\\377b\\n'");
+    try JS.putStr(a, &bargs, "description", "Emit invalid byte");
+    const bres = agent.toolBashForTest(bargs, 4);
+    try std.testing.expect(bres == .ok);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(bres.ok));
+    try std.testing.expect(std.mem.indexOf(u8, bres.ok, "a\xef\xbf\xbdb") != null);
 }
 
 test "agent initializes bash tool schema with the current user" {

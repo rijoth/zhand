@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const core = @import("../core.zig");
 
 pub const MaxFrame = 16 * 1024 * 1024;
 
@@ -39,7 +40,15 @@ pub fn forEach(
         if (line_buf.items.len > 0 and line_buf.items[line_buf.items.len - 1] == '\r') {
             _ = line_buf.pop();
         }
-        const line = line_buf.items;
+        // Orig decodes each SSE line with `String::from_utf8_lossy`; JSON strings carrying raw
+        // non-UTF-8 bytes still parse after the replacement.
+        var lossy_line: ?[]u8 = null;
+        defer if (lossy_line) |b| a.free(b);
+        const line: []const u8 = blk: {
+            if (std.unicode.utf8ValidateSlice(line_buf.items)) break :blk line_buf.items;
+            lossy_line = try core.lossyUtf8(a, line_buf.items);
+            break :blk lossy_line.?;
+        };
         if (got_eof and line.len == 0) {
             if (has_data) {
                 _ = try cb(ctx, event_name, data_buf.items);

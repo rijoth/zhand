@@ -127,7 +127,7 @@ const TuiCtx = struct {
     io: Io,
     a: Allocator,
     theme: tui_render.Theme = .{},
-    thinking_mode: ThinkingMode = .full,
+    thinking_mode: ThinkingMode = .titles,
     cols: usize = 80,
     rows: usize = 24,
     printed: bool = false,
@@ -414,22 +414,44 @@ const TuiCtx = struct {
         };
         self.summary_title = null;
         defer self.a.free(title);
+        defer {
+            self.summary.clearRetainingCapacity();
+            self.summary_shown = 0;
+        }
+        // Orig hides reasoning from the conversation for both `titles` and `off`;
+        // only `full` prints the title and summary paragraph.
+        if (self.thinking_mode != .full) return;
         const body_raw: []const u8 = if (self.summary_shown <= self.summary.items.len) self.summary.items[self.summary_shown..] else "";
         const body = std.mem.trim(u8, body_raw, " \t\r\n");
         const title_trim = std.mem.trim(u8, title, " \t\r\n");
-        if (self.thinking_mode != .off and title_trim.len > 0) {
-            const show_body = self.thinking_mode == .full;
-            if (tui_render.renderThinkingLines(self.a, title_trim, body, show_body, finished, self.cols, self.theme, MAX_TUI_BLOCK_BYTES)) |lines| {
-                defer tui_render.freeAnsiLines(self.a, lines);
-                if (lines.len > 0) {
-                    self.gap();
-                    for (lines) |line| self.emitCommitLine(false, "", line);
-                    self.printed = true;
+        if (title_trim.len == 0) return;
+        if (tui_render.renderThinkingLines(self.a, title_trim, body, true, finished, self.cols, self.theme, MAX_TUI_BLOCK_BYTES)) |lines| {
+            defer tui_render.freeAnsiLines(self.a, lines);
+            if (lines.len > 0) {
+                self.gap();
+                for (lines) |line| self.emitCommitLine(false, "", line);
+                self.printed = true;
+            }
+        } else |_| {}
+    }
+
+    /// The short label for the live activity line: Orig's Thread::doing shows the current
+    /// reasoning title while it streams, then falls back to the phase name.
+    fn doingText(self: *TuiCtx, ar: Allocator) ![]const u8 {
+        if (core.requested()) return "Stopping";
+        return switch (self.phase) {
+            .thinking => blk: {
+                if (self.summary_title) |raw| {
+                    const scanned = raw[0..@min(raw.len, 4096)];
+                    const clean = tui_render.oneLine(ar, scanned, 4096) catch break :blk "Thinking";
+                    const trimmed = std.mem.trim(u8, clean, " \t\r\n");
+                    if (trimmed.len > 0) break :blk trimmed;
                 }
-            } else |_| {}
-        }
-        self.summary.clearRetainingCapacity();
-        self.summary_shown = 0;
+                break :blk "Thinking";
+            },
+            .writing => "Writing",
+            .tool => "Running",
+        };
     }
 
     fn flushAll(self: *TuiCtx) void {
@@ -454,11 +476,7 @@ const TuiCtx = struct {
         const tail_cap = w -| 3 -| 2 -| min_doing;
         const tail = try tui_render.truncateCells(ar, tail_buf.items, tail_cap, true);
         const tail_w = tui_render.displayWidth(tail);
-        const doing0: []const u8 = if (core.requested()) "Stopping" else switch (self.phase) {
-            .thinking => "Thinking",
-            .writing => "Writing",
-            .tool => "Running",
-        };
+        const doing0 = try self.doingText(ar);
         const doing_full = try std.fmt.allocPrint(ar, "{s}…", .{doing0});
         const allowed = w -| 3 -| 2 -| tail_w;
         const doing = try tui_render.truncateCells(ar, doing_full, allowed, true);
@@ -1047,7 +1065,7 @@ fn applyThinking(ui: *UiCtx, mode: ThinkingMode) void {
 fn pickThinking(ui: *UiCtx) void {
     const modes = [_]ThinkingMode{ .titles, .full, .off };
     const labels = [_][]const u8{ "titles", "full", "off" };
-    const details = [_][]const u8{ "title only (the default)", "each step's whole summary in the conversation", "nothing anywhere" };
+    const details = [_][]const u8{ "not in the conversation (the default)", "each step's whole summary in the conversation", "nothing anywhere" };
     var items: [modes.len]tui_input.PickerItem = undefined;
     var initial: usize = 0;
     for (modes, 0..) |m, i| {
@@ -1975,4 +1993,52 @@ test "status values mirror Orig context and cost visibility rules" {
     try testing.expect(statusFromValues("m", "", 100, 10, true, 0, 0.12, null).cost_usd == null);
     try testing.expect(statusFromValues("m", "", 100, 10, true, 7, 0.009, null).cost_usd == null);
     try testing.expect(statusFromValues("m", "", 100, 10, true, 7, 0.01, null).cost_usd != null);
+}
+
+test "reasoning summaries hide by default and only full mode commits them" {
+    const io = testing.io;
+    try testing.expect(parseThinking("titles") == .titles);
+    try testing.expect(parseThinking("full") == .full);
+    try testing.expect(parseThinking("off") == .off);
+    try testing.expect(parseThinking("bogus") == null);
+
+    var tctx = TuiCtx.init(io, testing.allocator);
+    defer {
+        tctx.live_active = false;
+        tctx.deinit();
+    }
+    try testing.expectEqual(ThinkingMode.titles, tctx.thinking_mode);
+
+    const summary = "**Inspecting the layout**\n\nChecking the Markdown path.";
+    for ([_]ThinkingMode{ .titles, .off }) |mode| {
+        tctx.live_active = true;
+        tctx.thinking_mode = mode;
+        try tctx.summary.appendSlice(testing.allocator, summary);
+        tctx.findTitle(true);
+        try testing.expect(tctx.summary_title != null);
+        const doing = try tctx.doingText(testing.allocator);
+        defer testing.allocator.free(doing);
+        try testing.expectEqualStrings("Inspecting the layout", doing);
+        tctx.settleThinking(true);
+        try testing.expectEqual(@as(usize, 0), tctx.commit_lines.items.len);
+        try testing.expect(tctx.summary_title == null);
+        try testing.expectEqual(@as(usize, 0), tctx.summary.items.len);
+        tctx.live_active = false;
+    }
+
+    tctx.live_active = true;
+    tctx.thinking_mode = .full;
+    try tctx.summary.appendSlice(testing.allocator, summary);
+    tctx.findTitle(true);
+    tctx.settleThinking(true);
+    try testing.expect(tctx.commit_lines.items.len >= 2);
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(testing.allocator);
+    for (tctx.commit_lines.items, 0..) |line, i| {
+        if (i > 0) try joined.append(testing.allocator, '\n');
+        try joined.appendSlice(testing.allocator, line);
+    }
+    try testing.expect(std.mem.indexOf(u8, joined.items, " ◇ ") != null);
+    try testing.expect(std.mem.indexOf(u8, joined.items, "Inspected the layout") != null);
+    try testing.expect(std.mem.indexOf(u8, joined.items, "Checking the Markdown path.") != null);
 }

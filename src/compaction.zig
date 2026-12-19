@@ -419,10 +419,11 @@ fn titleCase(a: Allocator, role: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     var boundary = true;
-    var view = std.unicode.Utf8View.initUnchecked(role);
-    var it = view.iterator();
-    while (it.nextCodepoint()) |c| {
-        if (std.ascii.isAlphabetic(@intCast(c % 128)) and c < 128) {
+    var i: usize = 0;
+    while (i < role.len) {
+        const step = core.utf8Step(role[i..]);
+        const c: u21 = step.cp orelse 0xfffd;
+        if (c < 128 and std.ascii.isAlphabetic(@intCast(c))) {
             var buf: [4]u8 = undefined;
             const ch: u21 = if (boundary) std.ascii.toUpper(@intCast(c)) else std.ascii.toLower(@intCast(c));
             const n = std.unicode.utf8Encode(ch, &buf) catch 0;
@@ -434,6 +435,7 @@ fn titleCase(a: Allocator, role: []const u8) ![]u8 {
             try out.appendSlice(a, buf[0..n]);
             boundary = true;
         }
+        i += step.len;
     }
     return out.toOwnedSlice(a);
 }

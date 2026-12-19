@@ -1518,8 +1518,11 @@ pub const Agent = struct {
         const killed = term.timed_out;
         const dur = core.now() - t1;
         if (self.hooks_obj) |h| h.postBash(cmd, rc, dur);
-        var raw_out = self.readOutput(outfile);
-        if (std.mem.startsWith(u8, raw_out, prefix)) raw_out = raw_out[prefix.len..];
+        const raw_bytes = self.readOutput(outfile);
+        // Bash output is arbitrary bytes; decode it like Rust's `String::from_utf8_lossy` so the
+        // transcript, journal and JSON writers only ever see valid UTF-8.
+        const decoded = core.lossyUtf8OrSelf(self.a, raw_bytes);
+        const raw_out = if (std.mem.startsWith(u8, decoded, prefix)) decoded[prefix.len..] else decoded;
         self.metaAddInt("bash_calls", 1) catch {};
         var jf = JS.obj();
         JS.putStr(self.a, &jf, "tool", "bash") catch {};
@@ -2261,7 +2264,10 @@ pub const Agent = struct {
                         result_opt = std.fmt.allocPrint(self.a, "unknown tool {s}", .{name}) catch "unknown tool";
                     }
                 }
-                const result = result_opt orelse "";
+                const result_raw = result_opt orelse "";
+                // Typed tools, MCP servers, and child agents can return raw bytes too; keep every
+                // tool result valid UTF-8 before it reaches the transcript or a JSON writer.
+                const result = core.lossyUtf8OrSelf(self.a, result_raw);
                 if (providers.toolResult(self.a, self.provider, call.call_id, result)) |item| {
                     self.items.array.append(item) catch {};
                 } else |_| {}

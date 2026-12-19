@@ -48,30 +48,7 @@ pub fn splitlines(a: Allocator, text: []const u8) ![]const []const u8 {
 /// Rust's `String::from_utf8_lossy`: invalid byte sequences become U+FFFD so old or damaged
 /// journals can still be exported without ever aborting the export.
 pub fn lossyDup(a: Allocator, bytes: []const u8) ![]u8 {
-    if (std.unicode.utf8ValidateSlice(bytes)) return a.dupe(u8, bytes);
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(a);
-    var i: usize = 0;
-    while (i < bytes.len) {
-        const n = std.unicode.utf8ByteSequenceLength(bytes[i]) catch {
-            try out.appendSlice(a, "\xef\xbf\xbd");
-            i += 1;
-            continue;
-        };
-        if (i + n > bytes.len) {
-            try out.appendSlice(a, "\xef\xbf\xbd");
-            i += 1;
-            continue;
-        }
-        if (std.unicode.utf8Decode(bytes[i .. i + n])) |_| {
-            try out.appendSlice(a, bytes[i .. i + n]);
-            i += n;
-        } else |_| {
-            try out.appendSlice(a, "\xef\xbf\xbd");
-            i += 1;
-        }
-    }
-    return out.toOwnedSlice(a);
+    return core.lossyUtf8(a, bytes);
 }
 
 fn readLossy(io: Io, a: Allocator, path: []const u8) ?[]u8 {

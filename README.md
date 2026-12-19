@@ -92,8 +92,8 @@ Core runtime and persistence:
 - Full agent turn loop with editable-transcript adoption (hash check, tail preservation, token re-estimate, viewed-image
   detection, edit journal/trace/events), progress reminders, status line, max turns/cost, interruption, crash state.
 - `bash` tool: `bash -lc` in configured workdir, own process group, timeout/cancel group kill, full output spooled under
-  `log/outputs/tNNN_cK.txt`, head/tail 4 MB window, middle truncation in transcript, shell environment policy filtering,
-  pre/post hooks.
+  `log/outputs/tNNN_cK.txt`, head/tail 4 MB window, middle truncation in transcript, non-UTF-8 output decoded lossily
+  (`U+FFFD`, matching Orig) before it enters the transcript/providers, shell environment policy filtering, pre/post hooks.
 - FreeHand-compatible session create/list/find/fork/delete/title, context block (environment, AGENTS/CLAUDE files, trust,
   skills, MCP note), compaction (prepare/split/summarize/validate/archive), call trace writer/reader/verify,
   Markdown/HTML export (Markdown byte-matches all reference legacy fixtures, including truncated legacy tool arguments,
@@ -110,7 +110,9 @@ Interfaces and tools:
 - Inline interactive terminal session (functional streaming loop with raw-mode input when on a TTY): bounded prompt
   history and Ctrl-R reverse search, UTF-8/CJK cell-width editing with horizontal scrolling, bracketed paste, Orig-style
   streaming Markdown replies (`●` blocks with the Orig palette, headings, lists, tables, quotes and wrapping) and
-  reasoning summaries (`◇` titles plus dim-italic body, `/thinking titles|full|off`), folded/sanitized tool previews,
+  reasoning summaries (hidden from the conversation by default: `show_thinking=titles` only exposes the streamed step
+  title as live activity; `/thinking full` commits `◇` past-tense titles plus dim-italic body, while `titles`/`off` leave
+  settled summaries out, matching Orig's `Thread::settle` and `Thread::doing`), folded/sanitized tool previews,
   a full-screen in-place live region (synchronized repaint with finished lines committed above it; the Orig-style boxed
   input and status bar stay visible while idle, and during turns the in-progress reply is previewed as plain wrapped
   text above the box with an activity/tool line; the status bar shows model · effort plus a gradient context-usage bar

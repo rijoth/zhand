@@ -461,10 +461,10 @@ const Stdio = struct {
 
     fn said(self: *Stdio) []const u8 {
         const raw = fsutil.readFileNoLimit(self.io, self.a, self.err_path) orelse return "";
-        const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+        const trimmed = std.mem.trim(u8, core.lossyUtf8OrSelf(self.a, raw), " \t\r\n");
         if (trimmed.len == 0) return "";
         const tail = if (trimmed.len > 2000) trimmed[trimmed.len - 2000 ..] else trimmed;
-        return std.fmt.allocPrint(self.a, "; it said:\n{s}", .{tail}) catch "";
+        return std.fmt.allocPrint(self.a, "; it said:\n{s}", .{core.lossyUtf8OrSelf(self.a, tail)}) catch "";
     }
 
     fn send(self: *Stdio, message: J) ?[]const u8 {
@@ -517,7 +517,7 @@ const Stdio = struct {
                 }
                 var line = self.pending.items[0..nl];
                 if (line.len > 0 and line[line.len - 1] == '\r') line = line[0 .. line.len - 1];
-                const copy = self.a.dupe(u8, line) catch return .eof;
+                const copy = core.lossyUtf8(self.a, line) catch return .eof;
                 // Remove the consumed line from pending, keeping the rest.
                 const rest_len = self.pending.items.len - (nl + 1);
                 if (rest_len > 0) std.mem.copyForwards(u8, self.pending.items[0..rest_len], self.pending.items[nl + 1 ..]);
@@ -941,16 +941,18 @@ pub fn socketPath(io: Io, a: Allocator, name: []const u8, spec: J) ![]u8 {
     var short: std.ArrayList(u8) = .empty;
     defer short.deinit(a);
     var count: usize = 0;
-    var view = std.unicode.Utf8View.initUnchecked(name);
-    var it = view.iterator();
-    while (it.nextCodepoint()) |cp| {
+    var i: usize = 0;
+    while (i < name.len) {
         if (count >= 20) break;
+        const step = core.utf8Step(name[i..]);
+        const cp: u21 = step.cp orelse 0xfffd;
         if (cp < 128 and (std.ascii.isAlphanumeric(@intCast(cp)) or cp == '_' or cp == '.' or cp == '-')) {
             try short.append(a, @intCast(cp));
         } else {
             try short.append(a, '_');
         }
         count += 1;
+        i += step.len;
     }
     const path = try std.fmt.allocPrint(a, "{s}/{s}-{s}.sock", .{ root, short.items, short_sig });
     if (path.len > SOCKET_PATH_LIMIT) {

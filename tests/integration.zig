@@ -74,6 +74,25 @@ fn sseReply(a: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
+fn sseBashCall(a: std.mem.Allocator, command: []const u8) ![]u8 {
+    var args = JS.obj();
+    try JS.putStr(a, &args, "command", command);
+    try JS.putStr(a, &args, "description", "Run a command");
+    var item = JS.obj();
+    try JS.putStr(a, &item, "type", "function_call");
+    try JS.putStr(a, &item, "id", "fc1");
+    try JS.putStr(a, &item, "call_id", "call_1");
+    try JS.putStr(a, &item, "name", "bash");
+    try JS.putStr(a, &item, "arguments", try JS.compact(a, args));
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try out.appendSlice(a, "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":");
+    try out.appendSlice(a, try JS.compact(a, item));
+    try out.appendSlice(a, "}\n\n");
+    try out.appendSlice(a, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"fake-model\",\"usage\":{\"input_tokens\":12,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":5,\"output_tokens_details\":{\"reasoning_tokens\":0}},\"output\":[]}}\n\n");
+    return out.toOwnedSlice(a);
+}
+
 test "full agent turn: bash tool, spool file, journal, meta, and trace" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -188,6 +207,74 @@ test "full agent turn: bash tool, spool file, journal, meta, and trace" {
     try group.await(io);
     try std.testing.expectEqual(@as(usize, 3), ctx.requests.items.len);
     try std.testing.expectEqualStrings("idle", JS.string(agent.meta, "status") orelse "");
+}
+
+test "agent transcript save survives bash output with invalid UTF-8" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-it-utf8-home-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-it-utf8-work-{s}", .{zhand.core.randomHex(io, a, 6) catch "000000"});
+    defer zhand.fsutil.removeTree(io, work);
+    zhand.fsutil.makePath(io, work);
+    zhand.env.test_home_override = home;
+    defer zhand.env.test_home_override = null;
+
+    const sse1 = try sseBashCall(a, "printf 'a\\377b\\n'");
+    const sse2 = try sseReply(a, "Handled bytes");
+    const responses = [_][]const u8{ sse1, sse2 };
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    var ctx = ServerCtx{ .io = io, .srv = &srv, .responses = &responses, .requests = .empty, .alloc = std.heap.c_allocator };
+    defer {
+        for (ctx.requests.items) |r| std.heap.c_allocator.free(r);
+        ctx.requests.deinit(std.heap.c_allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, ServerCtx.run, .{&ctx});
+
+    var overrides = JS.obj();
+    try JS.putStr(a, &overrides, "api_base", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port}));
+    try JS.putStr(a, &overrides, "model", "fake-model");
+    try JS.putStr(a, &overrides, "workdir", work);
+    try JS.putInt(a, &overrides, "bash_timeout_s", 10);
+    const created = try zhand.session.create(io, a, work, false, overrides, true);
+    const dir = switch (created) {
+        .ok => |p| p,
+        .err => return error.TestUnexpectedResult,
+    };
+    zhand.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, "task.md" }), "emit a raw byte\n", null) catch {};
+    var agent = try zhand.agent.Agent.init(io, a, dir);
+    agent.log_to_stderr = false;
+    switch (agent.run()) {
+        .rc => |rc| try std.testing.expectEqual(@as(i32, 0), rc),
+        .stop => return error.TestUnexpectedResult,
+    }
+    try group.await(io);
+    try std.testing.expectEqual(@as(usize, 2), ctx.requests.items.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(ctx.requests.items[1]));
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "a\\ufffdb") != null);
+
+    const tpath = try std.fs.path.join(a, &.{ dir, "transcript.json" });
+    const raw_transcript = zhand.fsutil.readFileNoLimit(io, a, tpath) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(raw_transcript));
+    try std.testing.expect(std.mem.indexOf(u8, raw_transcript, "a\xef\xbf\xbdb") != null);
+    const transcript = try JS.parse(a, raw_transcript);
+    var saw_output = false;
+    for (JS.get(transcript, "items").?.array.items) |it| {
+        if (std.mem.eql(u8, JS.string(it, "type") orelse "", "function_call_output")) {
+            const out = JS.string(it, "output").?;
+            try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+            try std.testing.expect(std.mem.indexOf(u8, out, "a\xef\xbf\xbdb") != null);
+            saw_output = true;
+        }
+    }
+    try std.testing.expect(saw_output);
 }
 
 test "agent recovers from an edited transcript" {

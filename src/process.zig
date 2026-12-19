@@ -123,20 +123,21 @@ fn reapBlocking(pid: std.posix.pid_t) c_int {
     }
 }
 
-fn readProcStat(io: Io, pid: i32) ?ProcEntry {
+fn readProcStat(pid: i32) ?ProcEntry {
     if (pid <= 0) return null;
-    var path_buf: [64]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
-    const f = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
-    defer f.close(io);
-    var rbuf: [512]u8 = undefined;
-    var r = f.reader(io, &rbuf);
+    var path_buf: [64:0]u8 = undefined;
+    const path = std.fmt.bufPrintZ(&path_buf, "/proc/{d}/stat", .{pid}) catch return null;
+    // Use the raw libc read: a process can exit between listing /proc and reading its stat,
+    // which returns ESRCH; std.Io's reader treats ESRCH as an unexpected errno (debug trace).
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    if (fd < 0) return null;
+    defer _ = std.c.close(fd);
     var content: [2048]u8 = undefined;
     var n: usize = 0;
     while (n < content.len) {
-        const got = r.interface.readSliceShort(content[n..]) catch break;
-        if (got == 0) break;
-        n += got;
+        const got = std.c.read(fd, content[n..].ptr, content.len - n);
+        if (got <= 0) break;
+        n += @intCast(got);
     }
     const raw = content[0..n];
     const close = std.mem.lastIndexOfScalar(u8, raw, ')') orelse return null;
@@ -186,7 +187,7 @@ fn scanProcs(io: Io, buf: []ProcEntry) ?usize {
         };
         if (!numeric) continue;
         const pid = std.fmt.parseInt(i32, name, 10) catch continue;
-        const st = readProcStat(io, pid) orelse continue;
+        const st = readProcStat(pid) orelse continue;
         if (n >= buf.len) return null;
         buf[n] = st;
         n += 1;
@@ -290,7 +291,7 @@ fn cleanupAdopted(io: Io, self_pid: i32, root_start: u64, root_pgrp: i32, baseli
             var tries: usize = 0;
             var gone = false;
             while (tries < 100) : (tries += 1) {
-                const st = readProcStat(io, ref.pid);
+                const st = readProcStat(ref.pid);
                 if (st == null) {
                     gone = true;
                     break;
@@ -389,7 +390,7 @@ pub fn waitChild(io: Io, child: *std.process.Child, timeout_s: ?f64, watch_cance
             info.detail = "baseline process table scan failed";
         }
     }
-    const root_stat = readProcStat(io, pid);
+    const root_stat = readProcStat(pid);
     const root_start: u64 = if (root_stat) |st| st.start else 0;
     const root_pgrp: i32 = if (root_stat) |st| st.pgrp else pid;
     var seen: [MAX_REFS]PidRef = undefined;
@@ -521,4 +522,15 @@ test "waitChild timeout kills daemonized descendants without changing timeout se
     const synthetic = cleanupSummary(.{ .uncertain = true, .descendants_seen = 2, .descendants_killed = 1, .detail = "scan failed" }, &buf);
     try std.testing.expect(std.mem.indexOf(u8, synthetic, "uncertain=yes") != null);
     try std.testing.expect(std.mem.indexOf(u8, synthetic, "detail=scan failed") != null);
+}
+
+test "readProcStat reads live process stats and ignores missing pids" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const self_pid: i32 = @intCast(std.os.linux.getpid());
+    const st = readProcStat(self_pid) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(self_pid, st.pid);
+    try std.testing.expect(!st.zombie);
+    try std.testing.expect(readProcStat(0) == null);
+    try std.testing.expect(readProcStat(-1) == null);
+    try std.testing.expect(readProcStat(0x7fffffff) == null);
 }
