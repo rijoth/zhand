@@ -1687,13 +1687,13 @@ pub const StartupHeaderInfo = struct {
     max_tokens: ?u64 = null,
 };
 
-/// Compact five-line ASCII wordmark for `zhand` (24 cells wide).
+/// Compact five-line thin line-art wordmark for `ZHAND` (24 cells wide).
 const STARTUP_WORDMARK = [_][]const u8{
-    "#### #  #  ##  #  #    #",
-    "   # #  # #  # ## #    #",
-    "  #  #### #### # ## ####",
-    " #   #  # #  # #  # #  #",
-    "#### #  # #  # #  # ####",
+    "┌──┐ │  │ ┌──┐ │  │ ┌──┐",
+    "   │ │  │ │  │ │╲ │ │  │",
+    "┌──┘ ├──┤ ├──┤ │ ╲│ │  │",
+    "│    │  │ │  │ │  │ │  │",
+    "└─── │  │ └  ┘ │  │ └──┘",
 };
 const WORDMARK_CELLS: usize = 24;
 const HEADER_SPLIT_GAP: usize = 4;
@@ -2143,8 +2143,8 @@ test "startup header renders split wordmark and metadata responsively" {
     try testing.expectEqual(@as(usize, 5), wide.len);
     const wide_plain = try plainJoined(testing.allocator, wide);
     defer testing.allocator.free(wide_plain);
-    // The left wordmark and right metadata share the same first row.
-    try testing.expect(std.mem.startsWith(u8, wide_plain, "#### #  #  ##  #  #    #"));
+    // The thin line-art ZHAND wordmark and right metadata share the same first row.
+    try testing.expect(std.mem.startsWith(u8, wide_plain, "┌──┐ │  │ ┌──┐ │  │ ┌──┐"));
     for (wide) |line| {
         const clean = try stripEscapes(testing.allocator, line);
         defer testing.allocator.free(clean);
@@ -2156,16 +2156,16 @@ test "startup header renders split wordmark and metadata responsively" {
     const r2 = it.next().?;
     const r3 = it.next().?;
     const r4 = it.next().?;
-    try testing.expect(std.mem.indexOf(u8, r0, "v0.1.1") != null);
-    try testing.expect(std.mem.indexOf(u8, r0, "v0.1.1").? == 28);
+    const version_col = std.mem.indexOf(u8, r0, "v0.1.1") orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 28), displayWidth(r0[0..version_col]));
     // The full path fits at 100 columns; 24 wordmark + 4 gap leaves 72 cells.
     try testing.expect(std.mem.indexOf(u8, r1, "/run/media/rijo/rijoSD/Projects/Active_Projects/goHand") != null);
     try testing.expect(std.mem.indexOf(u8, r2, "main · dirty") != null);
     try testing.expect(std.mem.indexOf(u8, r3, "gpt-6-astra") != null);
     try testing.expect(std.mem.indexOf(u8, r4, "max 100,000 tokens") != null);
-    // No borders or background fills, just the ASCII wordmark and plain metadata columns.
-    try testing.expect(std.mem.indexOf(u8, wide_plain, "╭") == null);
-    try testing.expect(std.mem.indexOf(u8, wide_plain, "│") == null);
+    // No heavy borders or background fills, just the line-art wordmark and plain metadata columns.
+    try testing.expect(std.mem.indexOf(u8, wide_plain, "╔") == null);
+    try testing.expect(std.mem.indexOf(u8, wide_plain, "║") == null);
 
     // Medium widths stack the wordmark above the metadata and abbreviate the path.
     const stacked = try renderStartupHeader(testing.allocator, 34, info, theme);

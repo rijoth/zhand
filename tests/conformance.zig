@@ -1477,7 +1477,7 @@ test "interactive TUI startup header shows wordmark, workspace, git state, model
 
     // The header is printed once into scrollback before the live composer box.
     const header = buf.items;
-    try std.testing.expect(std.mem.indexOf(u8, header, "#### #  #  ##  #  #    #") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "┌──┐ │  │ ┌──┐ │  │ ┌──┐") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "v0.1.1") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, work) != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "main · dirty") != null);
@@ -1489,7 +1489,8 @@ test "interactive TUI startup header shows wordmark, workspace, git state, model
     try std.testing.expect(version_at < box_at);
     // No heavy outer border wraps the header.
     const above_box = header[0..box_at];
-    try std.testing.expect(std.mem.indexOf(u8, above_box, "│") == null);
+    try std.testing.expect(std.mem.indexOf(u8, above_box, "╔") == null);
+    try std.testing.expect(std.mem.indexOf(u8, above_box, "║") == null);
 
     ptySend(pty.master, "/quit\r");
     const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
