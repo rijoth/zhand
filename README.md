@@ -133,7 +133,11 @@ Interfaces and tools:
   snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/branch`, in-session `/login`/`/logout`, gated `/race`
   picker/review with explicit apply, permissions/status/session/compact/quit commands, `!`/`!!` shell commands,
   `?` shortcut help, filterable Alt-P model picker, Ctrl-O full tool output, Ctrl-G `$EDITOR`, Ctrl-L redraw, Ctrl-Z suspend,
-  Ctrl-C double-press quit/clear, Ctrl-D delete/quit, and queueing.
+  Ctrl-C double-press quit/clear, Ctrl-D delete/quit, and a live turn composer: while a turn is running, raw-mode
+  typing stays in the boxed input with the `enter queues a message` footer, Enter queues text for the model's next
+  step (`↳ … · at the next step`; `↑` on an empty input takes the newest unsent message back), `/thinking` and Ctrl-O
+  work while busy, other slash commands run after the turn, Ctrl-C interrupts, Esc twice rewinds after the turn, and
+  an unqueued draft or unsent queued text returns to the idle input.
 - MCP: stdio JSON-RPC and streamable HTTP transports, handshake, server-request refusal (`-32601`), paginated tools,
   calls, bounded/sanitized descriptors and text/image/audio/resource results, CLI add/list/remove/status/tools/call,
   per-server health/backoff and disabled/failed reporting, HTTP session-expiry reconnect, plus a 0600 Unix-socket daemon
@@ -186,9 +190,8 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
   Ctrl-O/G/L/Z, Esc clear/rewind, double Ctrl-C, `!`/`!!` shell), CJK cell layout, bracketed paste, Markdown/tool
   rendering, left-gutter transcript framing and composer spacing, pickers (including filterable `/model`/Alt-P search and typed custom models), image attachments, snapshot/rewind/branch/auth commands, `/race` review, `@` file/folder
   completion, and the full-screen in-place live region (persistent boxed input/status bar plus the pending reply
-  preview above the input during turns) are implemented; other pickers and some lesser original visual panels remain
-  simpler, and live typing while a turn runs (message queueing from the keyboard) is not wired into this synchronous
-  loop.
+  preview above the input during turns, including a live raw-mode composer and queued-message delivery/up-take at
+  model-step boundaries) are implemented; other pickers and some lesser original visual panels remain simpler.
 - Workbench advanced panels now include real Git worktree/PR/merge-back helpers, trash/workspace cleanup, connection
   profile editing and model discovery, model icon lookup/SVG serving, bounded PDF/CSV previews, project/session search,
   rewind previews and orchestrated suggestion worker slots. Shell sharing/host-terminal integration and a few lesser

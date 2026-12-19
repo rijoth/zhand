@@ -55,6 +55,35 @@ pub const Observer = struct {
 
 pub const Queued = struct { text: []const u8, images: J };
 
+/// Frees a JSON value allocated from `a` by `JS.clone`.
+fn freeJAllocated(a: Allocator, v: J) void {
+    switch (v) {
+        .string => |s| a.free(s),
+        .number_string => |s| a.free(s),
+        .array => |arr| {
+            var copy = arr;
+            for (copy.items) |item| freeJAllocated(a, item);
+            copy.deinit();
+        },
+        .object => |obj| {
+            var copy = obj;
+            var it = copy.iterator();
+            while (it.next()) |entry| {
+                a.free(entry.key_ptr.*);
+                freeJAllocated(a, entry.value_ptr.*);
+            }
+            copy.deinit(a);
+        },
+        else => {},
+    }
+}
+
+fn freeQueuedC(q: Queued) void {
+    const ca = std.heap.c_allocator;
+    ca.free(q.text);
+    freeJAllocated(ca, q.images);
+}
+
 const SummaryRequest = struct {
     prompt: []const u8,
     cfg: config.Config,
@@ -1698,22 +1727,75 @@ pub const Agent = struct {
         self.saveTranscript(true);
     }
 
+    /// Thread-safe: live TUI input threads queue while the owning agent thread runs. The
+    /// cross-thread transport owns its text/parts with `c_allocator`; `takePending` copies
+    /// them into the agent's own allocator on the owning thread and frees the originals.
     pub fn queueMessage(self: *Agent, text: []const u8, images: J) void {
-        self.inbox_mutex.lock(self.io) catch {};
+        const ca = std.heap.c_allocator;
+        const owned_text = ca.dupe(u8, text) catch return;
+        const owned_images = JS.clone(ca, images) catch {
+            ca.free(owned_text);
+            return;
+        };
+        self.inbox_mutex.lock(self.io) catch {
+            ca.free(owned_text);
+            freeJAllocated(ca, owned_images);
+            return;
+        };
         defer self.inbox_mutex.unlock(self.io);
-        self.inbox.append(self.a, .{ .text = self.a.dupe(u8, text) catch text, .images = images }) catch {};
+        self.inbox.append(ca, .{ .text = owned_text, .images = owned_images }) catch {
+            ca.free(owned_text);
+            freeJAllocated(ca, owned_images);
+        };
     }
 
     pub fn takePending(self: *Agent, limit: ?usize) []Queued {
-        self.inbox_mutex.lock(self.io) catch {};
+        self.inbox_mutex.lock(self.io) catch return &.{};
         defer self.inbox_mutex.unlock(self.io);
         const n = if (limit) |l| @min(l, self.inbox.items.len) else self.inbox.items.len;
-        const out = self.a.dupe(Queued, self.inbox.items[0..n]) catch return &.{};
+        if (n == 0) return &.{};
+        const out = self.a.alloc(Queued, n) catch return &.{};
+        var made: usize = 0;
+        for (self.inbox.items[0..n]) |q| {
+            const text = self.a.dupe(u8, q.text) catch break;
+            const images = JS.clone(self.a, q.images) catch {
+                self.a.free(text);
+                break;
+            };
+            out[made] = .{ .text = text, .images = images };
+            made += 1;
+        }
+        if (made < n) {
+            // Leave the inbox untouched if copying into the agent allocator failed.
+            for (out[0..made]) |q| {
+                self.a.free(q.text);
+                freeJAllocated(self.a, q.images);
+            }
+            self.a.free(out);
+            return &.{};
+        }
+        for (self.inbox.items[0..n]) |q| freeQueuedC(q);
         // Remove delivered messages from the front.
         var i: usize = 0;
         while (i + n < self.inbox.items.len) : (i += 1) self.inbox.items[i] = self.inbox.items[i + n];
         self.inbox.shrinkRetainingCapacity(i);
         return out;
+    }
+
+    /// Takes back the newest queued message matching `text`, unless the model already read it.
+    pub fn unqueueMessage(self: *Agent, text: []const u8) bool {
+        self.inbox_mutex.lock(self.io) catch return false;
+        defer self.inbox_mutex.unlock(self.io);
+        var i = self.inbox.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.inbox.items[i].text, text)) {
+                const removed = self.inbox.orderedRemove(i);
+                freeQueuedC(removed);
+                return true;
+            }
+        }
+        return false;
     }
 
     pub fn askOnce(self: *Agent, prompt: []const u8, text: []const u8) union(enum) { ok: J, err: []const u8 } {

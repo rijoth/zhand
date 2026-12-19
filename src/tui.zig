@@ -171,6 +171,84 @@ fn printStartupHeader(io: Io, a: Allocator, ag: *const agent_mod.Agent, cwd: []c
     }
 }
 
+/// State for the composer while a turn runs. The input thread owns key handling under
+/// `TuiCtx.ui_mutex`; strings use `c_allocator` so nothing allocated cross-thread touches the
+/// agent/main arena except the agent's own thread-safe inbox transport.
+const TurnInput = struct {
+    alloc: Allocator = std.heap.c_allocator,
+    agent: *agent_mod.Agent,
+    history: *tui_input.History,
+    editor: tui_input.LineEditor = .{},
+    parser: tui_input.KeyParser = .{},
+    menu: tui_input.Menu = .{},
+    nav_at: usize = 0,
+    draft: std.ArrayList(u8) = .empty,
+    queued: std.ArrayList([]u8) = .empty,
+    deferred: std.ArrayList([]u8) = .empty,
+    flash: std.ArrayList(u8) = .empty,
+    flash_until: f64 = 0,
+    esc_at: f64 = 0,
+    rewind_requested: bool = false,
+    stop: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+    main_thread: std.c.pthread_t,
+
+    fn init(agent: *agent_mod.Agent, history: *tui_input.History) TurnInput {
+        return .{ .agent = agent, .history = history, .nav_at = history.len(), .main_thread = std.c.pthread_self() };
+    }
+
+    fn deinit(self: *TurnInput) void {
+        const ca = self.alloc;
+        for (self.queued.items) |q| ca.free(q);
+        self.queued.deinit(ca);
+        for (self.deferred.items) |q| ca.free(q);
+        self.deferred.deinit(ca);
+        self.flash.deinit(ca);
+        self.draft.deinit(ca);
+        self.editor.deinit(ca);
+    }
+
+    fn setFlash(self: *TurnInput, text: []const u8, secs: f64) void {
+        self.flash.clearRetainingCapacity();
+        self.flash.appendSlice(self.alloc, text[0..@min(text.len, 512)]) catch {};
+        self.flash_until = core.now() + secs;
+    }
+
+    fn activeFlash(self: *const TurnInput) ?[]const u8 {
+        if (self.flash.items.len > 0 and core.now() < self.flash_until) return self.flash.items;
+        return null;
+    }
+
+    fn appendQueuedLocked(self: *TurnInput, text: []const u8) bool {
+        const copy = self.alloc.dupe(u8, text) catch return false;
+        self.queued.append(self.alloc, copy) catch {
+            self.alloc.free(copy);
+            return false;
+        };
+        return true;
+    }
+
+    fn appendDeferredLocked(self: *TurnInput, text: []const u8) bool {
+        const copy = self.alloc.dupe(u8, text) catch return false;
+        self.deferred.append(self.alloc, copy) catch {
+            self.alloc.free(copy);
+            return false;
+        };
+        return true;
+    }
+
+    fn removeFirstQueuedLocked(self: *TurnInput) void {
+        if (self.queued.items.len == 0) return;
+        const removed = self.queued.orderedRemove(0);
+        self.alloc.free(removed);
+    }
+
+    fn clearQueuedLocked(self: *TurnInput) void {
+        for (self.queued.items) |q| self.alloc.free(q);
+        self.queued.clearRetainingCapacity();
+    }
+};
+
 const TuiCtx = struct {
     io: Io,
     a: Allocator,
@@ -211,6 +289,12 @@ const TuiCtx = struct {
     agent: ?*agent_mod.Agent = null,
     /// Launch cwd used when a session config has no explicit `workdir`.
     cwd: []const u8 = "",
+    /// Guards the live region and turn composer between the agent thread and the input thread.
+    ui_mutex: Io.Mutex = .init,
+    turn_input: ?*TurnInput = null,
+    /// Status snapshot used by the live painter; refreshed on the agent thread so the input
+    /// thread never reads agent-owned config/meta concurrently.
+    live_status: tui_input.StatusInfo = .{},
     tool_label: ?[]u8 = null,
     tool_started: f64 = 0,
     /// The last tool's header and full sanitized output, for ctrl+o.
@@ -228,7 +312,7 @@ const TuiCtx = struct {
         self.clearTool();
         if (self.last_output_head) |h| self.a.free(h);
         if (self.last_output_body) |b| self.a.free(b);
-        self.commit_lines.deinit(self.a);
+        self.commit_lines.deinit(std.heap.c_allocator);
         self.partial.deinit(self.a);
         self.summary.deinit(self.a);
         self.block_lines.deinit(self.a);
@@ -257,7 +341,8 @@ const TuiCtx = struct {
     }
 
     fn freeCommits(self: *TuiCtx) void {
-        for (self.commit_lines.items) |line| self.a.free(line);
+        const ca = std.heap.c_allocator;
+        for (self.commit_lines.items) |line| ca.free(line);
         self.commit_lines.clearRetainingCapacity();
     }
 
@@ -289,18 +374,61 @@ const TuiCtx = struct {
         if (more) writeOut(self.io, "    … more lines\n");
     }
 
-    fn queueCommitLine(self: *TuiCtx, line: []const u8) void {
-        const copy = self.a.dupe(u8, line) catch return;
-        self.commit_lines.append(self.a, copy) catch self.a.free(copy);
+    /// ctrl+o while the live region is active: queue the full output above the live area and
+    /// let the repaint commit it into native scrollback (safe from the input thread under lock).
+    fn expandLastLocked(self: *TuiCtx) void {
+        const head = self.last_output_head orelse return;
+        const body = self.last_output_body orelse "";
+        self.gap();
+        self.emitCommitLine(true, "", head);
+        const trimmed = std.mem.trimEnd(u8, body, "\r\n");
+        if (trimmed.len == 0) {
+            self.emitCommitLine(true, tui_render.GUTTER_INDENT, "(no output)");
+            self.printed = true;
+            return;
+        }
+        var it = std.mem.splitScalar(u8, trimmed, '\n');
+        var count: usize = 0;
+        var more = false;
+        while (it.next()) |line| {
+            if (count >= 2000) {
+                more = true;
+                break;
+            }
+            self.emitCommitLine(true, tui_render.GUTTER_INDENT, line);
+            count += 1;
+        }
+        if (more) self.emitCommitLine(true, tui_render.GUTTER_INDENT, "… more lines");
+        self.printed = true;
     }
 
-    /// Commits a muted system notice under the shared 4-cell gutter (`  · `).
+    fn queueCommitLine(self: *TuiCtx, line: []const u8) void {
+        const ca = std.heap.c_allocator;
+        const copy = ca.dupe(u8, line) catch return;
+        self.commit_lines.append(ca, copy) catch ca.free(copy);
+    }
+
+    fn lockUi(self: *TuiCtx) void {
+        self.ui_mutex.lock(self.io) catch {};
+    }
+
+    fn unlockUi(self: *TuiCtx) void {
+        self.ui_mutex.unlock(self.io);
+    }
+
+    fn refreshLiveStatus(self: *TuiCtx) void {
+        if (self.agent) |ag| self.live_status = statusFromAgent(ag, self.cwd);
+    }
+
+    /// Commits a muted system notice under the shared 4-cell gutter (`  · `). Safe from the
+    /// turn input thread under `ui_mutex` (temporary buffers use c_allocator).
     fn commitNotice(self: *TuiCtx, text: []const u8) void {
+        const ca = std.heap.c_allocator;
         var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.a);
-        tui_render.appendGutter(self.a, &buf, .notice, self.theme) catch return;
-        tui_render.appendStyled(self.a, &buf, text, .{ .fg = .{ .role = .dim } }, self.theme) catch return;
-        buf.append(self.a, '\n') catch return;
+        defer buf.deinit(ca);
+        tui_render.appendGutter(ca, &buf, .notice, self.theme) catch return;
+        tui_render.appendStyled(ca, &buf, text, .{ .fg = .{ .role = .dim } }, self.theme) catch return;
+        buf.append(ca, '\n') catch return;
         self.commitText(false, buf.items);
     }
 
@@ -313,6 +441,8 @@ const TuiCtx = struct {
     }
 
     fn beginTurn(self: *TuiCtx, model: []const u8, effort: []const u8) void {
+        self.lockUi();
+        defer self.unlockUi();
         self.discardDrafts();
         self.freeCommits();
         self.streamed_any = false;
@@ -326,7 +456,8 @@ const TuiCtx = struct {
         self.stream_chars = 0;
         self.clearTool();
         self.live_active = tui_input.isTty();
-        self.paintLive();
+        self.refreshLiveStatus();
+        self.paintLiveLocked();
     }
 
     fn gap(self: *TuiCtx) void {
@@ -366,10 +497,11 @@ const TuiCtx = struct {
             }
             return;
         }
+        const ca = std.heap.c_allocator;
         var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(self.a);
-        buf.appendSlice(self.a, prefix) catch return;
-        buf.appendSlice(self.a, line) catch return;
+        defer buf.deinit(ca);
+        buf.appendSlice(ca, prefix) catch return;
+        buf.appendSlice(ca, line) catch return;
         self.queueCommitLine(buf.items);
     }
 
@@ -466,8 +598,33 @@ const TuiCtx = struct {
     }
 
     fn outputWholeReply(self: *TuiCtx, text: []const u8) void {
+        self.lockUi();
+        defer self.unlockUi();
+        self.outputWholeReplyLocked(text);
+    }
+
+    fn outputWholeReplyLocked(self: *TuiCtx, text: []const u8) void {
         self.writeAssistantDelta(text);
         self.closeAssistantLine();
+    }
+
+    /// Commits a delivered queued message under the user gutter, closing any open reply block.
+    fn commitUserBlockLocked(self: *TuiCtx, text: []const u8) void {
+        self.closeAssistantLine();
+        self.in_reply = false;
+        self.gap();
+        var first_prefix: std.ArrayList(u8) = .empty;
+        defer first_prefix.deinit(self.a);
+        tui_render.appendGutter(self.a, &first_prefix, .user, self.theme) catch return;
+        first_prefix.appendSlice(self.a, "› ") catch return;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        var first = true;
+        while (it.next()) |line| {
+            const prefix: []const u8 = if (first) first_prefix.items else tui_render.GUTTER_INDENT;
+            first = false;
+            self.emitCommitLine(true, prefix, line);
+        }
+        self.printed = true;
     }
 
     fn findTitle(self: *TuiCtx, last: bool) void {
@@ -551,6 +708,12 @@ const TuiCtx = struct {
     }
 
     fn flushAll(self: *TuiCtx) void {
+        self.lockUi();
+        defer self.unlockUi();
+        self.flushAllLocked();
+    }
+
+    fn flushAllLocked(self: *TuiCtx) void {
         self.settleThinking(true);
         self.closeAssistantLine();
     }
@@ -605,10 +768,41 @@ const TuiCtx = struct {
     }
 
     fn paintLive(self: *TuiCtx) void {
+        self.lockUi();
+        defer self.unlockUi();
+        self.paintLiveLocked();
+    }
+
+    fn paintLiveLocked(self: *TuiCtx) void {
         if (!self.live_active) return;
         var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena_state.deinit();
         self.paintLiveArena(arena_state.allocator());
+    }
+
+    fn appendQueuedLines(self: *TuiCtx, ar: Allocator, w: usize, busy: *std.ArrayList([]const u8)) void {
+        const ti = self.turn_input orelse return;
+        const count = ti.queued.items.len;
+        if (count == 0) return;
+        const accent = tui_render.Style{ .fg = .{ .role = .accent } };
+        const dim = tui_render.Style{ .fg = .{ .role = .dim } };
+        for (ti.queued.items, 0..) |text, n| {
+            const line_end = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+            const first = std.mem.trimEnd(u8, text[0..line_end], "\r");
+            const clean = tui_render.oneLine(ar, first, 4096) catch continue;
+            var note: []const u8 = " · at the next step";
+            if (n + 1 == count and tui_render.displayWidth(clean) + note.len + 26 <= w) {
+                note = " · at the next step · ↑ takes it back";
+            }
+            const note_w = tui_render.displayWidth(note);
+            const avail = @max(w -| 5 -| note_w, 4);
+            const fitted = tui_render.truncateCells(ar, clean, avail, true) catch clean;
+            var out: std.ArrayList(u8) = .empty;
+            tui_render.appendStyled(ar, &out, "   ↳ ", accent, self.theme) catch continue;
+            tui_render.appendStyled(ar, &out, fitted, .{}, self.theme) catch continue;
+            tui_render.appendStyled(ar, &out, note, dim, self.theme) catch continue;
+            busy.append(ar, out.items) catch {};
+        }
     }
 
     fn paintLiveArena(self: *TuiCtx, ar: Allocator) void {
@@ -618,12 +812,35 @@ const TuiCtx = struct {
         self.cols = width;
         self.rows = height;
         const w = @max(width - 1, 20);
-        const box = tui_input.renderInputBox(ar, w, "", 0, "The model is working · ctrl-c interrupts", self.theme) catch return;
+        var input_text: []const u8 = "";
+        var input_cursor: usize = 0;
+        var input_hint: []const u8 = "The model is working · ctrl-c interrupts";
+        if (self.turn_input) |ti| {
+            input_text = ti.editor.text.items;
+            input_cursor = ti.editor.cursor;
+            input_hint = "Write to the model; it reads this before its next step";
+        }
+        const box = tui_input.renderInputBoxPrompt(ar, w, "› ", input_text, input_cursor, input_hint, self.theme) catch return;
         var busy: std.ArrayList([]const u8) = .empty;
         if (self.buildActivity(ar, w)) |line| busy.append(ar, line) catch {} else |_| {}
         const tool_opt = self.buildToolLine(ar, w) catch null;
         if (tool_opt) |line| busy.append(ar, line) catch {};
-        const status = if (self.agent) |ag| statusFromAgent(ag, self.cwd) else tui_input.StatusInfo{ .model = self.model, .effort = self.effort, .workspace = self.cwd };
+        self.appendQueuedLines(ar, w, &busy);
+        var status = self.live_status;
+        if (status.model.len == 0 and status.effort.len == 0 and status.workspace.len == 0) {
+            status.model = self.model;
+            status.effort = self.effort;
+            status.workspace = self.cwd;
+        }
+        if (self.turn_input) |ti| {
+            if (ti.activeFlash()) |flash| {
+                status.hint = flash;
+                status.hint_accent = true;
+            } else {
+                status.hint = "enter queues a message";
+                status.hint_accent = false;
+            }
+        }
         const footer = tui_input.renderStatusBar(ar, w, status, self.theme) catch null;
         const footer_count: usize = if (footer != null) 1 else 0;
         const fixed = box.lines.len + footer_count + busy.items.len;
@@ -666,7 +883,156 @@ const TuiCtx = struct {
         self.freeCommits();
         self.live_active = false;
     }
+
+    fn startTurnInput(self: *TuiCtx, ti: *TurnInput) void {
+        if (!self.live_active or !tui_input.isTty()) return;
+        if (ti.thread != null) return;
+        ti.stop.store(false, .release);
+        ti.thread = std.Thread.spawn(.{}, turnInputMain, .{ self, ti }) catch null;
+    }
+
+    fn stopTurnInput(self: *TuiCtx, ti: *TurnInput) void {
+        _ = self;
+        if (ti.thread) |t| {
+            ti.stop.store(true, .release);
+            t.join();
+            ti.thread = null;
+        }
+    }
 };
+
+fn interruptTurn(ti: *TurnInput) void {
+    core.request();
+    _ = std.c.pthread_kill(ti.main_thread, .INT);
+}
+
+/// Commands Orig allows while a turn runs (`BUSY_OK`). `/thinking` is the stateful one the
+/// TUI can apply safely under `ui_mutex`; other slash commands stay in the input.
+fn handleBusyCommand(tc: *TuiCtx, ti: *TurnInput, trimmed: []const u8) bool {
+    if (std.mem.eql(u8, trimmed, "/thinking") or std.mem.startsWith(u8, trimmed, "/thinking ")) {
+        const val = std.mem.trim(u8, trimmed["/thinking".len..], " \t");
+        const mode = parseThinking(val) orelse {
+            ti.setFlash("use /thinking titles, full or off while the model is working", 2.5);
+            return true;
+        };
+        tc.thinking_mode = mode;
+        const name = thinkingName(mode);
+        _ = settings.saveSetting(tc.io, ti.alloc, "show_thinking", JS.str(name)) catch null;
+        const msg = std.fmt.allocPrint(ti.alloc, "Reasoning summaries: {s} (the full text is always kept in the transcript)", .{name}) catch "Reasoning summaries updated";
+        defer ti.alloc.free(msg);
+        tc.commitNotice(msg);
+        return true;
+    }
+    return false;
+}
+
+/// The composer's reader thread for one running turn: raw-mode keys feed the live editor and
+/// Enter queues the message into the agent's inbox; the agent drains it before its next step.
+fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
+    const io = tc.io;
+    var raw = tui_input.RawMode.enter() catch return;
+    defer raw.leave();
+    writeOut(io, "\x1b[?2004h");
+    defer writeOut(io, "\x1b[?2004l");
+    tc.lockUi();
+    tc.paintLiveLocked();
+    tc.unlockUi();
+    var chunk: [256]u8 = undefined;
+    while (!ti.stop.load(.acquire)) {
+        if (!tui_input.waitReadable(30)) {
+            // A single Esc stops the turn after a short grace period, so a fast double Esc
+            // can still mean "rewind" (like the idle prompt) instead of interrupting.
+            if (!ti.rewind_requested and ti.esc_at > 0 and core.now() - ti.esc_at >= 0.15) {
+                ti.esc_at = 0;
+                interruptTurn(ti);
+            }
+            continue;
+        }
+        const n = std.posix.read(0, &chunk) catch continue;
+        if (n == 0) break;
+        ti.parser.feed(chunk[0..n]);
+        var flush = false;
+        // Drain every key already read even if a stop arrives now, so a command or message
+        // arriving in the same chunk is never silently truncated.
+        while (true) {
+            const next_key = if (flush) ti.parser.next(true) else ti.parser.next(false);
+            if (next_key) |key_in| {
+                const cells = @max(tui_input.terminalWidth() -| 8, 10);
+                tc.lockUi();
+                const action = tui_input.handleLiveKey(ti.alloc, &ti.editor, &ti.menu, ti.history, &ti.nav_at, &ti.draft, key_in, cells, ti.queued.items.len > 0);
+                switch (action) {
+                    .submit => {
+                        const raw_text = ti.editor.text.items;
+                        const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
+                        if (trimmed.len == 0) {
+                            // Nothing to queue.
+                        } else if (raw_text.len > 0 and !std.ascii.isWhitespace(raw_text[0]) and trimmed[0] == '/' and handleBusyCommand(tc, ti, trimmed)) {
+                            ti.editor.clear();
+                            ti.menu.close();
+                            ti.nav_at = ti.history.len();
+                        } else if (raw_text.len > 0 and !std.ascii.isWhitespace(raw_text[0]) and trimmed[0] == '/' and ti.appendDeferredLocked(trimmed)) {
+                            // A command that needs the idle session runs as soon as this turn ends.
+                            ti.editor.clear();
+                            ti.menu.close();
+                            ti.nav_at = ti.history.len();
+                            ti.setFlash("command runs when the model is done", 2.0);
+                        } else if (raw_text.len > 0 and !std.ascii.isWhitespace(raw_text[0]) and trimmed[0] == '!') {
+                            const msg = "shell commands run once the model is done; it is back in the input (esc stops the model)";
+                            ti.setFlash(msg, 3.0);
+                            ti.menu.close();
+                        } else if (ti.appendQueuedLocked(trimmed)) {
+                            const empty_images = JS.arr(std.heap.c_allocator);
+                            ti.agent.queueMessage(trimmed, empty_images);
+                            ti.editor.clear();
+                            ti.menu.close();
+                            ti.nav_at = ti.history.len();
+                        } else {
+                            ti.setFlash("Not queued: out of memory", 2.0);
+                        }
+                    },
+                    .retrieve_queued => {
+                        if (ti.queued.items.len > 0) {
+                            const last = ti.queued.items[ti.queued.items.len - 1];
+                            if (ti.agent.unqueueMessage(last)) {
+                                const idx = ti.queued.items.len - 1;
+                                const removed = ti.queued.items[idx];
+                                ti.queued.shrinkRetainingCapacity(idx);
+                                ti.editor.set(ti.alloc, removed) catch {};
+                                ti.alloc.free(removed);
+                                ti.menu.textChanged(ti.editor.beforeCursor());
+                            } else {
+                                ti.setFlash("The model has read it already", 2.0);
+                            }
+                        }
+                    },
+                    .interrupt => interruptTurn(ti),
+                    .escape_pressed => {
+                        const now = core.now();
+                        if (ti.esc_at > 0 and now - ti.esc_at <= 1.0) {
+                            ti.esc_at = 0;
+                            ti.rewind_requested = true;
+                            ti.setFlash("Rewinding after the turn", 1.5);
+                        } else {
+                            ti.esc_at = now;
+                            ti.setFlash("Esc again to rewind · ctrl-c stops now", 1.0);
+                        }
+                    },
+                    .redraw => {
+                        writeOut(io, "\x1b[2J\x1b[H");
+                        tc.screen = .{};
+                    },
+                    .expand_last => tc.expandLastLocked(),
+                    .edit => {},
+                }
+                tc.paintLiveLocked();
+                tc.unlockUi();
+            } else if (!flush and ti.parser.pending() and !tui_input.waitReadable(25)) {
+                flush = true;
+                continue;
+            } else break;
+        }
+    }
+}
 
 fn writeOut(io: Io, bytes: []const u8) void {
     Io.File.stdout().writeStreamingAll(io, bytes) catch {};
@@ -695,6 +1061,8 @@ fn printErrMsg(io: Io, a: Allocator, text: []const u8) void {
 
 fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
     const tc: *TuiCtx = @ptrCast(@alignCast(ctx));
+    tc.lockUi();
+    defer tc.unlockUi();
     const cols = @max(40, tui_input.terminalWidth());
     tc.cols = cols;
     if (std.mem.eql(u8, kind, "stream")) {
@@ -805,22 +1173,37 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
         const line = std.fmt.allocPrint(tc.a, "compaction failed: {s}", .{safe}) catch return;
         defer tc.a.free(line);
         tc.commitNotice(line);
+    } else if (std.mem.eql(u8, kind, "delivered")) {
+        const text = JS.string(data, "text") orelse "";
+        if (tc.turn_input) |ti| ti.removeFirstQueuedLocked();
+        if (text.len > 0) tc.commitUserBlockLocked(text);
     }
-    tc.paintLive();
+    tc.refreshLiveStatus();
+    tc.paintLiveLocked();
 }
 
 fn tuiAsk(ctx: *anyopaque, a: Allocator, ap: permissions.Approval) permissions.PromptDecision {
     const tc: *TuiCtx = @ptrCast(@alignCast(ctx));
     const was_live = tc.live_active;
-    if (was_live) tc.endLive();
+    tc.lockUi();
+    const paused_input = tc.turn_input;
+    tc.unlockUi();
+    if (was_live) {
+        if (paused_input) |ti| tc.stopTurnInput(ti);
+        tc.endLive();
+    }
     const preview = tui_render.oneLine(a, ap.preview, 160) catch null;
     defer if (preview) |p| a.free(p);
     const prompt = std.fmt.allocPrint(a, "\nApproval required: {s} {s}\nApprove this exact call? [y/N] ", .{ ap.tool, preview orelse "" }) catch "Approve? [y/N] ";
     writeErr(tc.io, prompt);
     const answer_opt = readLine(tc.io, a);
     if (was_live) {
+        tc.lockUi();
         tc.live_active = true;
-        tc.paintLive();
+        tc.refreshLiveStatus();
+        tc.paintLiveLocked();
+        tc.unlockUi();
+        if (paused_input) |ti| tc.startTurnInput(ti);
     }
     const answer = answer_opt orelse return .denied;
     const t = std.mem.trim(u8, answer, " \t\r\n");
@@ -2069,10 +2452,84 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         var snaps = snapshotFor(&ui);
         const label = snapshotLabel(a, trimmed);
         const commit_id = snaps.checkpoint(label);
-        tctx.beginTurn(agent.cfg.text("model") orelse "", agent.cfg.text("reasoning_effort") orelse "");
-        const res = agent.submitParts(final_message, parts);
+        const model_name = agent.cfg.text("model") orelse "";
+        const effort_name = agent.cfg.text("reasoning_effort") orelse "";
+        tctx.beginTurn(model_name, effort_name);
+        var turn_input = TurnInput.init(&agent, &history);
+        tctx.turn_input = &turn_input;
+        tctx.startTurnInput(&turn_input);
+        var res = agent.submitParts(final_message, parts);
+        // Messages queued after the model's last step become the next turn, like Orig's
+        // Worker Followup. Stop and join the input thread at each turn boundary so the
+        // pending set is stable; restart it when a follow-up turn begins.
+        while (true) {
+            const o = switch (res) {
+                .ok => |outcome| outcome,
+                .stop => break,
+            };
+            const done = std.mem.eql(u8, o.status, "replied") or std.mem.eql(u8, o.status, "done");
+            if (!done) break;
+            tctx.stopTurnInput(&turn_input);
+            if (turn_input.rewind_requested) break;
+            const pending = agent.takePending(null);
+            if (pending.len == 0) break;
+            tctx.flushAll();
+            if (!tctx.streamed_any) {
+                tctx.lockUi();
+                tctx.outputWholeReplyLocked(o.summary);
+                tctx.unlockUi();
+            }
+            tctx.paintLive();
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(a);
+            for (pending, 0..) |q, i| {
+                if (i > 0) joined.appendSlice(a, "\n\n") catch {};
+                joined.appendSlice(a, q.text) catch {};
+            }
+            tctx.lockUi();
+            turn_input.clearQueuedLocked();
+            tctx.commitUserBlockLocked(joined.items);
+            tctx.unlockUi();
+            tctx.paintLive();
+            tctx.beginTurn(model_name, effort_name);
+            tctx.startTurnInput(&turn_input);
+            res = agent.submitParts(joined.items, &.{});
+        }
+        tctx.stopTurnInput(&turn_input);
+        tctx.turn_input = null;
+        const rewind_after = turn_input.rewind_requested;
+        const draft_copy: ?[]const u8 = if (turn_input.editor.text.items.len > 0)
+            a.dupe(u8, turn_input.editor.text.items) catch null
+        else
+            null;
+        var deferred_cmds: std.ArrayList([]const u8) = .empty;
+        defer deferred_cmds.deinit(a);
+        for (turn_input.deferred.items) |cmd| {
+            if (a.dupe(u8, cmd)) |copy| deferred_cmds.append(a, copy) catch {} else |_| {}
+        }
+        turn_input.deinit();
         tctx.flushAll();
         tctx.paintLive();
+        const pending = agent.takePending(null);
+        var returned_text: ?[]const u8 = null;
+        var returned_notice: ?[]const u8 = null;
+        if (pending.len > 0) {
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(a);
+            var shown: std.ArrayList(u8) = .empty;
+            defer shown.deinit(a);
+            for (pending, 0..) |q, i| {
+                if (i > 0) joined.appendSlice(a, "\n\n") catch {};
+                joined.appendSlice(a, q.text) catch {};
+                if (i > 0) shown.appendSlice(a, " / ") catch {};
+                const nl = std.mem.indexOfScalar(u8, q.text, '\n') orelse q.text.len;
+                if (tui_render.oneLine(a, q.text[0..nl], 80)) |clean| {
+                    shown.appendSlice(a, clean) catch {};
+                } else |_| {}
+            }
+            returned_text = joined.toOwnedSlice(a) catch null;
+            returned_notice = std.fmt.allocPrint(a, "Not sent: {s} · back in the input", .{shown.items}) catch "Not sent; back in the input";
+        }
         if (commit_id) |cid| {
             switch (snaps.commit("after")) {
                 .ok => |end_id| snaps.finish(cid, end_id),
@@ -2113,6 +2570,38 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             },
         }
         tctx.endLive();
+        if (rewind_after) {
+            rewindLastTurn(&ui);
+            continue;
+        }
+        var deferred_unhandled: ?[]const u8 = null;
+        for (deferred_cmds.items) |cmd| {
+            const t = std.mem.trim(u8, cmd, " \t\r\n");
+            if (t.len == 0) continue;
+            if (t[0] == '!') {
+                runUserShell(&ui, t);
+                continue;
+            }
+            if (t[0] == '/') {
+                switch (handleSlash(&ui, t)) {
+                    .quit => return 0,
+                    .handled => continue,
+                    .not_command => {},
+                }
+            }
+            if (maybeAutoAttach(&ui, t)) continue;
+            deferred_unhandled = t;
+        }
+        if (returned_notice) |notice| writeSanitizedLine(io, a, true, notice, 2048);
+        if (returned_text) |rt| {
+            if (draft_copy) |d| {
+                prefill = std.fmt.allocPrint(a, "{s}\n\n{s}", .{ rt, d }) catch rt;
+            } else prefill = rt;
+        } else if (draft_copy) |d| {
+            prefill = d;
+        } else if (deferred_unhandled) |t| {
+            prefill = t;
+        }
     }
 }
 

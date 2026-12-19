@@ -155,6 +155,71 @@ const SlowSseServer = struct {
     }
 };
 
+const PacedReply = struct { chunks: []const []const u8 };
+
+/// A multi-request fake Responses server whose first reply holds after its first chunk until
+/// the test releases it, so PTY tests can type into the live composer deterministically.
+const PacedServer = struct {
+    io: Io,
+    a: std.mem.Allocator,
+    replies: []const PacedReply,
+    release: ?*std.atomic.Value(bool) = null,
+    requests: std.ArrayList([]u8),
+    srv: Io.net.Server,
+
+    fn run(ctx: *PacedServer) void {
+        for (ctx.replies) |reply| {
+            const stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+            var rbuf: [4096]u8 = undefined;
+            var r = stream.reader(ctx.io, &rbuf);
+            var head: [8192]u8 = undefined;
+            var n: usize = 0;
+            while (n < head.len) {
+                const b = r.interface.takeByte() catch break;
+                head[n] = b;
+                n += 1;
+                if (n >= 4 and std.mem.eql(u8, head[n - 4 .. n], "\r\n\r\n")) break;
+            }
+            var content_length: usize = 0;
+            var lines = std.mem.splitSequence(u8, head[0..n], "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                    content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10) catch 0;
+                }
+            }
+            var body: std.ArrayList(u8) = .empty;
+            var tmp: [4096]u8 = undefined;
+            var left = content_length;
+            while (left > 0) {
+                const want = @min(left, tmp.len);
+                const got = r.interface.readSliceShort(tmp[0..want]) catch break;
+                if (got == 0) break;
+                body.appendSlice(ctx.a, tmp[0..got]) catch break;
+                left -= got;
+            }
+            ctx.requests.append(ctx.a, body.toOwnedSlice(ctx.a) catch &.{}) catch {};
+            var total: usize = 0;
+            for (reply.chunks) |chunk| total += chunk.len;
+            var wbuf: [4096]u8 = undefined;
+            var w = stream.writer(ctx.io, &wbuf);
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{total}) catch continue;
+            for (reply.chunks, 0..) |chunk, i| {
+                w.interface.writeAll(chunk) catch return;
+                w.interface.flush() catch {};
+                if (i + 1 < reply.chunks.len) {
+                    if (ctx.release) |rel| {
+                        var waited: usize = 0;
+                        while (!rel.load(.acquire) and waited < 2000) : (waited += 1) {
+                            ctx.io.sleep(.fromMilliseconds(5), .awake) catch {};
+                        }
+                    }
+                }
+            }
+        }
+    }
+};
+
 fn sseDeltaEvent(a: std.mem.Allocator, text: []const u8) ![]u8 {
     var delta = JS.obj();
     try JS.putStr(a, &delta, "type", "response.output_text.delta");
@@ -1294,6 +1359,25 @@ test "interactive TUI /race picker shows a bounded review and defaults to not ap
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
+fn stripSgr(a: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        if (bytes[i] == 0x1b and i + 1 < bytes.len and bytes[i + 1] == '[') {
+            var j = i + 2;
+            while (j < bytes.len and !(bytes[j] >= 0x40 and bytes[j] <= 0x7e)) : (j += 1) {}
+            if (j < bytes.len) {
+                i = j + 1;
+                continue;
+            }
+        }
+        try out.append(a, bytes[i]);
+        i += 1;
+    }
+    return out.toOwnedSlice(a);
+}
+
 fn lastSyncFrame(bytes: []const u8, from: usize) []const u8 {
     const region = bytes[from..];
     const start = std.mem.lastIndexOf(u8, region, "\x1b[?2026h") orelse return "";
@@ -1406,6 +1490,100 @@ test "interactive TUI shows the in-place live pending preview above the input" {
     try group.await(io);
     group_done = true;
     try std.testing.expectEqual(@as(usize, 1), ctx.requests.items.len);
+}
+
+test "interactive TUI queues live keyboard messages during a running turn" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-queue-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-queue-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    const first_chunk = try sseDeltaEvent(a, "working");
+    const tool_call = try callSse(a, "bash", "{\"command\":\"printf tool-ran\",\"description\":\"run queued test tool\"}", "call_q");
+    const final_reply = try replySse(a, "next step done");
+    const replies = [_]PacedReply{
+        .{ .chunks = &.{ first_chunk, tool_call } },
+        .{ .chunks = &.{final_reply} },
+    };
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var released = std.atomic.Value(bool).init(false);
+    var ctx = PacedServer{ .io = io, .a = std.testing.allocator, .replies = &replies, .release = &released, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, PacedServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "start live\r");
+    // The busy composer stays editable and advertises queueing; bracketed paste marks the
+    // input thread's raw mode as active.
+    try ptyExpect(pty.master, &buf, a, "Write to the model; it reads this before its next step", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "enter queues a message", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "\x1b[?2004h", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "queued note");
+    try ptyExpect(pty.master, &buf, a, "› queued note", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "queued note", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "at the next step", mark, 5000);
+    const queued_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, queued_frame, "↳ ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, queued_frame, "↑ takes it back") != null);
+
+    // Up on an empty composer takes the last queued message back; Enter queues it again.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[A");
+    try ptyExpect(pty.master, &buf, a, "› queued note", mark, 5000);
+    const retrieved = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, retrieved, "at the next step") == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "at the next step", mark, 5000);
+
+    // Release the held first response; the queued message is delivered before the next model
+    // step and committed as a user block, and the follow-up request carries it.
+    mark = buf.items.len;
+    released.store(true, .release);
+    try ptyExpect(pty.master, &buf, a, "next step done", mark, 10000);
+    const plain = try stripSgr(a, buf.items[mark..]);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "▌ › queued note") != null);
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 2), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "queued note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "tool-ran") != null);
 }
 
 test "interactive TUI footer keeps the workspace root across shell directory changes" {

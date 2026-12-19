@@ -1779,10 +1779,10 @@ pub fn terminalWidth() usize {
     return 80;
 }
 
-const RawMode = struct {
+pub const RawMode = struct {
     saved: std.posix.termios,
 
-    fn enter() !RawMode {
+    pub fn enter() !RawMode {
         const saved = try std.posix.tcgetattr(0);
         var raw = saved;
         raw.iflag.BRKINT = false;
@@ -1800,7 +1800,7 @@ const RawMode = struct {
         return .{ .saved = saved };
     }
 
-    fn leave(self: *const RawMode) void {
+    pub fn leave(self: *const RawMode) void {
         std.posix.tcsetattr(0, .NOW, self.saved) catch {};
     }
 };
@@ -2422,7 +2422,7 @@ fn readBytes(buf: []u8) ?usize {
     return std.posix.read(0, buf) catch null;
 }
 
-fn waitReadable(ms: i32) bool {
+pub fn waitReadable(ms: i32) bool {
     var fds = [_]std.posix.pollfd{.{ .fd = 0, .events = @intCast(std.posix.POLL.IN), .revents = 0 }};
     const n = std.posix.poll(&fds, ms) catch return false;
     return n > 0 and (fds[0].revents & std.posix.POLL.IN) != 0;
@@ -2565,6 +2565,139 @@ fn processTuiKey(io: Io, a: Allocator, history: *History, editor: *LineEditor, m
         .submit => |text| .{ .submit = text },
         .eof => .eof,
     };
+}
+
+pub const LiveKeyAction = enum { edit, submit, interrupt, escape_pressed, redraw, retrieve_queued, expand_last };
+
+/// Key handling for the composer while a turn is running (Orig keeps the editor live and
+/// queues Enter for the model's next step). Editing/shortcut parity with the idle editor, but
+/// Esc/Ctrl-C interrupt the turn instead of clearing/rewinding the input.
+pub fn handleLiveKey(a: Allocator, editor: *LineEditor, menu: *Menu, history: *const History, nav_at: *usize, draft: *std.ArrayList(u8), key: Key, cells: usize, queue_nonempty: bool) LiveKeyAction {
+    switch (key) {
+        .char => |cp| {
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &buf) catch 0;
+            if (n > 0) {
+                editor.insert(a, buf[0..n]) catch {};
+                menu.textChanged(editor.beforeCursor());
+            }
+        },
+        .newline => {
+            editor.insert(a, "\n") catch {};
+            menu.textChanged(editor.beforeCursor());
+        },
+        .paste => |p| {
+            if (normalizePaste(a, p.text)) |norm| {
+                defer a.free(norm);
+                editor.insert(a, norm) catch {};
+            } else |_| {}
+            menu.textChanged(editor.beforeCursor());
+        },
+        .enter => {
+            if (menu.visible()) {
+                if (menu.kind == .mention) {
+                    _ = menu.acceptEntry(a, editor, false) catch {};
+                    return .edit;
+                }
+                if (menu.current()) |cmd| {
+                    const typed = std.mem.trim(u8, editor.text.items, " \t");
+                    if (cmd.takes_arg and !std.mem.eql(u8, typed, cmd.name)) {
+                        _ = menu.accept(a, editor, true) catch {};
+                        return .edit;
+                    }
+                    _ = menu.accept(a, editor, false) catch {};
+                    return .submit;
+                }
+            }
+            const before = editor.beforeCursor();
+            if (before.len > 0 and before[before.len - 1] == '\\') {
+                editor.backspace();
+                editor.insert(a, "\n") catch {};
+                menu.textChanged(editor.beforeCursor());
+                return .edit;
+            }
+            return .submit;
+        },
+        .tab => {
+            if (menu.visible()) _ = menu.acceptEntry(a, editor, false) catch {};
+        },
+        .backspace, .ctrl_h => {
+            editor.backspace();
+            menu.textChanged(editor.beforeCursor());
+        },
+        .alt_backspace, .ctrl_w => {
+            editor.deleteWordBefore();
+            menu.textChanged(editor.beforeCursor());
+        },
+        .delete => {
+            editor.delete();
+            menu.textChanged(editor.beforeCursor());
+        },
+        .left, .ctrl_b => {
+            editor.left();
+            menu.refresh(editor.beforeCursor());
+        },
+        .right, .ctrl_f => {
+            editor.right();
+            menu.refresh(editor.beforeCursor());
+        },
+        .word_left => {
+            editor.wordLeft();
+            menu.refresh(editor.beforeCursor());
+        },
+        .word_right => {
+            editor.wordRight();
+            menu.refresh(editor.beforeCursor());
+        },
+        .home, .ctrl_a => {
+            editor.home();
+            menu.refresh(editor.beforeCursor());
+        },
+        .end, .ctrl_e => {
+            editor.end();
+            menu.refresh(editor.beforeCursor());
+        },
+        .ctrl_u => {
+            editor.killToStart();
+            menu.refresh(editor.beforeCursor());
+        },
+        .ctrl_k => {
+            editor.killToEnd();
+            menu.refresh(editor.beforeCursor());
+        },
+        .up, .ctrl_p => {
+            if (menu.visible()) {
+                menu.up();
+            } else if (editor.text.items.len == 0 and queue_nonempty) {
+                return .retrieve_queued;
+            } else if (!editor.vertical(false, cells)) {
+                historyPrevious(a, history, nav_at, draft, editor, menu);
+            }
+        },
+        .down, .ctrl_n => {
+            if (menu.visible()) {
+                menu.down();
+            } else if (!editor.vertical(true, cells)) {
+                historyNext(a, history, nav_at, draft, editor, menu);
+            }
+        },
+        .escape => {
+            if (menu.visible()) {
+                menu.close();
+            } else return .escape_pressed;
+        },
+        .ctrl_c => return .interrupt,
+        .ctrl_d => {
+            if (editor.text.items.len > 0) {
+                editor.delete();
+                menu.textChanged(editor.beforeCursor());
+            }
+        },
+        .ctrl_l => return .redraw,
+        .ctrl_o => return .expand_last,
+        else => {},
+    }
+    return .edit;
 }
 
 pub const InputStyle = struct {
@@ -4484,4 +4617,41 @@ test "handleKey maps Orig navigation, word and kill shortcuts" {
     try testing.expectEqual(@as(usize, 0), editor.cursor);
     _ = handleKey(testing.io, a, &editor, &menu, .end);
     try testing.expectEqual(@as(usize, 1), editor.cursor);
+}
+
+test "live turn composer edits, submits, unqueues, interrupts and expands" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var editor = LineEditor{};
+    defer editor.deinit(a);
+    var menu = Menu{};
+    var history = History.init(a);
+    defer history.deinit();
+    var nav_at: usize = 0;
+    var draft: std.ArrayList(u8) = .empty;
+    defer draft.deinit(a);
+    const cells: usize = 20;
+
+    for ("queued note") |ch| {
+        try testing.expectEqual(LiveKeyAction.edit, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .{ .char = ch }, cells, false));
+    }
+    try testing.expectEqualStrings("queued note", editor.text.items);
+    try testing.expectEqual(LiveKeyAction.submit, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .enter, cells, false));
+    try testing.expectEqual(LiveKeyAction.expand_last, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .ctrl_o, cells, false));
+
+    editor.clear();
+    try testing.expectEqual(LiveKeyAction.retrieve_queued, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .up, cells, true));
+    // With no queued message, Up is an ordinary edit key (history/vertical navigation).
+    try testing.expectEqual(LiveKeyAction.edit, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .up, cells, false));
+    try testing.expectEqual(LiveKeyAction.escape_pressed, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .escape, cells, false));
+    try testing.expectEqual(LiveKeyAction.interrupt, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .ctrl_c, cells, false));
+
+    // Bracketed paste inserts normalized multiline text in one key.
+    try testing.expectEqual(LiveKeyAction.edit, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .{ .paste = .{ .text = "a\r\nb" } }, cells, false));
+    try testing.expectEqualStrings("a b", editor.text.items);
+    // A trailing backslash continues the line instead of submitting.
+    try testing.expectEqual(LiveKeyAction.edit, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .{ .char = '\\' }, cells, false));
+    try testing.expectEqual(LiveKeyAction.edit, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .enter, cells, false));
+    try testing.expectEqualStrings("a b\n", editor.text.items);
 }

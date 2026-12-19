@@ -592,6 +592,31 @@ test "agent bash tool runs, times out groups, and truncates output" {
     try std.testing.expect(std.mem.indexOf(u8, bres.ok, "a\xef\xbf\xbdb") != null);
 }
 
+test "agent message inbox queues, takes back, and copies pending messages safely" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmpPath(a, "queuehome");
+    defer fsutil.removeTree(io, home);
+    const root = try tmpPath(a, "queueagent");
+    defer fsutil.removeTree(io, root);
+    env.test_home_override = home;
+    defer env.test_home_override = null;
+    var agent = try agent_mod.Agent.init(io, a, root);
+    agent.log_to_stderr = false;
+    const empty_images = try JS.parse(a, "[]");
+    agent.queueMessage("first queued", empty_images);
+    agent.queueMessage("second queued", empty_images);
+    try std.testing.expect(agent.unqueueMessage("second queued"));
+    try std.testing.expect(!agent.unqueueMessage("second queued"));
+    try std.testing.expect(!agent.unqueueMessage("missing"));
+    const pending = agent.takePending(null);
+    try std.testing.expectEqual(@as(usize, 1), pending.len);
+    try std.testing.expectEqualStrings("first queued", pending[0].text);
+    try std.testing.expect(pending[0].images == .array and pending[0].images.array.items.len == 0);
+    try std.testing.expectEqual(@as(usize, 0), agent.takePending(null).len);
+}
+
 test "agent initializes bash tool schema with the current user" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
