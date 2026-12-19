@@ -1117,15 +1117,31 @@ pub fn renderFrame(a: Allocator, prompt: []const u8, editor: *const LineEditor, 
     return out.toOwnedSlice(a);
 }
 
-/// Leaves the accepted input on its own line, with the menu cleared.
-pub fn finishFrame(a: Allocator, prompt: []const u8, text: []const u8) ![]u8 {
+/// Leaves the accepted input on its own line, with the menu cleared. Emits one blank separator
+/// line before the prompt, a colored left-gutter rail before the prompt, and a 4-space
+/// continuation indent for multiline input so user turns stand apart in native scrollback.
+pub fn finishFrameThemed(a: Allocator, prompt: []const u8, text: []const u8, theme: render.Theme) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.appendSlice(a, "\r\x1b[?25h\x1b[J");
-    try out.appendSlice(a, prompt);
-    try out.appendSlice(a, text);
-    try out.append(a, '\n');
+    try out.appendSlice(a, "\r\x1b[?25h\x1b[J\n");
+    var it = std.mem.splitScalar(u8, text, '\n');
+    var first = true;
+    while (it.next()) |line| {
+        if (first) {
+            try render.appendGutter(a, &out, .user, theme);
+            try out.appendSlice(a, prompt);
+        } else {
+            try out.appendSlice(a, render.GUTTER_INDENT);
+        }
+        try out.appendSlice(a, line);
+        try out.append(a, '\n');
+        first = false;
+    }
     return out.toOwnedSlice(a);
+}
+
+pub fn finishFrame(a: Allocator, prompt: []const u8, text: []const u8) ![]u8 {
+    return finishFrameThemed(a, prompt, text, .{});
 }
 
 pub const Size = struct { cols: usize, rows: usize };
@@ -1999,12 +2015,15 @@ fn redraw(io: Io, prompt_base: []const u8, history: *const History, editor: *con
     const hint = "Ask anything · / commands · @ files";
     const box = renderInputBoxPrompt(ar, w, prompt_base, editor.text.items, editor.cursor, hint, state.theme) catch return;
     var live: std.ArrayList([]const u8) = .empty;
+    // One blank rule above the composer keeps transcript output visually separate from the box.
+    live.append(ar, "") catch {};
+    const box_start = live.items.len;
     for (box.lines) |line| live.append(ar, line) catch {};
     if (menu.visible()) {
         const menu_lines = renderMenuLines(ar, menu, w, state.theme) catch &[_][]u8{};
         for (menu_lines) |line| live.append(ar, line) catch {};
     } else if (state.help) {
-        const help_rows = @max(height -| box.lines.len -| 3, 2);
+        const help_rows = @max(height -| (box.lines.len + box_start) -| 3, 2);
         const help_lines = renderHelpLines(ar, w, help_rows, state.theme) catch &[_][]u8{};
         for (help_lines) |line| live.append(ar, line) catch {};
     } else {
@@ -2019,7 +2038,7 @@ fn redraw(io: Io, prompt_base: []const u8, history: *const History, editor: *con
         const footer = renderStatusBar(ar, w, status, state.theme) catch null;
         if (footer) |line| live.append(ar, line) catch {};
     }
-    var cursor_row: ?usize = box.cursor_row;
+    var cursor_row: ?usize = box_start + box.cursor_row;
     const max_rows = @max(height -| 1, 3);
     var live_slice: []const []const u8 = live.items;
     if (live_slice.len > max_rows) {
@@ -2341,8 +2360,8 @@ fn waitReadable(ms: i32) bool {
     return n > 0 and (fds[0].revents & std.posix.POLL.IN) != 0;
 }
 
-fn finishSubmit(io: Io, a: Allocator, prompt: []const u8, text: []const u8) ?[]const u8 {
-    const frame = finishFrame(std.heap.c_allocator, prompt, text) catch return null;
+fn finishSubmit(io: Io, a: Allocator, prompt: []const u8, text: []const u8, theme: render.Theme) ?[]const u8 {
+    const frame = finishFrameThemed(std.heap.c_allocator, prompt, text, theme) catch return null;
     defer std.heap.c_allocator.free(frame);
     stdoutWrite(io, frame);
     return a.dupe(u8, text) catch null;
@@ -2591,7 +2610,7 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
                     .submit => |text| {
                         history.add(text) catch {};
                         state.screen.clear(io);
-                        return .{ .line = finishSubmit(io, a, prompt, text) orelse return .eof };
+                        return .{ .line = finishSubmit(io, a, prompt, text, state.theme) orelse return .eof };
                     },
                     .rewind => {
                         state.screen.clear(io);
@@ -2889,6 +2908,357 @@ pub fn pickAt(io: Io, a: Allocator, title: []const u8, items: []const PickerItem
     }
 }
 
+/// One choice from a filterable picker: a matching row, or the trimmed filter typed by the
+/// person when no row matches (allocated with the caller's allocator).
+pub const FilteredPick = union(enum) {
+    row: usize,
+    typed: []u8,
+};
+
+pub const FILTER_MAX_BYTES: usize = 512;
+
+/// Filterable picker state shared by the raw-mode loop and unit tests. Matching is a
+/// case-insensitive substring over both the label and detail, as in Orig's `Picker::shown`.
+pub const FilterPicker = struct {
+    items: []const PickerItem,
+    filter: std.ArrayList(u8) = .empty,
+    at: usize = 0,
+    typed_template: ?[]const u8 = null,
+
+    pub fn init(items: []const PickerItem, initial: usize, typed_template: ?[]const u8) FilterPicker {
+        return .{
+            .items = items,
+            .at = if (items.len == 0) 0 else @min(initial, items.len - 1),
+            .typed_template = typed_template,
+        };
+    }
+
+    pub fn deinit(self: *FilterPicker, a: Allocator) void {
+        self.filter.deinit(a);
+    }
+
+    pub fn matches(self: *const FilterPicker, item: PickerItem) bool {
+        if (self.filter.items.len == 0) return true;
+        return containsIgnoreCase(item.label, self.filter.items) or containsIgnoreCase(item.detail, self.filter.items);
+    }
+
+    pub fn matchesAt(self: *const FilterPicker, idx: usize) bool {
+        return idx < self.items.len and self.matches(self.items[idx]);
+    }
+
+    pub fn hasSelection(self: *const FilterPicker) bool {
+        return self.matchesAt(self.at);
+    }
+
+    pub fn shownCount(self: *const FilterPicker) usize {
+        var n: usize = 0;
+        for (self.items) |item| {
+            if (self.matches(item)) n += 1;
+        }
+        return n;
+    }
+
+    /// Keeps a still-visible selection; otherwise moves to the first match (Orig's behavior).
+    pub fn ensureSelection(self: *FilterPicker) void {
+        if (self.hasSelection()) return;
+        for (self.items, 0..) |item, i| {
+            if (self.matches(item)) {
+                self.at = i;
+                return;
+            }
+        }
+    }
+
+    fn shownPosition(self: *const FilterPicker) ?usize {
+        var pos: usize = 0;
+        for (self.items, 0..) |item, i| {
+            if (!self.matches(item)) continue;
+            if (i == self.at) return pos;
+            pos += 1;
+        }
+        return null;
+    }
+
+    pub fn move(self: *FilterPicker, delta: isize) void {
+        const n = self.shownCount();
+        if (n == 0) return;
+        if (self.shownPosition()) |pos| {
+            const next: usize = if (delta < 0)
+                (if (pos == 0) n - 1 else pos - 1)
+            else
+                (pos + 1) % n;
+            self.moveToShown(next);
+        } else {
+            self.moveToShown(if (delta < 0) n - 1 else 0);
+        }
+    }
+
+    fn moveToShown(self: *FilterPicker, target: usize) void {
+        var pos: usize = 0;
+        for (self.items, 0..) |item, i| {
+            if (!self.matches(item)) continue;
+            if (pos == target) {
+                self.at = i;
+                return;
+            }
+            pos += 1;
+        }
+    }
+
+    pub fn moveHome(self: *FilterPicker) void {
+        if (self.shownCount() > 0) self.moveToShown(0);
+    }
+
+    pub fn moveEnd(self: *FilterPicker) void {
+        const n = self.shownCount();
+        if (n > 0) self.moveToShown(n - 1);
+    }
+
+    pub fn backspace(self: *FilterPicker) void {
+        if (self.filter.items.len == 0) return;
+        const cut = prevBoundary(self.filter.items, self.filter.items.len);
+        self.filter.shrinkRetainingCapacity(cut);
+        self.ensureSelection();
+    }
+
+    pub fn appendFilter(self: *FilterPicker, a: Allocator, bytes: []const u8) void {
+        const room = FILTER_MAX_BYTES -| self.filter.items.len;
+        if (room == 0 or bytes.len == 0) return;
+        var take = @min(room, bytes.len);
+        // Never leave a partial UTF-8 sequence at the cap.
+        while (take > 0 and take < bytes.len and (bytes[take] & 0xc0) == 0x80) take -= 1;
+        if (take == 0) return;
+        self.filter.appendSlice(a, bytes[0..take]) catch return;
+        self.ensureSelection();
+    }
+
+    pub fn appendCodepoint(self: *FilterPicker, a: Allocator, cp: u21) void {
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &buf) catch return;
+        self.appendFilter(a, buf[0..n]);
+    }
+
+    /// Enter picks the selected row when it is still shown; otherwise a non-empty filter is
+    /// accepted as a typed value when `typed_template` is configured (Orig's `Choice::Typed`).
+    pub fn choice(self: *const FilterPicker, a: Allocator) ?FilteredPick {
+        if (self.hasSelection()) return .{ .row = self.at };
+        if (self.typed_template == null) return null;
+        const query = std.mem.trim(u8, self.filter.items, " \t\r\n");
+        if (query.len == 0) return null;
+        const owned = a.dupe(u8, query) catch return null;
+        return .{ .typed = owned };
+    }
+
+    /// The "Use “…”" label shown when the filter matches no row.
+    pub fn typedLabel(self: *const FilterPicker, a: Allocator) !?[]u8 {
+        const tmpl = self.typed_template orelse return null;
+        const query = std.mem.trim(u8, self.filter.items, " \t\r\n");
+        if (query.len == 0) return null;
+        if (std.mem.indexOf(u8, tmpl, "{}")) |idx| {
+            return try std.fmt.allocPrint(a, "{s}{s}{s}", .{ tmpl[0..idx], query, tmpl[idx + 2 ..] });
+        }
+        return try std.fmt.allocPrint(a, "{s} {s}", .{ tmpl, query });
+    }
+};
+
+pub fn renderFilterPicker(a: Allocator, title: []const u8, subtitle: []const u8, picker: *const FilterPicker, width_in: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    const width = @max(width_in, 24);
+    const safe_title = try render.oneLine(a, title, width -| 2);
+    defer a.free(safe_title);
+    try out.appendSlice(a, "\r\x1b[?25l\x1b[J\x1b[1m");
+    try out.appendSlice(a, safe_title);
+    try out.appendSlice(a, "\x1b[0m");
+    if (subtitle.len > 0) {
+        const safe_subtitle = try render.oneLine(a, subtitle, width -| 4);
+        defer a.free(safe_subtitle);
+        try out.appendSlice(a, "\n  \x1b[2m");
+        try out.appendSlice(a, safe_subtitle);
+        try out.appendSlice(a, "\x1b[0m");
+    }
+    try out.append(a, '\n');
+    const total = picker.shownCount();
+    const selected = picker.shownPosition() orelse 0;
+    if (total == 0) {
+        try out.appendSlice(a, "\n \x1b[1m❯ \x1b[0m\x1b[1m");
+        if (try picker.typedLabel(a)) |typed| {
+            defer a.free(typed);
+            const safe = try render.oneLine(a, typed, width -| 6);
+            defer a.free(safe);
+            try out.appendSlice(a, safe);
+        } else {
+            try out.appendSlice(a, "nothing matches");
+        }
+        try out.appendSlice(a, "\x1b[0m");
+    } else {
+        const top = if (total > PICKER_ROWS) @min(if (selected > PICKER_ROWS / 2) selected - PICKER_ROWS / 2 else 0, total - PICKER_ROWS) else 0;
+        const bottom = @min(top + PICKER_ROWS, total);
+        var match_idx: usize = 0;
+        var label_w: usize = 0;
+        for (picker.items) |it| {
+            if (!picker.matches(it)) continue;
+            if (match_idx >= bottom) break;
+            if (match_idx >= top) label_w = @max(label_w, visibleWidth(it.label));
+            match_idx += 1;
+        }
+        label_w = @min(label_w + 2, @min(44, width -| 8));
+        match_idx = 0;
+        for (picker.items) |it| {
+            if (!picker.matches(it)) continue;
+            if (match_idx >= bottom) break;
+            if (match_idx >= top) {
+                const active = match_idx == selected;
+                try out.append(a, '\n');
+                try out.appendSlice(a, if (active) " ❯ " else "   ");
+                if (active) try out.appendSlice(a, "\x1b[1m");
+                const label = try render.oneLine(a, it.label, label_w);
+                defer a.free(label);
+                try out.appendSlice(a, label);
+                if (active) try out.appendSlice(a, "\x1b[0m");
+                const lw = visibleWidth(label);
+                const pad = if (label_w > lw) label_w - lw else 1;
+                try out.appendNTimes(a, ' ', pad + 1);
+                const used = 4 + label_w + 1;
+                if (it.detail.len > 0 and used + 8 < width) {
+                    const detail = try render.oneLine(a, it.detail, width - used - 1);
+                    defer a.free(detail);
+                    try out.appendSlice(a, "\x1b[2m");
+                    try out.appendSlice(a, detail);
+                    try out.appendSlice(a, "\x1b[0m");
+                }
+            }
+            match_idx += 1;
+        }
+        if (total > PICKER_ROWS) {
+            var tmp: [96]u8 = undefined;
+            const line = std.fmt.bufPrint(&tmp, "\n   {d} of {d}", .{ selected + 1, total }) catch "";
+            try out.appendSlice(a, line);
+        }
+    }
+    const filter_clean = try render.oneLine(a, picker.filter.items, @max(width -| 47, 8));
+    defer a.free(filter_clean);
+    try out.appendSlice(a, "\n\x1b[2m  filter: ");
+    try out.appendSlice(a, filter_clean);
+    try out.appendSlice(a, "   ↑↓ move · enter picks · esc cancels\x1b[0m");
+    return out.toOwnedSlice(a);
+}
+
+fn drawFilterPicker(io: Io, title: []const u8, subtitle: []const u8, picker: *const FilterPicker, drawn_lines: *usize) void {
+    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer arena.deinit();
+    const frame = renderFilterPicker(arena.allocator(), title, subtitle, picker, terminalWidth()) catch return;
+    pickerMoveUp(io, drawn_lines.*);
+    stdoutWrite(io, frame);
+    drawn_lines.* = pickerLines(frame);
+}
+
+const FilterPickerStep = union(enum) { keep, choose: FilteredPick, cancel };
+
+fn filterPickerStep(a: Allocator, picker: *FilterPicker, key: Key) FilterPickerStep {
+    switch (key) {
+        .escape, .ctrl_c => return .cancel,
+        .up, .ctrl_p, .backtab => picker.move(-1),
+        .down, .ctrl_n, .tab => picker.move(1),
+        .home => picker.moveHome(),
+        .end => picker.moveEnd(),
+        .enter => if (picker.choice(a)) |picked| return .{ .choose = picked },
+        .backspace, .ctrl_h => picker.backspace(),
+        .char => |cp| picker.appendCodepoint(a, cp),
+        .paste => |p| {
+            const trimmed = std.mem.trim(u8, p.text, " \t\r\n");
+            picker.appendFilter(a, trimmed);
+        },
+        else => {},
+    }
+    return .keep;
+}
+
+/// Filterable picker for model selection. On a TTY, typing narrows the list case-insensitively
+/// (matching labels and details), ↑↓/Ctrl-P/Ctrl-N/Tab/BackTab/Home/End move through matches,
+/// Backspace edits the filter, Enter accepts the selected row or the typed filter when
+/// `typed_template` is set, and Esc/Ctrl-C cancels. On a pipe it prints a numbered list and
+/// reads a number or (when typed values are allowed) a model name.
+pub fn pickFiltered(io: Io, a: Allocator, title: []const u8, subtitle: []const u8, items: []const PickerItem, initial: usize, typed_template: ?[]const u8) ?FilteredPick {
+    var picker = FilterPicker.init(items, initial, typed_template);
+    defer picker.deinit(a);
+    if (!isTty()) {
+        stdoutWrite(io, title);
+        stdoutWrite(io, "\n");
+        if (subtitle.len > 0) {
+            stdoutWrite(io, subtitle);
+            stdoutWrite(io, "\n");
+        }
+        if (items.len == 0 and typed_template == null) {
+            stdoutWrite(io, "No choices.\n");
+            return null;
+        }
+        const shown = @min(items.len, 30);
+        for (items[0..shown], 0..) |it, i| {
+            const line = if (it.detail.len > 0)
+                std.fmt.allocPrint(a, "  {d}. {s}  ({s})\n", .{ i + 1, it.label, it.detail }) catch ""
+            else
+                std.fmt.allocPrint(a, "  {d}. {s}\n", .{ i + 1, it.label }) catch "";
+            stdoutWrite(io, line);
+        }
+        stdoutWrite(io, if (typed_template != null) "Select number or type a model (empty cancels): " else "Select number (empty cancels): ");
+        const answer = readPlain(io, a, "") orelse return null;
+        const trimmed = std.mem.trim(u8, answer, " \t\r\n");
+        if (trimmed.len == 0) return null;
+        if (std.fmt.parseInt(usize, trimmed, 10)) |n| {
+            if (n == 0 or n > items.len) return null;
+            return .{ .row = n - 1 };
+        } else |_| {}
+        if (typed_template != null) {
+            const owned = a.dupe(u8, trimmed) catch return null;
+            return .{ .typed = owned };
+        }
+        return null;
+    }
+    var raw = RawMode.enter() catch return null;
+    defer raw.leave();
+    var parser = KeyParser{};
+    var chunk: [128]u8 = undefined;
+    var drawn_lines: usize = 0;
+    drawFilterPicker(io, title, subtitle, &picker, &drawn_lines);
+    while (true) {
+        const n = readBytes(&chunk) orelse {
+            closePicker(io, drawn_lines);
+            return null;
+        };
+        if (n == 0) {
+            closePicker(io, drawn_lines);
+            return null;
+        }
+        parser.feed(chunk[0..n]);
+        while (parser.next(false)) |key| switch (filterPickerStep(a, &picker, key)) {
+            .keep => {},
+            .choose => |picked| {
+                closePicker(io, drawn_lines);
+                return picked;
+            },
+            .cancel => {
+                closePicker(io, drawn_lines);
+                return null;
+            },
+        };
+        if (parser.pending() and !waitReadable(25)) {
+            while (parser.next(true)) |key| switch (filterPickerStep(a, &picker, key)) {
+                .keep => {},
+                .choose => |picked| {
+                    closePicker(io, drawn_lines);
+                    return picked;
+                },
+                .cancel => {
+                    closePicker(io, drawn_lines);
+                    return null;
+                },
+            };
+        }
+        drawFilterPicker(io, title, subtitle, &picker, &drawn_lines);
+    }
+}
+
 // ---- tests -------------------------------------------------------------------------------------------------- //
 
 const testing = std.testing;
@@ -3066,6 +3436,23 @@ test "rendered frame shows dropdown, selection, filtering and cleanup" {
     try testing.expect(std.mem.indexOf(u8, done, "› /status\n") != null);
 }
 
+test "submitted prompt leaves a blank separator, accent rail and continuation indent" {
+    const theme = render.Theme{ .mode = .true_color, .dark = true };
+    const done = try finishFrameThemed(testing.allocator, "› ", "first line\nsecond line", theme);
+    defer testing.allocator.free(done);
+    try testing.expect(std.mem.startsWith(u8, done, "\r\x1b[?25h\x1b[J\n"));
+    try testing.expect(std.mem.indexOf(u8, done, "▌\x1b[0m › first line\n    second line\n") != null);
+
+    const plain = try render.sanitize(testing.allocator, done, 4096);
+    defer testing.allocator.free(plain);
+    const body = std.mem.trimStart(u8, plain, "\r\n");
+    try testing.expectEqualStrings("▌ › first line\n    second line\n", body);
+
+    const bare = try finishFrameThemed(testing.allocator, "› ", "one\ntwo", .{ .mode = .none, .dark = true });
+    defer testing.allocator.free(bare);
+    try testing.expectEqualStrings("\r\x1b[?25h\x1b[J\n▌ › one\n    two\n", bare);
+}
+
 test "menu scrolling keeps selection visible" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -3179,6 +3566,124 @@ test "picker renders selection and scroll position" {
     try testing.expect(std.mem.indexOf(u8, frame, "item-12") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "13 of 15") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "item-0") == null);
+}
+
+test "filterable picker searches labels and details, navigates and accepts typed values" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = [_]PickerItem{
+        .{ .label = "gpt-6-astra", .detail = "current model" },
+        .{ .label = "claude-opus-5-5", .detail = "Claude Opus" },
+        .{ .label = "claude-sonnet-5-5", .detail = "Claude Sonnet" },
+        .{ .label = "gemini-4-neon", .detail = "Gemini Neon" },
+    };
+    var picker = FilterPicker.init(&items, 0, "Use “{}”");
+    defer picker.deinit(a);
+    try testing.expectEqual(@as(usize, 4), picker.shownCount());
+    try testing.expect(picker.hasSelection());
+    try testing.expectEqual(@as(usize, 0), picker.at);
+
+    // Case-insensitive substring search across labels; selection jumps to the first match.
+    picker.appendFilter(a, "CLAUDE");
+    try testing.expectEqual(@as(usize, 2), picker.shownCount());
+    try testing.expectEqual(@as(usize, 1), picker.at);
+    picker.move(1);
+    try testing.expectEqual(@as(usize, 2), picker.at);
+    picker.move(1);
+    try testing.expectEqual(@as(usize, 1), picker.at);
+    picker.move(-1);
+    try testing.expectEqual(@as(usize, 2), picker.at);
+    picker.moveHome();
+    try testing.expectEqual(@as(usize, 1), picker.at);
+    picker.moveEnd();
+    try testing.expectEqual(@as(usize, 2), picker.at);
+    const row_choice = picker.choice(a).?;
+    try testing.expect(row_choice == .row);
+    try testing.expectEqual(@as(usize, 2), row_choice.row);
+
+    // Details are searchable too, and backspace edits the filter.
+    picker.filter.clearRetainingCapacity();
+    picker.appendFilter(a, "sonnet");
+    try testing.expectEqual(@as(usize, 1), picker.shownCount());
+    try testing.expectEqual(@as(usize, 2), picker.at);
+    picker.backspace();
+    try testing.expectEqualStrings("sonne", picker.filter.items);
+    try testing.expectEqual(@as(usize, 1), picker.shownCount());
+    try testing.expect(picker.hasSelection());
+
+    // An unmatched non-empty filter becomes a typed value when allowed.
+    picker.filter.clearRetainingCapacity();
+    picker.appendFilter(a, "  custom-model-x  ");
+    try testing.expectEqual(@as(usize, 0), picker.shownCount());
+    const typed = picker.choice(a).?;
+    try testing.expect(typed == .typed);
+    try testing.expectEqualStrings("custom-model-x", typed.typed);
+    const typed_label = (try picker.typedLabel(a)).?;
+    try testing.expectEqualStrings("Use “custom-model-x”", typed_label);
+
+    // UTF-8 filters delete one codepoint at a time.
+    var utf8_picker = FilterPicker.init(&items, 0, null);
+    defer utf8_picker.deinit(a);
+    utf8_picker.appendCodepoint(a, '模');
+    utf8_picker.appendCodepoint(a, '型');
+    try testing.expectEqualStrings("模型", utf8_picker.filter.items);
+    utf8_picker.backspace();
+    try testing.expectEqualStrings("模", utf8_picker.filter.items);
+
+    // A picker without typed fallback never accepts unmatched text.
+    utf8_picker.filter.clearRetainingCapacity();
+    utf8_picker.appendFilter(a, "no-such-model");
+    try testing.expect(utf8_picker.choice(a) == null);
+    try testing.expect((try utf8_picker.typedLabel(a)) == null);
+}
+
+test "filterable picker keys filter, navigate and render typed fallback" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = [_]PickerItem{
+        .{ .label = "gpt-6-astra", .detail = "current model" },
+        .{ .label = "claude-opus-5-5", .detail = "Claude Opus" },
+        .{ .label = "claude-sonnet-5-5", .detail = "Claude Sonnet" },
+        .{ .label = "gemini-4-neon", .detail = "Gemini Neon" },
+    };
+    var picker = FilterPicker.init(&items, 0, "Use “{}”");
+    defer picker.deinit(a);
+    const subtitle = "Used for this session and new ones · type a name the list does not have to use it";
+
+    for ("claude") |ch| {
+        const step = filterPickerStep(a, &picker, .{ .char = ch });
+        try testing.expect(step == .keep);
+    }
+    try testing.expectEqualStrings("claude", picker.filter.items);
+    const frame = try renderFilterPicker(a, "Choose a model", subtitle, &picker, 100);
+    try testing.expect(std.mem.indexOf(u8, frame, "Choose a model") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "type a name the list does not have to use it") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "filter: claude") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "claude-opus-5-5") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "claude-sonnet-5-5") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "gpt-6-astra") == null);
+    try testing.expect(std.mem.indexOf(u8, frame, "gemini-4-neon") == null);
+
+    const moved = filterPickerStep(a, &picker, .down);
+    try testing.expect(moved == .keep);
+    try testing.expectEqual(@as(usize, 2), picker.at);
+    const chosen = filterPickerStep(a, &picker, .enter);
+    switch (chosen) {
+        .choose => |picked| {
+            try testing.expect(picked == .row);
+            try testing.expectEqual(@as(usize, 2), picked.row);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    picker.filter.clearRetainingCapacity();
+    picker.appendFilter(a, "missing");
+    const no_match = try renderFilterPicker(a, "Choose a model", subtitle, &picker, 100);
+    try testing.expect(std.mem.indexOf(u8, no_match, "Use “missing”") != null);
+    try testing.expect(std.mem.indexOf(u8, no_match, "claude-opus-5-5") == null);
+    try testing.expect(filterPickerStep(a, &picker, .escape) == .cancel);
 }
 
 test "screen painter redraws the live area in place and restores cursor" {

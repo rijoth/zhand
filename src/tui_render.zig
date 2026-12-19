@@ -265,7 +265,7 @@ pub fn truncateCells(a: Allocator, text: []const u8, max_cells: usize, ellipsis:
 // ---- Orig-compatible terminal palette and style engine ---------------------------------------------------- //
 
 pub const StyleMode = enum { none, basic, indexed, true_color };
-pub const Role = enum { accent, dim, faint, border, link, ok, err, warn, code, add, del };
+pub const Role = enum { accent, assistant, dim, faint, border, link, ok, err, warn, code, add, del };
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
 pub const Color = union(enum) { role: Role, rgb: Rgb };
 pub const Style = struct {
@@ -282,6 +282,7 @@ pub const Theme = struct { mode: StyleMode = .true_color, dark: bool = true };
 fn rolePair(role: Role) [2]Rgb {
     return switch (role) {
         .accent => .{ .{ .r = 0x4e, .g = 0x6e, .b = 0xf2 }, .{ .r = 0x6e, .g = 0x8b, .b = 0xff } },
+        .assistant => .{ .{ .r = 0x7c, .g = 0x3a, .b = 0xed }, .{ .r = 0xa7, .g = 0x8b, .b = 0xfa } },
         .dim => .{ .{ .r = 0x55, .g = 0x5b, .b = 0x65 }, .{ .r = 0xa2, .g = 0xa7, .b = 0xaf } },
         .faint => .{ .{ .r = 0x67, .g = 0x6d, .b = 0x77 }, .{ .r = 0x8e, .g = 0x93, .b = 0x9b } },
         .border => .{ .{ .r = 0xc9, .g = 0xcd, .b = 0xd4 }, .{ .r = 0x44, .g = 0x47, .b = 0x4e } },
@@ -300,6 +301,7 @@ fn roleRgb(role: Role, dark: bool) Rgb {
 fn basicRoleCode(role: Role) usize {
     return switch (role) {
         .accent => 94,
+        .assistant => 95,
         .dim, .faint, .border => 90,
         .link, .code => 34,
         .ok, .add => 32,
@@ -1381,8 +1383,8 @@ pub fn pastTense(a: Allocator, title: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-/// Renders one reasoning summary the way Orig's Thread::settle does: ` ◇ Title` in dim text,
-/// then body lines in dim italic under a three-space indent. The first line wraps under ` ◇ `.
+/// Renders one reasoning summary: `▌ ◇ Title` in faint text under the shared 4-cell transcript
+/// gutter, then body lines in dim italic indented under the same gutter.
 pub fn renderThinkingLines(a: Allocator, title_in: []const u8, body_in: []const u8, show_body: bool, finished: bool, cols: usize, theme: Theme, max_bytes: usize) ![][]u8 {
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -1395,8 +1397,8 @@ pub fn renderThinkingLines(a: Allocator, title_in: []const u8, body_in: []const 
     if (std.mem.trim(u8, title_clean, " \t\r\n").len > 0) {
         const shown = if (finished) try pastTense(ar, title_clean) else title_clean;
         var first = RenderLine{};
-        try first.push(ar, " ◇ ", Style{ .fg = .{ .role = .faint } });
-        const rest = try spacesLine(ar, 3, Style{});
+        try first.push(ar, "▌ ◇ ", Style{ .fg = .{ .role = .faint } });
+        const rest = try spacesLine(ar, GUTTER_CELLS, Style{});
         var spans: std.ArrayList(RenderSpan) = .empty;
         try spans.append(ar, .{ .text = std.mem.trim(u8, shown, " \t\r\n"), .style = .{ .fg = .{ .role = .dim } } });
         const wrapped = try wrapSpans(ar, spans.items, cells, &first, &rest);
@@ -1406,7 +1408,7 @@ pub fn renderThinkingLines(a: Allocator, title_in: []const u8, body_in: []const 
         var it = std.mem.splitScalar(u8, body_clean, '\n');
         while (it.next()) |line_in| {
             if (std.mem.trim(u8, line_in, " \t\r").len == 0) continue;
-            const prefix = try spacesLine(ar, 3, Style{});
+            const prefix = try spacesLine(ar, GUTTER_CELLS, Style{});
             var spans: std.ArrayList(RenderSpan) = .empty;
             try spans.append(ar, .{ .text = line_in, .style = .{ .fg = .{ .role = .dim }, .italic = true } });
             const wrapped = try wrapSpans(ar, spans.items, cells, &prefix, &prefix);
@@ -1473,6 +1475,42 @@ pub fn appendStyled(a: Allocator, out: *std.ArrayList(u8), text: []const u8, sty
     if (active) try out.appendSlice(a, "\x1b[0m");
 }
 
+/// Width of the transcript left gutter: a subtle accent rail, a block marker and a space.
+pub const GUTTER_CELLS: usize = 4;
+/// Indent for wrapped/continuation lines so block text stays aligned without extra border chars.
+pub const GUTTER_INDENT: []const u8 = "    ";
+
+/// Transcript block kinds, each with its own rail/marker glyph and muted accent.
+pub const TranscriptKind = enum { user, assistant, tool, thinking, notice };
+
+/// Foreground style for a transcript block's gutter rail and marker.
+pub fn transcriptStyle(kind: TranscriptKind) Style {
+    return switch (kind) {
+        .user => .{ .fg = .{ .role = .accent } },
+        .assistant => .{ .fg = .{ .role = .assistant } },
+        .tool => .{ .fg = .{ .role = .warn } },
+        .thinking, .notice => .{ .fg = .{ .role = .faint } },
+    };
+}
+
+/// Appends the 4-cell left gutter prefix for a block's first line: a colored accent rail plus a
+/// per-kind glyph. User blocks style only the rail (`▌ `) so the prompt that follows stays
+/// contiguous plain text for copy-paste; assistant (`▌ ● `), tool (`▌ $ `), thinking (`▌ ◇ `)
+/// and notice (`  · `) prefixes are styled as one unit.
+pub fn appendGutter(a: Allocator, out: *std.ArrayList(u8), kind: TranscriptKind, theme: Theme) !void {
+    const style = transcriptStyle(kind);
+    switch (kind) {
+        .user => {
+            try appendStyled(a, out, "▌", style, theme);
+            try out.appendSlice(a, " ");
+        },
+        .assistant => try appendStyled(a, out, "▌ ● ", style, theme),
+        .tool => try appendStyled(a, out, "▌ $ ", style, theme),
+        .thinking => try appendStyled(a, out, "▌ ◇ ", style, theme),
+        .notice => try appendStyled(a, out, "  · ", style, theme),
+    }
+}
+
 /// Plain-text word wrap using display cells (same breaks as Orig's width::wrap).
 pub fn wrapPlain(a: Allocator, text: []const u8, cells_in: usize) ![][]u8 {
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -1502,7 +1540,8 @@ pub fn freeLines(a: Allocator, lines: [][]u8) void {
 }
 
 /// Orig's `Thread::pending`: the unfinished Markdown block as plain wrapped preview lines,
-/// prefixed with ` ● ` for the first line, clipped to the last `rows` rows, with a leading
+/// prefixed with the shared `▌ ● ` gutter for the first line and a 4-space continuation indent,
+/// clipped to the last `rows` rows, with a leading
 /// blank line once something was printed. Returns `a`-owned lines.
 pub fn pendingPreview(
     a: Allocator,
@@ -1518,7 +1557,7 @@ pub fn pendingPreview(
     const has_partial = partial.len > 0 or partial_truncated;
     if (block_lines.len == 0 and !has_partial) return a.alloc([]u8, 0);
     const cells = @max(cols, 20) -| 1;
-    const content = @max(cells -| 3, 1);
+    const content = @max(cells -| GUTTER_CELLS, 1);
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const ar = arena_state.allocator();
@@ -1531,7 +1570,7 @@ pub fn pendingPreview(
         const clean = try sanitize(ar, raw[0..@min(raw.len, MAX_LINE_BYTES)], MAX_LINE_BYTES);
         const wrapped = try wrapPlain(ar, clean, content);
         for (wrapped, 0..) |piece, k| {
-            const lead: []const u8 = if (full_i == 0 and k == 0 and !in_reply) " ● " else "   ";
+            const lead: []const u8 = if (full_i == 0 and k == 0 and !in_reply) "▌ ● " else GUTTER_INDENT;
             const line = try std.fmt.allocPrint(ar, "{s}{s}", .{ lead, piece });
             if (displayWidth(line) > cells) {
                 try rendered.append(ar, try truncateCells(ar, line, cells, false));
@@ -1548,7 +1587,7 @@ pub fn pendingPreview(
         const clean = try sanitize(ar, raw_buf.items[0..@min(raw_buf.items.len, MAX_LINE_BYTES + 8)], MAX_LINE_BYTES + 8);
         const wrapped = try wrapPlain(ar, clean, content);
         for (wrapped, 0..) |piece, k| {
-            const lead: []const u8 = if (src_i == 0 and k == 0 and !in_reply) " ● " else "   ";
+            const lead: []const u8 = if (src_i == 0 and k == 0 and !in_reply) "▌ ● " else GUTTER_INDENT;
             const line = try std.fmt.allocPrint(ar, "{s}{s}", .{ lead, piece });
             if (displayWidth(line) > cells) {
                 try rendered.append(ar, try truncateCells(ar, line, cells, false));
@@ -1729,7 +1768,7 @@ test "past tense titles and thinking lines match Orig" {
     defer freeAnsiLines(testing.allocator, lines);
     const joined = try plainJoined(testing.allocator, lines);
     defer testing.allocator.free(joined);
-    try testing.expectEqualStrings(" ◇ Clarified the task\n   First line\n   second line", joined);
+    try testing.expectEqualStrings("▌ ◇ Clarified the task\n    First line\n    second line", joined);
     try testing.expect(std.mem.indexOf(u8, lines[0], "\x1b[38;2;162;167;175m") != null);
     try testing.expect(std.mem.indexOf(u8, lines[1], "\x1b[3;38;2;162;167;175m") != null);
 }
@@ -1758,51 +1797,93 @@ test "tool preview folds lines and never forwards escapes" {
     try testing.expect(displayWidth(tiny) <= 10);
 }
 
+test "transcript gutters use distinct markers, widths and palette roles" {
+    const theme = Theme{ .mode = .true_color, .dark = true };
+    const cases = [_]struct { TranscriptKind, []const u8 }{
+        .{ .user, "▌ " },
+        .{ .assistant, "▌ ● " },
+        .{ .tool, "▌ $ " },
+        .{ .thinking, "▌ ◇ " },
+        .{ .notice, "  · " },
+    };
+    for (cases) |case| {
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(testing.allocator);
+        try appendGutter(testing.allocator, &out, case[0], theme);
+        const plain = try sanitize(testing.allocator, out.items, 1024);
+        defer testing.allocator.free(plain);
+        try testing.expectEqualStrings(case[1], plain);
+        // The caller's prompt (`› `) completes the user block's 4-cell gutter.
+        const total = if (case[0] == .user) displayWidth(plain) + displayWidth("› ") else displayWidth(plain);
+        try testing.expectEqual(GUTTER_CELLS, total);
+        try testing.expect(std.mem.indexOf(u8, out.items, "\x1b[") != null);
+    }
+    // Distinct palette roles: accent for the user rail, violet for assistant, amber for tools.
+    var assistant: std.ArrayList(u8) = .empty;
+    defer assistant.deinit(testing.allocator);
+    try appendGutter(testing.allocator, &assistant, .assistant, theme);
+    try testing.expect(std.mem.indexOf(u8, assistant.items, "38;2;167;139;250") != null);
+    var tool: std.ArrayList(u8) = .empty;
+    defer tool.deinit(testing.allocator);
+    try appendGutter(testing.allocator, &tool, .tool, theme);
+    try testing.expect(std.mem.indexOf(u8, tool.items, "38;2;229;164;67") != null);
+    // NO_COLOR/dumb terminals keep the plain markers and widths without escapes.
+    var bare: std.ArrayList(u8) = .empty;
+    defer bare.deinit(testing.allocator);
+    try appendGutter(testing.allocator, &bare, .assistant, .{ .mode = .none, .dark = true });
+    try testing.expectEqualStrings("▌ ● ", bare.items);
+    // Basic-colour mode maps the new assistant role to bright magenta.
+    var basic: std.ArrayList(u8) = .empty;
+    defer basic.deinit(testing.allocator);
+    try appendGutter(testing.allocator, &basic, .assistant, .{ .mode = .basic, .dark = true });
+    try testing.expectEqualStrings("\x1b[95m▌ ● \x1b[0m", basic.items);
+}
+
 test "pending preview wraps, clips, sanitizes and prefixes like Orig" {
     const plain = try pendingPreview(testing.allocator, &.{}, "partial wor", false, false, false, 40, 5);
     defer freeLines(testing.allocator, plain);
     try testing.expectEqual(@as(usize, 1), plain.len);
-    try testing.expectEqualStrings(" ● partial wor", plain[0]);
+    try testing.expectEqualStrings("▌ ● partial wor", plain[0]);
 
     const printed = try pendingPreview(testing.allocator, &.{}, "partial", false, false, true, 40, 5);
     defer freeLines(testing.allocator, printed);
     try testing.expectEqual(@as(usize, 2), printed.len);
     try testing.expectEqualStrings("", printed[0]);
-    try testing.expectEqualStrings(" ● partial", printed[1]);
+    try testing.expectEqualStrings("▌ ● partial", printed[1]);
 
     // Escapes from the model are stripped before wrapping.
     const escaped = try pendingPreview(testing.allocator, &.{}, "\x1b[31mred\x1b[0m", false, false, false, 40, 5);
     defer freeLines(testing.allocator, escaped);
-    try testing.expectEqualStrings(" ● red", escaped[0]);
+    try testing.expectEqualStrings("▌ ● red", escaped[0]);
     try testing.expect(std.mem.indexOfScalar(u8, escaped[0], 0x1b) == null);
 
     // Block lines wrap by cells with continuation indentation; CJK counts double.
     const block = [_][]const u8{ "hello brave new world", "汉字汉字汉字" };
     const wrapped = try pendingPreview(testing.allocator, &block, "", false, false, false, 20, 10);
     defer freeLines(testing.allocator, wrapped);
-    // cells = 19, content = 16: "hello brave new" + "world" (continuation), CJK line wraps at 8 chars.
+    // cells = 19, content = 15: "hello brave new" + "world" (continuation), CJK line fits in 15.
     try testing.expect(wrapped.len >= 3);
-    try testing.expectEqualStrings(" ● hello brave new", wrapped[0]);
-    try testing.expectEqualStrings("   world", wrapped[1]);
+    try testing.expectEqualStrings("▌ ● hello brave new", wrapped[0]);
+    try testing.expectEqualStrings("    world", wrapped[1]);
     for (wrapped) |line| try testing.expect(displayWidth(line) <= 19);
 
     // Once a reply block was committed, the preview is indented as a continuation.
     const cont = try pendingPreview(testing.allocator, &.{}, "again", false, true, false, 40, 5);
     defer freeLines(testing.allocator, cont);
-    try testing.expectEqualStrings("   again", cont[0]);
+    try testing.expectEqualStrings("    again", cont[0]);
 
     // Clipped to the last rows; zero rows shows nothing.
     const many = [_][]const u8{ "one", "two", "three", "four" };
     const clipped = try pendingPreview(testing.allocator, &many, "", false, false, false, 40, 2);
     defer freeLines(testing.allocator, clipped);
     try testing.expectEqual(@as(usize, 2), clipped.len);
-    try testing.expectEqualStrings("   three", clipped[0]);
-    try testing.expectEqualStrings("   four", clipped[1]);
+    try testing.expectEqualStrings("    three", clipped[0]);
+    try testing.expectEqualStrings("    four", clipped[1]);
     const none = try pendingPreview(testing.allocator, &many, "", false, false, false, 40, 0);
     defer freeLines(testing.allocator, none);
     try testing.expectEqual(@as(usize, 0), none.len);
 
     const truncated = try pendingPreview(testing.allocator, &.{}, "partial", true, false, false, 40, 5);
     defer freeLines(testing.allocator, truncated);
-    try testing.expectEqualStrings(" ● partial …", truncated[0]);
+    try testing.expectEqualStrings("▌ ● partial …", truncated[0]);
 }

@@ -220,7 +220,7 @@ const TuiCtx = struct {
         writeOut(self.io, "\n");
         const trimmed = std.mem.trimEnd(u8, body, "\r\n");
         if (trimmed.len == 0) {
-            writeOut(self.io, "  (no output)\n");
+            writeOut(self.io, "    (no output)\n");
             return;
         }
         var it = std.mem.splitScalar(u8, trimmed, '\n');
@@ -231,17 +231,27 @@ const TuiCtx = struct {
                 more = true;
                 break;
             }
-            writeOut(self.io, "  ");
+            writeOut(self.io, tui_render.GUTTER_INDENT);
             writeOut(self.io, line);
             writeOut(self.io, "\n");
             count += 1;
         }
-        if (more) writeOut(self.io, "  … more lines\n");
+        if (more) writeOut(self.io, "    … more lines\n");
     }
 
     fn queueCommitLine(self: *TuiCtx, line: []const u8) void {
         const copy = self.a.dupe(u8, line) catch return;
         self.commit_lines.append(self.a, copy) catch self.a.free(copy);
+    }
+
+    /// Commits a muted system notice under the shared 4-cell gutter (`  · `).
+    fn commitNotice(self: *TuiCtx, text: []const u8) void {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.a);
+        tui_render.appendGutter(self.a, &buf, .notice, self.theme) catch return;
+        tui_render.appendStyled(self.a, &buf, text, .{ .fg = .{ .role = .dim } }, self.theme) catch return;
+        buf.append(self.a, '\n') catch return;
+        self.commitText(false, buf.items);
     }
 
     fn discardDrafts(self: *TuiCtx) void {
@@ -361,14 +371,17 @@ const TuiCtx = struct {
         self.clearBlockLines();
         if (std.mem.trim(u8, source.items, " \t\r\n").len == 0) return;
         const total_cells = @max(self.cols -| 1, 20);
-        const content_cells = total_cells -| 3;
+        const content_cells = total_cells -| tui_render.GUTTER_CELLS;
         const lines = tui_render.renderMarkdownLines(self.a, source.items, content_cells, self.theme, MAX_TUI_BLOCK_BYTES) catch return;
         defer tui_render.freeAnsiLines(self.a, lines);
         if (lines.len == 0) return;
         self.gap();
+        var first_prefix: std.ArrayList(u8) = .empty;
+        defer first_prefix.deinit(self.a);
+        tui_render.appendGutter(self.a, &first_prefix, .assistant, self.theme) catch return;
         for (lines, 0..) |line, i| {
             const first = i == 0 and !self.in_reply;
-            const prefix: []const u8 = if (first) " ● " else "   ";
+            const prefix: []const u8 = if (first) first_prefix.items else tui_render.GUTTER_INDENT;
             if (first) self.in_reply = true;
             self.emitCommitLine(true, prefix, line);
         }
@@ -675,23 +688,26 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
         tc.closeAssistantLine();
         const args = JS.get(data, "args") orelse JS.obj();
         const shown = JS.string(args, "description") orelse JS.string(args, "command") orelse JS.string(data, "name") orelse "";
-        const safe = tui_render.oneLine(tc.a, shown, cols - 4) catch return;
+        const safe = tui_render.oneLine(tc.a, shown, cols -| 5) catch return;
         defer tc.a.free(safe);
         tc.phase = .tool;
         tc.tool_started = core.now();
         tc.clearTool();
         const cmd = JS.string(args, "command") orelse shown;
-        if (tui_render.oneLine(tc.a, cmd, cols - 4)) |label| {
+        if (tui_render.oneLine(tc.a, cmd, cols -| 5)) |label| {
             tc.tool_label = label;
         } else |_| {}
         if (tc.last_output_head) |old| tc.a.free(old);
-        tc.last_output_head = std.fmt.allocPrint(tc.a, "● {s}", .{safe}) catch null;
+        tc.last_output_head = std.fmt.allocPrint(tc.a, "▌ $ {s}", .{safe}) catch null;
         if (tc.last_output_body) |old| {
             tc.a.free(old);
             tc.last_output_body = null;
         }
+        var head: std.ArrayList(u8) = .empty;
+        defer head.deinit(tc.a);
+        tui_render.appendGutter(tc.a, &head, .tool, tc.theme) catch return;
         tc.gap();
-        tc.emitCommitLine(false, "● ", safe);
+        tc.emitCommitLine(false, head.items, safe);
         tc.printed = true;
     } else if (std.mem.eql(u8, kind, "tool_end")) {
         const result = JS.string(data, "result") orelse "";
@@ -699,11 +715,15 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
             if (tc.last_output_body) |old| tc.a.free(old);
             tc.last_output_body = clean;
         } else |_| {}
-        const preview = tui_render.foldToolPreview(tc.a, result, cols - 4) catch return;
+        const preview = tui_render.foldToolPreview(tc.a, result, cols -| 5) catch return;
         defer tc.a.free(preview);
         tc.phase = .thinking;
         tc.clearTool();
-        tc.emitCommitLine(false, "  ", preview);
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(tc.a);
+        body.appendSlice(tc.a, tui_render.GUTTER_INDENT) catch return;
+        tui_render.appendStyled(tc.a, &body, preview, .{ .fg = .{ .role = .dim } }, tc.theme) catch return;
+        tc.emitCommitLine(false, "", body.items);
         tc.printed = true;
     } else if (std.mem.eql(u8, kind, "retry")) {
         const had = tc.partial.items.len > 0 or tc.block_lines.items.len > 0 or tc.summary.items.len > 0;
@@ -711,26 +731,30 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
             tc.discardDrafts();
             tc.in_reply = false;
             tc.gap();
-            tc.commitText(false, "The reply was cut off; it starts again below.\n");
+            tc.commitNotice("The reply was cut off; it starts again below.");
             tc.printed = true;
         }
         const reason = JS.string(data, "reason") orelse "";
         const safe = tui_render.oneLine(tc.a, reason, cols - 16) catch return;
         defer tc.a.free(safe);
-        const line = std.fmt.allocPrint(tc.a, "  retrying: {s}\n", .{safe}) catch return;
-        tc.commitText(false, line);
+        const line = std.fmt.allocPrint(tc.a, "retrying: {s}", .{safe}) catch return;
+        defer tc.a.free(line);
+        tc.commitNotice(line);
     } else if (std.mem.eql(u8, kind, "transcript_edit")) {
-        const line = std.fmt.allocPrint(tc.a, "  ↺ context edited ({d} -> {d} items)\n", .{ JS.intField(data, "before"), JS.intField(data, "after") }) catch return;
-        tc.commitText(false, line);
+        const line = std.fmt.allocPrint(tc.a, "↺ context edited ({d} -> {d} items)", .{ JS.intField(data, "before"), JS.intField(data, "after") }) catch return;
+        defer tc.a.free(line);
+        tc.commitNotice(line);
     } else if (std.mem.eql(u8, kind, "compaction")) {
-        const line = std.fmt.allocPrint(tc.a, "  context compacted ({d} -> {d} items)\n", .{ JS.intField(data, "old_items"), JS.intField(data, "new_items") }) catch return;
-        tc.commitText(false, line);
+        const line = std.fmt.allocPrint(tc.a, "context compacted ({d} -> {d} items)", .{ JS.intField(data, "old_items"), JS.intField(data, "new_items") }) catch return;
+        defer tc.a.free(line);
+        tc.commitNotice(line);
     } else if (std.mem.eql(u8, kind, "compaction_failed")) {
         const err_text = JS.string(data, "error") orelse "";
         const safe = tui_render.oneLine(tc.a, err_text, cols - 24) catch return;
         defer tc.a.free(safe);
-        const line = std.fmt.allocPrint(tc.a, "  compaction failed: {s}\n", .{safe}) catch return;
-        tc.commitText(false, line);
+        const line = std.fmt.allocPrint(tc.a, "compaction failed: {s}", .{safe}) catch return;
+        defer tc.a.free(line);
+        tc.commitNotice(line);
     }
     tc.paintLive();
 }
@@ -1058,7 +1082,9 @@ fn pickModel(ui: *UiCtx) void {
     }
     var items: std.ArrayList(tui_input.PickerItem) = .empty;
     defer items.deinit(a);
-    for (slugs.items) |slug| {
+    var initial: usize = 0;
+    for (slugs.items, 0..) |slug, i| {
+        if (std.mem.eql(u8, slug, current)) initial = i;
         var detail: []const u8 = "";
         if (std.mem.eql(u8, slug, current)) {
             detail = "current model";
@@ -1071,8 +1097,12 @@ fn pickModel(ui: *UiCtx) void {
         }
         items.append(a, .{ .label = slug, .detail = detail }) catch {};
     }
-    const idx = tui_input.pick(io, a, "Choose a model", items.items) orelse return;
-    const chosen = slugs.items[idx];
+    const picked = tui_input.pickFiltered(io, a, "Choose a model", "Used for this session and new ones · type a name the list does not have to use it", items.items, initial, "Use “{}”") orelse return;
+    // JS.putStr stores the string without copying, so the typed name lives in the config.
+    const chosen = switch (picked) {
+        .row => |idx| slugs.items[idx],
+        .typed => |name| name,
+    };
     JS.putStr(a, &ui.agent.cfg.v, "model", chosen) catch {};
     const msg = std.fmt.allocPrint(a, "model: {s}\n", .{chosen}) catch return;
     writeSanitized(io, a, true, msg, 512);
@@ -1753,7 +1783,7 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
     const capture = @min(max_chars *| 4 +| 65536, 4_000_000);
     const shell_path: []const u8 = if (fsutil.exists(io, "/bin/bash")) "/bin/bash" else "/bin/sh";
 
-    writeOut(io, "\n ! ");
+    writeOut(io, "\n▌ ! ");
     writeSanitizedLine(io, a, true, command, 4096);
     const res_opt = std.process.run(a, io, .{
         .argv = &.{ shell_path, "-lc", command },
@@ -1761,7 +1791,7 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
         .stdout_limit = .limited(capture),
         .stderr_limit = .limited(capture),
     }) catch |e| {
-        const msg = std.fmt.allocPrint(a, "  cannot run shell: {s}\n", .{@errorName(e)}) catch "  cannot run shell\n";
+        const msg = std.fmt.allocPrint(a, "    cannot run shell: {s}\n", .{@errorName(e)}) catch "    cannot run shell\n";
         writeSanitizedLine(io, a, true, msg, 2048);
         return;
     };
@@ -1801,13 +1831,13 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
     if (trimmed_out.len > 0) line_count += std.mem.count(u8, trimmed_out, "\n");
     if (line_count > keep) {
         const skipped = line_count - keep;
-        const msg = std.fmt.allocPrint(a, "     … {d} earlier lines\n", .{skipped}) catch "";
+        const msg = std.fmt.allocPrint(a, "    … {d} earlier lines\n", .{skipped}) catch "";
         writeOut(io, msg);
         var it = std.mem.splitScalar(u8, trimmed_out, '\n');
         var idx: usize = 0;
         while (it.next()) |line| {
             if (idx >= skipped) {
-                writeOut(io, "     ");
+                writeOut(io, "    ");
                 writeSanitizedLine(io, a, true, line, 8192);
             }
             idx += 1;
@@ -1815,12 +1845,12 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
     } else if (trimmed_out.len > 0) {
         var it = std.mem.splitScalar(u8, trimmed_out, '\n');
         while (it.next()) |line| {
-            writeOut(io, "     ");
+            writeOut(io, "    ");
             writeSanitizedLine(io, a, true, line, 8192);
         }
     }
     if (rc != 0) {
-        const msg = std.fmt.allocPrint(a, "  exit {d}\n", .{rc}) catch "";
+        const msg = std.fmt.allocPrint(a, "    exit {d}\n", .{rc}) catch "";
         writeOut(io, msg);
     }
     if (share) {
@@ -2204,4 +2234,42 @@ test "reasoning summaries hide by default and only full mode commits them" {
     try testing.expect(std.mem.indexOf(u8, joined.items, " ◇ ") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "Inspected the layout") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "Checking the Markdown path.") != null);
+}
+
+test "transcript blocks carry distinct gutters and blank spacing" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tctx = TuiCtx.init(io, a);
+    defer {
+        tctx.live_active = false;
+        tctx.deinit();
+    }
+    tctx.live_active = true;
+    tctx.cols = 80;
+    tctx.theme = .{ .mode = .true_color, .dark = true };
+    tctx.printed = true;
+
+    // An assistant block starts after a blank separator and carries the assistant gutter.
+    tctx.pushBlockLine("hello **world**");
+    tctx.flushAssistantBlock();
+    try testing.expect(tctx.commit_lines.items.len >= 2);
+    try testing.expectEqualStrings("", tctx.commit_lines.items[0]);
+    const assistant_plain = try tui_render.sanitize(a, tctx.commit_lines.items[1], 4096);
+    try testing.expect(std.mem.startsWith(u8, assistant_plain, "▌ ● hello world"));
+    try testing.expect(std.mem.indexOf(u8, tctx.commit_lines.items[1], "\x1b[") != null);
+
+    // Continuation lines align under the 4-cell gutter without repeating border characters.
+    tctx.in_reply = true;
+    tctx.pushBlockLine("second paragraph");
+    tctx.flushAssistantBlock();
+    const last_commit = tctx.commit_lines.items[tctx.commit_lines.items.len - 1];
+    try testing.expect(std.mem.startsWith(u8, last_commit, tui_render.GUTTER_INDENT));
+
+    // Muted notices use their own dot gutter and stay dim.
+    tctx.commitNotice("context compacted (3 -> 2 items)");
+    const notice = tctx.commit_lines.items[tctx.commit_lines.items.len - 1];
+    const notice_plain = try tui_render.sanitize(a, notice, 4096);
+    try testing.expectEqualStrings("  · context compacted (3 -> 2 items)", notice_plain);
 }

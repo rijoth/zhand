@@ -920,6 +920,118 @@ test "interactive TUI history, Ctrl-R, bracketed paste, CJK, images, secret logi
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
+test "interactive TUI model picker filters models and supports typed names" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-model-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-model-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    const cfg = "{\"model\":\"gpt-6-astra\",\"api_base\":\"http://127.0.0.1:9/v1\",\"auth\":\"none\"}\n";
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+    const cache =
+        \\{"models":{
+        \\  "alpha-one":{"display_name":"Alpha One"},
+        \\  "beta-two":{"display_name":"Beta Two"},
+        \\  "claude-opus-5-5":{"display_name":"Claude Opus"},
+        \\  "claude-sonnet-5-5":{"display_name":"Claude Sonnet"},
+        \\  "delta-three":{"display_name":"Delta Three"},
+        \\  "epsilon-four":{"display_name":"Epsilon Four"},
+        \\  "eta-five":{"display_name":"Eta Five"},
+        \\  "gemini-4-neon":{"display_name":"Gemini Neon"},
+        \\  "iota-seven":{"display_name":"Iota Seven"},
+        \\  "kappa-eight":{"display_name":"Kappa Eight"},
+        \\  "theta-six":{"display_name":"Theta Six"},
+        \\  "zeta-search-model":{"display_name":"Friendly Zeta"}
+        \\}}
+        \\
+    ;
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "models.json" }), cache, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // /model opens a filterable model list with Orig's hint and full catalogue count.
+    mark = buf.items.len;
+    ptySend(pty.master, "/model \r");
+    try ptyExpect(pty.master, &buf, a, "Choose a model", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "type a name the list does not have to use it", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "filter:", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "1 of ", mark, 3000);
+
+    // Typing narrows the rows by label; Down moves within the filtered rows and Enter applies.
+    mark = buf.items.len;
+    ptySend(pty.master, "claude");
+    try ptyExpect(pty.master, &buf, a, "filter: claude", mark, 3000);
+    const filtered = try lastFrame(a, buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, filtered, "claude-opus-5-5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered, "claude-sonnet-5-5") != null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered, "gpt-6-astra") == null);
+    try std.testing.expect(std.mem.indexOf(u8, filtered, "gemini-4-neon") == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[B\r");
+    try ptyExpect(pty.master, &buf, a, "model: claude-sonnet-5-5", mark, 3000);
+
+    // Alt-P opens the same picker; display names/details are searchable as well.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1bp");
+    try ptyExpect(pty.master, &buf, a, "Choose a model", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "friendly");
+    try ptyExpect(pty.master, &buf, a, "filter: friendly", mark, 3000);
+    const by_detail = try lastFrame(a, buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, by_detail, "zeta-search-model") != null);
+    try std.testing.expect(std.mem.indexOf(u8, by_detail, "claude-sonnet-5-5") == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "model: zeta-search-model", mark, 3000);
+
+    // No match shows the typed-model affordance; Backspace edits it and Enter uses the name.
+    mark = buf.items.len;
+    ptySend(pty.master, "/model \r");
+    try ptyExpect(pty.master, &buf, a, "Choose a model", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "custom-model-x");
+    try ptyExpect(pty.master, &buf, a, "Use “custom-model-x”", mark, 3000);
+    const no_match = try lastFrame(a, buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, no_match, "gpt-6-astra") == null);
+    try std.testing.expect(std.mem.indexOf(u8, no_match, "nothing matches") == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x7f");
+    try ptyExpect(pty.master, &buf, a, "Use “custom-model-”", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "z\r");
+    try ptyExpect(pty.master, &buf, a, "model: custom-model-z", mark, 3000);
+
+    // Esc cancels a filtered picker without changing the model.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1bp");
+    try ptyExpect(pty.master, &buf, a, "Choose a model", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "alpha");
+    try ptyExpect(pty.master, &buf, a, "filter: alpha", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "custom-model-z", mark, 3000);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
 test "interactive TUI hides reasoning except in full thinking mode" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -1077,6 +1189,9 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     try ptyExpect(pty.master, &buf, a, "\x1b[1mdone\x1b[0m", mark, 10000);
     // Tool ANSI output was folded/sanitized: no red SGR from the command reaches the terminal.
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[31m") == null);
+    // Committed blocks use the shared 4-cell gutter with distinct assistant/tool markers.
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "▌ ● ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "▌ $ ") != null);
     const change_path = try std.fs.path.join(a, &.{ work, "change.txt" });
     try std.testing.expect(tk.fsutil.exists(io, change_path));
 
@@ -1271,6 +1386,10 @@ test "interactive TUI shows the in-place live pending preview above the input" {
     const idle_again = lastSyncFrame(buf.items, mark);
     try std.testing.expect(std.mem.indexOf(u8, idle_again, "╭") != null);
     try std.testing.expect(std.mem.indexOf(u8, idle_again, "› ") != null);
+    // A blank spacer row above the box keeps the composer visually separate from scrollback.
+    const clear_at = std.mem.indexOf(u8, idle_again, "\x1b[J") orelse return error.TestUnexpectedResult;
+    const box_at = std.mem.indexOfPos(u8, idle_again, clear_at, "╭") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOfScalar(u8, idle_again[clear_at + 3 .. box_at], '\n') != null);
     try std.testing.expect(std.mem.indexOf(u8, idle_again, "gpt-6-astra · max") != null);
     // After the turn, the status bar reports 40k/100k = 40% context (6 of 16 cells filled) and
     // the $0.41 cost computed from gpt-6-astra's built-in rates.

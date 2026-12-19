@@ -115,15 +115,19 @@ Interfaces and tools:
   reasoning summaries (hidden from the conversation by default: `show_thinking=titles` only exposes the streamed step
   title as live activity; `/thinking full` commits `◇` past-tense titles plus dim-italic body, while `titles`/`off` leave
   settled summaries out, matching Orig's `Thread::settle` and `Thread::doing`), folded/sanitized tool previews,
+  subtle transcript framing (a 4-cell left gutter with distinct markers and muted palette accents: `▌ ›` user prompts,
+  `▌ ●` assistant replies, `▌ $` tool calls, `▌ ◇` reasoning and `  · ` notices; dim tool previews/notices, blank lines
+  between turns/blocks, and a blank spacer row above the composer box, with no full-width borders or background tint so
+  committed lines stay clean in native scrollback and copy-paste),
   a full-screen in-place live region (synchronized repaint with finished lines committed above it; the Orig-style boxed
   input and status bar stay visible while idle, and during turns the in-progress reply is previewed as plain wrapped
   text above the box with an activity/tool line; the status bar shows model · effort plus a gradient context-usage bar
   with percentage and session cost),
-  session/model/effort pickers, bounded image attachments (path/data-URL paste or `/attach`, provider-specific image parts), a filtered `/` command drop-down with
+  session/effort pickers plus a filterable model picker (case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (path/data-URL paste or `/attach`, provider-specific image parts), a filtered `/` command drop-down with
   Tab completion and an `@` file/folder completion drop-down (project scan, path ranking, folder drill-down, Tab/Enter insert),
   snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/branch`, in-session `/login`/`/logout`, gated `/race`
   picker/review with explicit apply, permissions/status/session/compact/quit commands, `!`/`!!` shell commands,
-  `?` shortcut help, Alt-P model picker, Ctrl-O full tool output, Ctrl-G `$EDITOR`, Ctrl-L redraw, Ctrl-Z suspend,
+  `?` shortcut help, filterable Alt-P model picker, Ctrl-O full tool output, Ctrl-G `$EDITOR`, Ctrl-L redraw, Ctrl-Z suspend,
   Ctrl-C double-press quit/clear, Ctrl-D delete/quit, and queueing.
 - MCP: stdio JSON-RPC and streamable HTTP transports, handshake, server-request refusal (`-32601`), paginated tools,
   calls, bounded/sanitized descriptors and text/image/audio/resource results, CLI add/list/remove/status/tools/call,
@@ -175,7 +179,7 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
 - Full-screen TUI canvas/widget parity with `Orig/src/tui`: the Phase 10D inline editor, Orig keyboard shortcuts and
   app key handling (multiline editing, word/line motions, filterable Ctrl-R history, boxed input, `?` help, Alt-P,
   Ctrl-O/G/L/Z, Esc clear/rewind, double Ctrl-C, `!`/`!!` shell), CJK cell layout, bracketed paste, Markdown/tool
-  rendering, pickers, image attachments, snapshot/rewind/branch/auth commands, `/race` review, `@` file/folder
+  rendering, left-gutter transcript framing and composer spacing, pickers (including filterable `/model`/Alt-P search and typed custom models), image attachments, snapshot/rewind/branch/auth commands, `/race` review, `@` file/folder
   completion, and the full-screen in-place live region (persistent boxed input/status bar plus the pending reply
   preview above the input during turns) are implemented; other pickers and some lesser original visual panels remain
   simpler, and live typing while a turn runs (message queueing from the keyboard) is not wired into this synchronous
