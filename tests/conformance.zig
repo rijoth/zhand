@@ -1365,6 +1365,7 @@ test "interactive TUI shows the in-place live pending preview above the input" {
     try std.testing.expect(std.mem.indexOf(u8, frame1, "Writing") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame1, "╭") != null);
     try std.testing.expect(std.mem.indexOf(u8, frame1, "gpt-6-astra · max") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame1, work) != null);
     // Before the first response reports usage there is no context bar or cost yet.
     try std.testing.expect(std.mem.indexOf(u8, frame1, "context ") == null);
     try std.testing.expect(std.mem.indexOf(u8, frame1, "$0.") == null);
@@ -1391,6 +1392,7 @@ test "interactive TUI shows the in-place live pending preview above the input" {
     const box_at = std.mem.indexOfPos(u8, idle_again, clear_at, "╭") orelse return error.TestUnexpectedResult;
     try std.testing.expect(std.mem.indexOfScalar(u8, idle_again[clear_at + 3 .. box_at], '\n') != null);
     try std.testing.expect(std.mem.indexOf(u8, idle_again, "gpt-6-astra · max") != null);
+    try std.testing.expect(std.mem.indexOf(u8, idle_again, work) != null);
     // After the turn, the status bar reports 40k/100k = 40% context (6 of 16 cells filled) and
     // the $0.41 cost computed from gpt-6-astra's built-in rates.
     try std.testing.expect(std.mem.indexOf(u8, idle_again, "context ") != null);
@@ -1404,6 +1406,44 @@ test "interactive TUI shows the in-place live pending preview above the input" {
     try group.await(io);
     group_done = true;
     try std.testing.expectEqual(@as(usize, 1), ctx.requests.items.len);
+}
+
+test "interactive TUI footer keeps the workspace root across shell directory changes" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tuiws-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tuiws-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+    const initial = lastSyncFrame(buf.items, 0);
+    try std.testing.expect(std.mem.indexOf(u8, initial, work) != null);
+
+    // A shell command that changes directory only affects its own sub-shell; the persistent footer
+    // continues to report the configured session workspace afterwards.
+    mark = buf.items.len;
+    ptySend(pty.master, "!cd /tmp && pwd\r");
+    try ptyExpect(pty.master, &buf, a, "    /tmp", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "Ask anything", mark, 5000);
+    const after_shell = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, after_shell, work) != null);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
 }
 
 test "interactive TUI @ shows project file/folder completion drop-down" {

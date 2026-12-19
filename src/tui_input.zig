@@ -1362,6 +1362,9 @@ pub fn renderFooterLine(a: Allocator, width_in: usize, model: []const u8, effort
 pub const StatusInfo = struct {
     model: []const u8 = "",
     effort: []const u8 = "",
+    /// Active workspace root shown as a compact dim segment in the footer. Sourced from the
+    /// session config (not a child shell's cwd), so it stays put across `cd`/sub-shell tools.
+    workspace: []const u8 = "",
     /// Share of the context window in use (0..1); null hides the context bar and percentage.
     context_level: ?f64 = null,
     /// Session cost once known and at least $0.01; null hides it.
@@ -1426,9 +1429,70 @@ fn statusCostText(buf: []u8, cost_usd: f64, approx: bool) ![]const u8 {
         std.fmt.bufPrint(buf, "${d:.2}", .{cost_usd});
 }
 
-/// Full-width Orig-style status bar: `  model · effort` left, context bar + percentage and cost
-/// right, degrading like Orig (16-cell bar → 8 → percentage only → drop cost) before falling
-/// back to a truncated left label.
+const WORKSPACE_MAX_CELLS: usize = 40;
+
+/// Keeps the trailing `max_cells` cells of `text` at UTF-8 boundaries.
+fn tailCells(a: Allocator, text: []const u8, max_cells: usize) ![]u8 {
+    if (max_cells == 0) return a.dupe(u8, "");
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(a);
+    var i: usize = 0;
+    while (i < text.len) {
+        try starts.append(a, i);
+        const len = std.unicode.utf8ByteSequenceLength(text[i]) catch 1;
+        i += @min(len, text.len - i);
+    }
+    var k = starts.items.len;
+    var used: usize = 0;
+    while (k > 0) {
+        const st = starts.items[k - 1];
+        const len = std.unicode.utf8ByteSequenceLength(text[st]) catch 1;
+        if (st + len > text.len) break;
+        const cp = std.unicode.utf8Decode(text[st .. st + len]) catch break;
+        const w = render.cellWidth(cp);
+        if (used + w > max_cells) break;
+        used += w;
+        k -= 1;
+    }
+    if (k == starts.items.len) return a.dupe(u8, "");
+    return a.dupe(u8, text[starts.items[k]..]);
+}
+
+/// Fits a workspace path into `max_cells`: the full path when it fits, otherwise an abbreviated
+/// trailing suffix such as `…/Active_Projects/goHand`, keeping the basename's tail at tiny widths.
+pub fn fitWorkspacePath(a: Allocator, path_in: []const u8, max_cells: usize) ![]u8 {
+    if (max_cells == 0) return a.dupe(u8, "");
+    var path = path_in;
+    while (path.len > 1 and path[path.len - 1] == '/') path = path[0 .. path.len - 1];
+    if (path.len == 0) path = "/";
+    if (render.displayWidth(path) <= max_cells) return a.dupe(u8, path);
+    if (max_cells <= 2) return a.dupe(u8, "…");
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(a);
+    if (path[0] != '/') try starts.append(a, 0);
+    for (path, 0..) |ch, i| {
+        if (ch == '/' and i + 1 < path.len and path[i + 1] != '/') try starts.append(a, i + 1);
+    }
+    var best: ?usize = null;
+    var k = starts.items.len;
+    while (k > 0) {
+        k -= 1;
+        const suffix = path[starts.items[k]..];
+        if (2 + render.displayWidth(suffix) <= max_cells) {
+            best = starts.items[k];
+        } else break;
+    }
+    if (best) |st| return std.fmt.allocPrint(a, "…/{s}", .{path[st..]});
+    const base = if (starts.items.len > 0) path[starts.items[starts.items.len - 1]..] else path;
+    const tail = try tailCells(a, base, max_cells - 2);
+    defer a.free(tail);
+    return std.fmt.allocPrint(a, "…/{s}", .{tail});
+}
+
+/// Full-width Orig-style status bar: `  model · effort` left (plus a compact dim workspace path
+/// when available), context bar + percentage and cost right, degrading like Orig (16-cell bar →
+/// 8 → percentage only → drop cost) before falling back to a truncated left label. The workspace
+/// path is abbreviated from the front (`…/repo`) rather than dropped, and stays above hints.
 pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme: render.Theme) ![]u8 {
     const w = @max(width_in, 20);
     const model_clean = try render.oneLine(a, if (status.model.len > 0) status.model else "?", 4096);
@@ -1444,8 +1508,17 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
     else
         null;
     defer if (with_hint) |h| a.free(h);
+    const workspace_clean = if (status.workspace.len > 0)
+        try render.oneLine(a, status.workspace[0..@min(status.workspace.len, 4096)], 4096)
+    else
+        try a.dupe(u8, "");
+    defer a.free(workspace_clean);
+    const has_workspace = workspace_clean.len > 0;
+    const ws_gap = "  ";
+    const ws_gap_w = render.displayWidth(ws_gap);
     const left_plain_w = render.displayWidth(base);
     const left_hint_w = if (with_hint) |h| render.displayWidth(h) else left_plain_w;
+    const hint_w = render.displayWidth(hint_clean);
     const hint_style = if (status.hint_accent) render.Style{ .fg = .{ .role = .accent } } else render.Style{ .fg = .{ .role = .dim } };
     const dim_style = render.Style{ .fg = .{ .role = .dim } };
 
@@ -1468,9 +1541,7 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
 
     for (choices) |choice| {
         if (choice.bar > 0 and status.context_level == null) continue;
-        const show_hint = choice.with_hint and with_hint != null;
-        const left = if (show_hint) with_hint.? else base;
-        const left_w = if (show_hint) left_hint_w else left_plain_w;
+        const show_hint_choice = choice.with_hint and with_hint != null;
         var right_w: usize = 0;
         if (status.context_level) |level| {
             const pct = statusPercent(level);
@@ -1485,8 +1556,44 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
             right_w += cost_w;
         }
         right_w += 1;
+
+        var left_buf: std.ArrayList(u8) = .empty;
+        defer left_buf.deinit(a);
+        var left_w: usize = 0;
+        if (has_workspace) {
+            if (right_w >= w) continue;
+            const available_left = w - right_w - 1;
+            if (available_left < left_plain_w + ws_gap_w + 3) continue;
+            const budget = @min(WORKSPACE_MAX_CELLS, available_left - left_plain_w - ws_gap_w);
+            const ws_path = try fitWorkspacePath(a, workspace_clean, budget);
+            defer a.free(ws_path);
+            const ws_w = render.displayWidth(ws_path);
+            if (ws_w == 0) continue;
+            const base_left_w = left_plain_w + ws_gap_w + ws_w;
+            const show_hint = show_hint_choice and base_left_w + 3 + hint_w <= available_left;
+            left_w = if (show_hint) base_left_w + 3 + hint_w else base_left_w;
+            if (left_w + right_w + 1 > w) continue;
+            try render.appendStyled(a, &left_buf, base, dim_style, theme);
+            try render.appendStyled(a, &left_buf, ws_gap, dim_style, theme);
+            try render.appendStyled(a, &left_buf, ws_path, dim_style, theme);
+            if (show_hint) {
+                try render.appendStyled(a, &left_buf, "   ", dim_style, theme);
+                try render.appendStyled(a, &left_buf, hint_clean, hint_style, theme);
+            }
+        } else {
+            const show_hint = show_hint_choice;
+            const left = if (show_hint) with_hint.? else base;
+            left_w = if (show_hint) left_hint_w else left_plain_w;
+            if (left_w + right_w + 1 > w) continue;
+            if (show_hint) {
+                try render.appendStyled(a, &left_buf, base, dim_style, theme);
+                try render.appendStyled(a, &left_buf, "   ", dim_style, theme);
+                try render.appendStyled(a, &left_buf, hint_clean, hint_style, theme);
+            } else {
+                try render.appendStyled(a, &left_buf, left, dim_style, theme);
+            }
+        }
         const used = left_w + right_w;
-        if (used + 1 > w) continue;
 
         var right: std.ArrayList(u8) = .empty;
         defer right.deinit(a);
@@ -1511,17 +1618,31 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
         try right.append(a, ' ');
         var out: std.ArrayList(u8) = .empty;
         errdefer out.deinit(a);
-        if (show_hint) {
-            const base_w = left_plain_w;
-            try render.appendStyled(a, &out, base, dim_style, theme);
-            try render.appendStyled(a, &out, "   ", dim_style, theme);
-            try render.appendStyled(a, &out, hint_clean, hint_style, theme);
-            _ = base_w;
-        } else {
-            try render.appendStyled(a, &out, left, dim_style, theme);
-        }
+        try out.appendSlice(a, left_buf.items);
         for (0..w - used) |_| try out.append(a, ' ');
         try out.appendSlice(a, right.items);
+        return out.toOwnedSlice(a);
+    }
+
+    if (has_workspace) {
+        var out: std.ArrayList(u8) = .empty;
+        errdefer out.deinit(a);
+        const ws_budget = w -| left_plain_w -| ws_gap_w;
+        if (ws_budget >= 3) {
+            const ws_path = try fitWorkspacePath(a, workspace_clean, @min(WORKSPACE_MAX_CELLS, ws_budget));
+            defer a.free(ws_path);
+            if (left_plain_w + ws_gap_w + render.displayWidth(ws_path) <= w) {
+                try render.appendStyled(a, &out, base, dim_style, theme);
+                try render.appendStyled(a, &out, ws_gap, dim_style, theme);
+                try render.appendStyled(a, &out, ws_path, dim_style, theme);
+                return out.toOwnedSlice(a);
+            }
+        }
+        // At very narrow widths keep the project scope visible rather than only the model name.
+        const ws_path = try fitWorkspacePath(a, workspace_clean, w -| 2);
+        defer a.free(ws_path);
+        try render.appendStyled(a, &out, "  ", dim_style, theme);
+        try render.appendStyled(a, &out, ws_path, dim_style, theme);
         return out.toOwnedSlice(a);
     }
 
@@ -2514,7 +2635,7 @@ pub const InputStyle = struct {
 
 fn styleStatus(style: InputStyle) StatusInfo {
     const st = style.status;
-    if (st.model.len > 0 or st.effort.len > 0 or st.context_level != null or st.cost_usd != null or st.hint.len > 0) return st;
+    if (st.model.len > 0 or st.effort.len > 0 or st.workspace.len > 0 or st.context_level != null or st.cost_usd != null or st.hint.len > 0) return st;
     return .{ .model = style.model, .effort = style.effort };
 }
 
@@ -3856,6 +3977,85 @@ test "status bar handles tiny context, clamping, approx cost and sanitized label
     try testing.expect(std.mem.indexOf(u8, full_plain, "31mmodel") == null);
     try testing.expect(std.mem.indexOf(u8, full_plain, "100%") != null);
     try testing.expectEqual(@as(usize, 16), std.mem.count(u8, full_plain, "━"));
+}
+
+test "status bar shows a compact workspace path that survives width degradation" {
+    const theme = render.Theme{ .mode = .true_color, .dark = true };
+    const status = StatusInfo{
+        .model = "deepseek-v4.1-flash",
+        .effort = "max",
+        .workspace = "/home/rijo/Projects/Active_Projects/goHand",
+        .context_level = 0.42,
+        .cost_usd = 0.12,
+        .hint = "? for shortcuts",
+    };
+
+    const wide = try renderStatusBar(testing.allocator, 120, status, theme);
+    defer testing.allocator.free(wide);
+    const wide_plain = try render.sanitize(testing.allocator, wide, 8192);
+    defer testing.allocator.free(wide_plain);
+    try testing.expectEqual(@as(usize, 120), render.displayWidth(wide_plain));
+    try testing.expect(std.mem.indexOf(u8, wide_plain, "…/rijo/Projects/Active_Projects/goHand") != null);
+
+    const compact = try renderStatusBar(testing.allocator, 80, status, theme);
+    defer testing.allocator.free(compact);
+    const compact_plain = try render.sanitize(testing.allocator, compact, 8192);
+    defer testing.allocator.free(compact_plain);
+    try testing.expectEqual(@as(usize, 80), render.displayWidth(compact_plain));
+    try testing.expect(std.mem.indexOf(u8, compact_plain, "…/goHand") != null);
+    try testing.expect(std.mem.indexOf(u8, compact_plain, "context ") != null);
+    // The workspace stays visible while the hint yields space.
+    try testing.expect(std.mem.indexOf(u8, compact_plain, "? for shortcuts") == null);
+
+    const narrow = try renderStatusBar(testing.allocator, 60, status, theme);
+    defer testing.allocator.free(narrow);
+    const narrow_plain = try render.sanitize(testing.allocator, narrow, 8192);
+    defer testing.allocator.free(narrow_plain);
+    try testing.expectEqual(@as(usize, 60), render.displayWidth(narrow_plain));
+    try testing.expect(std.mem.indexOf(u8, narrow_plain, "…/goHand") != null);
+    try testing.expect(std.mem.indexOf(u8, narrow_plain, "42% context") != null);
+
+    const tight = try renderStatusBar(testing.allocator, 40, status, theme);
+    defer testing.allocator.free(tight);
+    const tight_plain = try render.sanitize(testing.allocator, tight, 8192);
+    defer testing.allocator.free(tight_plain);
+    try testing.expect(render.displayWidth(tight_plain) <= 40);
+    try testing.expect(std.mem.indexOf(u8, tight_plain, "…/goHand") != null);
+
+    const short = StatusInfo{ .model = "m", .effort = "high", .workspace = "/tmp/demo/project", .hint = "? for shortcuts" };
+    const hint_line = try renderStatusBar(testing.allocator, 40, short, theme);
+    defer testing.allocator.free(hint_line);
+    const hint_plain = try render.sanitize(testing.allocator, hint_line, 4096);
+    defer testing.allocator.free(hint_plain);
+    try testing.expectEqual(@as(usize, 40), render.displayWidth(hint_plain));
+    try testing.expect(std.mem.indexOf(u8, hint_plain, "/tmp/demo/project") != null);
+    try testing.expect(std.mem.indexOf(u8, hint_plain, "? for shortcuts") == null);
+
+    // Paths are abbreviated at component boundaries or by keeping the basename tail, never split
+    // through UTF-8 cells.
+    const tail = try fitWorkspacePath(testing.allocator, "/tmp/zhand-conf-tui5-work-abc123", 12);
+    defer testing.allocator.free(tail);
+    try testing.expect(render.displayWidth(tail) <= 12);
+    try testing.expect(std.mem.startsWith(u8, tail, "…/"));
+    try testing.expect(std.mem.indexOf(u8, tail, "abc123") != null);
+    const comps = try fitWorkspacePath(testing.allocator, "/a/b/c", 5);
+    defer testing.allocator.free(comps);
+    try testing.expectEqualStrings("…/b/c", comps);
+    const trimmed = try fitWorkspacePath(testing.allocator, "/work/project/", 30);
+    defer testing.allocator.free(trimmed);
+    try testing.expectEqualStrings("/work/project", trimmed);
+
+    const workspace_only = styleStatus(.{ .status = .{ .workspace = "/tmp/demo/project" } });
+    try testing.expectEqualStrings("/tmp/demo/project", workspace_only.workspace);
+
+    const dirty = StatusInfo{ .model = "m", .effort = "high", .workspace = "bad\x1b[31m/proj\nX" };
+    const dirty_line = try renderStatusBar(testing.allocator, 80, dirty, theme);
+    defer testing.allocator.free(dirty_line);
+    const dirty_plain = try render.sanitize(testing.allocator, dirty_line, 4096);
+    defer testing.allocator.free(dirty_plain);
+    try testing.expect(std.mem.indexOf(u8, dirty_plain, "bad/proj X") != null);
+    try testing.expect(std.mem.indexOf(u8, dirty_line, "31m") == null);
+    try testing.expect(std.mem.indexOfScalar(u8, dirty_plain, '\n') == null);
 }
 
 test "FileIndex ranks @ matches, skips generated trees and caches the scan" {

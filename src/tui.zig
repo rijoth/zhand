@@ -109,9 +109,9 @@ fn statusFromValues(
     return st;
 }
 
-fn statusFromAgent(ag: *const agent_mod.Agent) tui_input.StatusInfo {
+fn statusFromAgent(ag: *const agent_mod.Agent, fallback_workspace: []const u8) tui_input.StatusInfo {
     const cost_known = if (JS.get(ag.meta, "cost_known")) |v| JS.truthy(v) else true;
-    return statusFromValues(
+    var st = statusFromValues(
         ag.cfg.text("model"),
         ag.cfg.text("reasoning_effort"),
         ag.cfg.number("context_window"),
@@ -121,6 +121,10 @@ fn statusFromAgent(ag: *const agent_mod.Agent) tui_input.StatusInfo {
         JS.numberField(ag.meta, "cost_usd") orelse 0,
         JS.string(ag.meta, "auth"),
     );
+    // The configured session workdir is authoritative; child shells or tools changing directory
+    // cannot move the workspace scope shown in the persistent footer.
+    st.workspace = if (ag.cfg.text("workdir")) |w| (if (w.len > 0) w else fallback_workspace) else fallback_workspace;
+    return st;
 }
 
 const TuiCtx = struct {
@@ -159,8 +163,10 @@ const TuiCtx = struct {
     model: []const u8 = "",
     effort: []const u8 = "",
     /// Live agent for the status bar's context/cost values and config; null falls back to
-    /// `model`/`effort` only.
+    /// `model`/`effort` and the launch cwd.
     agent: ?*agent_mod.Agent = null,
+    /// Launch cwd used when a session config has no explicit `workdir`.
+    cwd: []const u8 = "",
     tool_label: ?[]u8 = null,
     tool_started: f64 = 0,
     /// The last tool's header and full sanitized output, for ctrl+o.
@@ -573,7 +579,7 @@ const TuiCtx = struct {
         if (self.buildActivity(ar, w)) |line| busy.append(ar, line) catch {} else |_| {}
         const tool_opt = self.buildToolLine(ar, w) catch null;
         if (tool_opt) |line| busy.append(ar, line) catch {};
-        const status = if (self.agent) |ag| statusFromAgent(ag) else tui_input.StatusInfo{ .model = self.model, .effort = self.effort };
+        const status = if (self.agent) |ag| statusFromAgent(ag, self.cwd) else tui_input.StatusInfo{ .model = self.model, .effort = self.effort, .workspace = self.cwd };
         const footer = tui_input.renderStatusBar(ar, w, status, self.theme) catch null;
         const footer_count: usize = if (footer != null) 1 else 0;
         const fixed = box.lines.len + footer_count + busy.items.len;
@@ -1919,6 +1925,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         return 1;
     };
     var tctx = TuiCtx.init(io, a);
+    tctx.cwd = cwd;
     defer tctx.deinit();
     const tui_settings = settings.loadSettings(io, a);
     tctx.theme = tui_render.detectTheme(if (JS.string(tui_settings, "theme")) |t| t else null);
@@ -1961,7 +1968,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 std.fmt.allocPrint(a, "› [{d} image{s}] ", .{ attachments.items.len, if (attachments.items.len == 1) "" else "s" }) catch "› ";
             const initial = prefill orelse "";
             prefill = null;
-            const status = statusFromAgent(&agent);
+            const status = statusFromAgent(&agent, cwd);
             switch (tui_input.readLineEventStyled(io, a, prompt, &history, true, initial, .{
                 .theme = tctx.theme,
                 .status = status,
@@ -2186,6 +2193,23 @@ test "status values mirror Orig context and cost visibility rules" {
     try testing.expect(statusFromValues("m", "", 100, 10, true, 0, 0.12, null).cost_usd == null);
     try testing.expect(statusFromValues("m", "", 100, 10, true, 7, 0.009, null).cost_usd == null);
     try testing.expect(statusFromValues("m", "", 100, 10, true, 7, 0.01, null).cost_usd != null);
+}
+
+test "status workspace follows configured session workdir rather than process cwd" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-tui-ws-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    defer fsutil.removeTree(io, root);
+    fsutil.makePath(io, root);
+    var ag = try agent_mod.Agent.init(io, a, root);
+    try ag.cfg.set("workdir", JS.str("/tmp/workspace-from-config"));
+    const st = statusFromAgent(&ag, "/process/cwd");
+    try testing.expectEqualStrings("/tmp/workspace-from-config", st.workspace);
+    try ag.cfg.set("workdir", JS.str(""));
+    const fallback = statusFromAgent(&ag, "/process/cwd");
+    try testing.expectEqualStrings("/process/cwd", fallback.workspace);
 }
 
 test "reasoning summaries hide by default and only full mode commits them" {

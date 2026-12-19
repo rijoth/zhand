@@ -121,8 +121,9 @@ Interfaces and tools:
   committed lines stay clean in native scrollback and copy-paste),
   a full-screen in-place live region (synchronized repaint with finished lines committed above it; the Orig-style boxed
   input and status bar stay visible while idle, and during turns the in-progress reply is previewed as plain wrapped
-  text above the box with an activity/tool line; the status bar shows model · effort plus a gradient context-usage bar
-  with percentage and session cost),
+  text above the box with an activity/tool line; the status bar shows model · effort, a compact dim workspace-root
+  path taken from the session config (abbreviated from the front like `…/repo` when narrow and unaffected by child
+  shells changing directory), plus a gradient context-usage bar with percentage and session cost),
   session/effort pickers plus a filterable model picker (case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (path/data-URL paste or `/attach`, provider-specific image parts), a filtered `/` command drop-down with
   Tab completion and an `@` file/folder completion drop-down (project scan, path ranking, folder drill-down, Tab/Enter insert),
   snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/branch`, in-session `/login`/`/logout`, gated `/race`
