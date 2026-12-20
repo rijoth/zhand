@@ -880,6 +880,49 @@ test "interactive TUI shows, filters and completes the slash command menu" {
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
+test "interactive TUI resizing the terminal resets the live region and redraws the composer" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-resize-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-resize-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    const mark = buf.items.len;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // Narrow the PTY to 60 columns; the old 100-column live area reflows, so the TUI must
+    // clear the viewport before drawing the new composer border.
+    const resize_mark = buf.items.len;
+    var ws = winsize_c{ .ws_row = 18, .ws_col = 60, .ws_xpixel = 0, .ws_ypixel = 0 };
+    _ = c.ioctl(pty.master, TIOCSWINSZ, &ws);
+    std.posix.kill(pty.pid, .WINCH) catch {};
+    try ptyExpect(pty.master, &buf, a, "\x1b[2J\x1b[H", resize_mark, 3000);
+    var narrow_border: std.ArrayList(u8) = .empty;
+    for (0..56) |_| try narrow_border.appendSlice(a, "─");
+    try ptyExpect(pty.master, &buf, a, narrow_border.items, resize_mark, 3000);
+    var wide_border: std.ArrayList(u8) = .empty;
+    for (0..96) |_| try wide_border.appendSlice(a, "─");
+    const frame = try lastFrame(a, buf.items, resize_mark);
+    try std.testing.expect(std.mem.indexOf(u8, frame, narrow_border.items) != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, wide_border.items) == null);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
 test "interactive TUI history, Ctrl-R, bracketed paste, CJK, images, secret login and branch" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

@@ -1052,7 +1052,7 @@ const TuiCtx = struct {
         var commits: std.ArrayList([]const u8) = .empty;
         for (self.commit_lines.items) |line| commits.append(ar, line) catch {};
         const cursor: ?tui_input.Cursor = if (cursor_row) |r| .{ .row = r, .col = cursor_col } else null;
-        self.screen.paint(self.io, commits.items, live_slice, cursor);
+        self.screen.paint(self.io, size, commits.items, live_slice, cursor);
         self.freeCommits();
     }
 
@@ -1064,7 +1064,7 @@ const TuiCtx = struct {
         const ar = arena_state.allocator();
         var commits: std.ArrayList([]const u8) = .empty;
         for (self.commit_lines.items) |line| commits.append(ar, line) catch {};
-        self.screen.paint(self.io, commits.items, &.{}, null);
+        self.screen.paint(self.io, tui_input.terminalSize(), commits.items, &.{}, null);
         self.freeCommits();
         self.live_active = false;
     }
@@ -1127,7 +1127,7 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
     var next_live_paint = core.now() + LIVE_FRAME_S;
     var chunk: [256]u8 = undefined;
     while (!ti.stop.load(.acquire)) {
-        if (core.now() >= next_live_paint) {
+        if (tui_input.takeResized() or core.now() >= next_live_paint) {
             tc.lockUi();
             tc.paintLiveLocked();
             tc.unlockUi();

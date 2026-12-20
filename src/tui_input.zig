@@ -1173,14 +1173,21 @@ pub const PaintResult = struct { bytes: []u8, cursor_row: usize };
 
 /// Orig's Screen::paint as bytes: synchronized update, move to the top of the previous live
 /// area, clear it, print finished lines above it, then draw the live region in place and leave
-/// the cursor at `cursor` (hidden when there is none).
-pub fn paintScreenBytes(a: Allocator, cursor_row_in: usize, commit: []const []const u8, live: []const []const u8, cursor: ?Cursor) !PaintResult {
+/// the cursor at `cursor` (hidden when there is none). `reset_screen` repaints from a clean
+/// viewport instead (used when a resize reflowed the previous live area so its top row can no
+/// longer be found by moving up `cursor_row_in`).
+pub fn paintScreenBytes(a: Allocator, cursor_row_in: usize, commit: []const []const u8, live: []const []const u8, cursor: ?Cursor, reset_screen: bool) !PaintResult {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    try out.appendSlice(a, "\x1b[?2026h\x1b[?25l\r");
-    if (cursor_row_in > 0) {
-        var buf: [32]u8 = undefined;
-        try out.appendSlice(a, std.fmt.bufPrint(&buf, "\x1b[{d}A", .{cursor_row_in}) catch "");
+    try out.appendSlice(a, "\x1b[?2026h\x1b[?25l");
+    if (reset_screen) {
+        try out.appendSlice(a, "\x1b[2J\x1b[H");
+    } else {
+        try out.append(a, '\r');
+        if (cursor_row_in > 0) {
+            var buf: [32]u8 = undefined;
+            try out.appendSlice(a, std.fmt.bufPrint(&buf, "\x1b[{d}A", .{cursor_row_in}) catch "");
+        }
     }
     try out.appendSlice(a, "\x1b[J");
     for (commit) |line| {
@@ -1229,24 +1236,42 @@ pub fn clearScreenBytes(a: Allocator, cursor_row_in: usize) ![]u8 {
 }
 
 /// The bottom live region's painter: finished lines scroll above it, the live area is redrawn
-/// in place on each frame (Orig's `Screen`).
+/// in place on each frame (Orig's `Screen`). A terminal resize reflows the screen, so the old
+/// live area's top row can no longer be located from `cursor_row`; the next frame clears the
+/// viewport and draws from the top-left instead of leaving stale borders above the live UI.
 pub const Screen = struct {
     cursor_row: usize = 0,
+    cols: usize = 0,
+    rows: usize = 0,
+    /// Whether the last frame drew a live region whose rows may need erasing after resize.
+    had_live: bool = false,
 
-    pub fn paint(self: *Screen, io: Io, commit: []const []const u8, live: []const []const u8, cursor: ?Cursor) void {
+    pub fn paint(self: *Screen, io: Io, size: Size, commit: []const []const u8, live: []const []const u8, cursor: ?Cursor) void {
         var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena_state.deinit();
-        const res = paintScreenBytes(arena_state.allocator(), self.cursor_row, commit, live, cursor) catch return;
+        const resized = self.had_live and (self.cols != size.cols or self.rows != size.rows);
+        const res = paintScreenBytes(arena_state.allocator(), self.cursor_row, commit, live, cursor, resized) catch return;
         stdoutWrite(io, res.bytes);
         self.cursor_row = res.cursor_row;
+        self.cols = size.cols;
+        self.rows = size.rows;
+        self.had_live = live.len > 0;
     }
 
     pub fn clear(self: *Screen, io: Io) void {
         var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
         defer arena_state.deinit();
-        const bytes = clearScreenBytes(arena_state.allocator(), self.cursor_row) catch return;
-        stdoutWrite(io, bytes);
+        const size = terminalSize();
+        const resized = self.had_live and (self.cols != size.cols or self.rows != size.rows);
+        const bytes = if (resized)
+            paintScreenBytes(arena_state.allocator(), 0, &.{}, &.{}, null, true) catch return
+        else
+            PaintResult{ .bytes = clearScreenBytes(arena_state.allocator(), self.cursor_row) catch return, .cursor_row = 0 };
+        stdoutWrite(io, bytes.bytes);
         self.cursor_row = 0;
+        self.cols = size.cols;
+        self.rows = size.rows;
+        self.had_live = false;
     }
 };
 
@@ -1786,6 +1811,29 @@ fn stdoutWrite(io: Io, bytes: []const u8) void {
     Io.File.stdout().writeStreamingAll(io, bytes) catch {};
 }
 
+var resize_pending = std.atomic.Value(bool).init(false);
+var resize_handler_installed = std.atomic.Value(bool).init(false);
+
+fn onWinch(_: std.posix.SIG) callconv(.c) void {
+    resize_pending.store(true, .release);
+}
+
+/// Arms SIGWINCH delivery for resize-aware repaints (raw-mode TUI entry).
+fn ensureResizeHandler() void {
+    if (resize_handler_installed.swap(true, .acq_rel)) return;
+    var act: std.posix.Sigaction = .{
+        .handler = .{ .handler = onWinch },
+        .mask = std.posix.sigemptyset(),
+        .flags = std.posix.SA.RESTART,
+    };
+    std.posix.sigaction(std.posix.SIG.WINCH, &act, null);
+}
+
+/// True once after the terminal reports a size change via SIGWINCH.
+pub fn takeResized() bool {
+    return resize_pending.swap(false, .acq_rel);
+}
+
 pub fn isTty() bool {
     return c.isatty(0) == 1 and c.isatty(1) == 1;
 }
@@ -1819,6 +1867,7 @@ pub const RawMode = struct {
         raw.cc[@intFromEnum(c.V.MIN)] = 1;
         raw.cc[@intFromEnum(c.V.TIME)] = 0;
         try std.posix.tcsetattr(0, .NOW, raw);
+        ensureResizeHandler();
         return .{ .saved = saved };
     }
 
@@ -2109,7 +2158,7 @@ fn redraw(io: Io, prompt_base: []const u8, history: *const History, editor: *con
         const lines = renderHistoryPickerLines(ar, picker, history, width, height, state.theme) catch return;
         const max_rows = @max(height -| 1, 3);
         const shown = if (lines.len > max_rows) lines[lines.len - max_rows ..] else lines;
-        state.screen.paint(io, &.{}, shown, null);
+        state.screen.paint(io, size, &.{}, shown, null);
         return;
     }
     const hint = "Ask anything · / commands · @ files";
@@ -2156,7 +2205,7 @@ fn redraw(io: Io, prompt_base: []const u8, history: *const History, editor: *con
         if (cursor_row) |r| cursor_row = if (r >= cut) r - cut else null;
     }
     const cursor: ?Cursor = if (cursor_row) |r| .{ .row = r, .col = box.cursor_col } else null;
-    state.screen.paint(io, &.{}, live_slice, cursor);
+    state.screen.paint(io, size, &.{}, live_slice, cursor);
 }
 
 fn handlePickerKey(a: Allocator, history: *const History, editor: *LineEditor, menu: *Menu, picker: *HistoryPicker, key: Key) void {
@@ -2830,15 +2879,16 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
 
     redraw(io, prompt, history, &editor, &menu, &picker, &state);
     while (true) {
-        if (state.flash.items.len > 0) {
-            if (!waitReadable(50)) {
-                if (core.now() >= state.flash_until) {
-                    state.flash.clearRetainingCapacity();
-                    redraw(io, prompt, history, &editor, &menu, &picker, &state);
-                }
-                continue;
-            }
+        if (takeResized()) {
+            redraw(io, prompt, history, &editor, &menu, &picker, &state);
+            continue;
         }
+        if (state.flash.items.len > 0 and core.now() >= state.flash_until) {
+            state.flash.clearRetainingCapacity();
+            redraw(io, prompt, history, &editor, &menu, &picker, &state);
+        }
+        // Poll with a short timeout so a SIGWINCH repaints on an otherwise idle prompt.
+        if (!waitReadable(50)) continue;
         const n = readBytes(&chunk) orelse {
             state.screen.clear(io);
             return .eof;
@@ -3951,19 +4001,24 @@ test "screen painter redraws the live area in place and restores cursor" {
     const a = arena.allocator();
     const commit = [_][]const u8{ "above", "" };
     const live = [_][]const u8{ "pending", "input", "footer" };
-    const first = try paintScreenBytes(a, 0, &commit, &live, .{ .row = 1, .col = 2 });
+    const first = try paintScreenBytes(a, 0, &commit, &live, .{ .row = 1, .col = 2 }, false);
     try testing.expect(std.mem.startsWith(u8, first.bytes, "\x1b[?2026h\x1b[?25l\r\x1b[J"));
     try testing.expect(std.mem.indexOf(u8, first.bytes, "above\r\n\r\npending\r\ninput\r\nfooter") != null);
     try testing.expect(std.mem.indexOf(u8, first.bytes, "\x1b[1A\r\x1b[2C\x1b[?25h\x1b[?2026l") != null);
     try testing.expectEqual(@as(usize, 1), first.cursor_row);
 
     // The next frame starts by moving up only to the row the cursor was left on.
-    const second = try paintScreenBytes(a, first.cursor_row, &.{}, &.{"fresh"}, null);
+    const second = try paintScreenBytes(a, first.cursor_row, &.{}, &.{"fresh"}, null, false);
     try testing.expect(std.mem.startsWith(u8, second.bytes, "\x1b[?2026h\x1b[?25l\r\x1b[1A\x1b[Jfresh\x1b[?2026l"));
     try testing.expectEqual(@as(usize, 0), second.cursor_row);
 
+    // After a resize the old live rows reflowed, so start from a cleared viewport.
+    const reset = try paintScreenBytes(a, 1, &.{}, &live, .{ .row = 1, .col = 2 }, true);
+    try testing.expect(std.mem.startsWith(u8, reset.bytes, "\x1b[?2026h\x1b[?25l\x1b[2J\x1b[H\x1b[Jpending\r\ninput\r\nfooter"));
+    try testing.expectEqual(@as(usize, 1), reset.cursor_row);
+
     // Clearing an empty live region shows the cursor again.
-    const done = try paintScreenBytes(a, 0, &commit, &.{}, null);
+    const done = try paintScreenBytes(a, 0, &commit, &.{}, null, false);
     try testing.expect(std.mem.endsWith(u8, done.bytes, "above\r\n\r\n\x1b[?25h\x1b[?2026l"));
     try testing.expectEqual(@as(usize, 0), done.cursor_row);
 

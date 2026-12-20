@@ -143,7 +143,8 @@ Interfaces and tools:
   truncated paths/metadata on narrow ones, with no tagline, outer border, or background fill),
   a full-screen in-place live region (synchronized repaint with finished lines committed above it; the Orig-style boxed
   input and status bar stay visible while idle, and during turns the in-progress reply is previewed as plain wrapped
-  text above the box with an activity/tool line; the composer border reports state at a glance — dim gray when the
+  text above the box with an activity/tool line; terminal resizes trigger an immediate viewport reset/repaint so
+  reflowed old border/status rows never linger above the live UI; the composer border reports state at a glance — dim gray when the
   terminal is idle/unfocused, accent when focused, amber while the agent runs, and green once a message is queued —
   using terminal focus reports (CSI ? 1004) and failing safe to focused when the terminal does not support them; the
   status bar shows model · effort, a compact dim workspace-root
