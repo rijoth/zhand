@@ -4,7 +4,7 @@
 |---|---|
 | Status | Actionable engineering roadmap; no implementation started |
 | Design basis | [`DESIGN_DOC.MD`](DESIGN_DOC.MD), especially §§6–29 and ADRs 001–018 |
-| Reference baseline | the reference tree commit `c157660`, TokenCode v0.1.0; 184 existing tests pass |
+| Reference baseline | the FreeHand reference tree commit `c157660`; 184 existing tests pass |
 | Compiler | Zig 0.16.0, pinned |
 | Roadmap shape | 12 phases (0–11), split from the suggested 11-phase outline so complete single-agent parity (Phase 7) precedes proposed orchestration |
 | First shippable parity point | End of Phase 7 / Milestone M4; proposed Phase 10 features are optional after that |
@@ -1008,7 +1008,7 @@ Global DoD plus proposed M6 race gate; no parity regression with flag off; all r
 | Field | Value |
 |---|---|
 | Depends on | Phase 7; 10A/10B can run after 7; 10C/10D orchestration integrations also need Phases 8–9 as noted |
-| Unlocks | Optional product integrations beyond the original TokenCode |
+| Unlocks | Optional product integrations beyond the original FreeHand |
 | Relative effort | XL overall; each subphase is independently gated |
 | Primary modules | typed built-ins under `tools/builtin`, sandbox adapters, `web` API v1/SSE, `protocol/{a2a,sdk}`, `workflow`, integration adapters, advanced TUI/UI improvements |
 | Proposed work | **All of this phase** |
@@ -1155,7 +1155,7 @@ Cross-cutting: `src/core/*` ownership/cancellation/events review, `src/process/*
 - **11.6 Compatibility/upgrade validation.** Run checked-in goldens + optional differential against the reference FreeHand + cross-directory resume using v1 shared home. Verify mixed-version file handling (Rust/FreeHand reading Zig files), v2 sidecar isolation, auth refresh interop, trace reader compatibility. Write upgrade/migration/rollback and downgrade-limitations docs (especially if v2 features used, newer schemas, default permission changes).
 - **11.7 Platform scope.** Finalize Linux/macOS packaging and CI. If Windows is in the release scope, execute a separate portability subproject (not a checkbox here): path/case/ACL/locks, console signals, ConPTY, Windows process/Job Object/sandbox, shell tool semantics, Git, web server, tests. It may ship as a later release if Q3 says so. The existing macOS and Android wrapper behavior is already preserved in Phase 7D; new iOS/desktop shells or broader mobile productization remain out unless separately scoped; web assets remain embeddable for a wrapper.
 - **11.8 Packaging/distribution.** Reproducible release builds, version/commit metadata, static/runtime dependency declaration, embedded asset licenses, no debug secrets, deterministic-ish build notes, checksums/signatures where distribution requires, install/update docs. No auto-update service unless separately designed/security-reviewed.
-- **11.9 Documentation and release notes.** User migration guide from Rust TokenCode to `zhand`: session compatibility, new default/security profile, changed mechanisms (in-process turns, TERM grace kill, Ctrl-C semantics), commands parity/known gaps, experimental flags, data locations. Maintain feature matrix statuses, ADR decisions/open questions resolved. Security guide and threat model pointer.
+- **11.9 Documentation and release notes.** User migration guide from the Rust FreeHand reference implementation to `zhand`: session compatibility, new default/security profile, changed mechanisms (in-process turns, TERM grace kill, Ctrl-C semantics), commands parity/known gaps, experimental flags, data locations. Maintain feature matrix statuses, ADR decisions/open questions resolved. Security guide and threat model pointer.
 - **11.10 Release gates and rollback.** Freeze scope, run full CI matrix/blocks, sign release checklist, tag candidate, smoke test install on supported platforms, verify rollback of migration/backups and no writes to reference. Publish known issues/deferred list.
 
 **Deliverables**

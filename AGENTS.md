@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Native Zig implementation of the TokenCode / FreeHand coding agent, built as `zhand` (a small terminal coding agent with one editable transcript, one `bash` tool, and one loop).
+Native Zig implementation of the FreeHand coding agent, built as `zhand` (a small terminal coding agent with one editable transcript, one `bash` tool, and one loop).
 
 ## Setup
 

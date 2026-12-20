@@ -4,10 +4,10 @@
 |---|---|
 | Status | Architectural redesign; no Zig application code implemented |
 | Design date | 2026-12-18 |
-| Reference implementation | the reference tree at commit `c157660` (TokenCode v0.1.0, Rust port of FreeHand) |
+| Reference implementation | the FreeHand reference tree at commit `c157660` (Rust) |
 | Selected compiler | Zig 0.16.0 (`/home/rijo/.zvm/0.16.0/zig`) |
 | Companion document | [`IMPLEMENTATION_PLAN.MD`](IMPLEMENTATION_PLAN.MD) |
-| Scope | Design for a native Zig implementation named `zhand`, preserving real TokenCode behavior and explicitly separating proposed capabilities |
+| Scope | Design for a native Zig implementation named `zhand`, preserving real FreeHand behavior and explicitly separating proposed capabilities |
 
 > **Evidence rule used in this document.** Everything in the “existing” sections was verified from the reference `src`, the reference `tests`, the reference `web`, and the existing suite (184 tests passed with build output outside the reference tree). Multi-agent orchestration, `/race`, A2A, workflows, SDKs, a general permission engine, and typed built-in tools other than `bash` do **not** exist in this reference revision. They are designed below as **proposed extensions** and are never presented as parity requirements.
 
@@ -15,7 +15,7 @@
 
 ## 1. Executive summary
 
-zhand preserves the deliberately small TokenCode terminal coding agent. Its defining idea is stronger and simpler than a conventional tool-rich assistant: the model receives one editable transcript, one tool (`bash`), and one loop. The model decides what to put in its context, edits that context itself, runs shell commands, and stops by replying without a tool call. Around that loop the current Rust implementation adds production concerns: three model APIs, retries and protocol repairs, compaction, token/cost accounting, persistent resumable sessions, OAuth and saved API keys, MCP/skills/commands, hooks, security-sensitive local web UI, Git-backed snapshots and worktrees, integrated PTYs, and a terminal UI.
+zhand preserves the deliberately small FreeHand terminal coding agent. Its defining idea is stronger and simpler than a conventional tool-rich assistant: the model receives one editable transcript, one tool (`bash`), and one loop. The model decides what to put in its context, edits that context itself, runs shell commands, and stops by replying without a tool call. Around that loop the current Rust implementation adds production concerns: three model APIs, retries and protocol repairs, compaction, token/cost accounting, persistent resumable sessions, OAuth and saved API keys, MCP/skills/commands, hooks, security-sensitive local web UI, Git-backed snapshots and worktrees, integrated PTYs, and a terminal UI.
 
 The Zig redesign keeps that identity. It does **not** translate the Rust module graph line for line. It changes four foundations:
 

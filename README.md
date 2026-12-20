@@ -1,10 +1,10 @@
-# zhand — native Zig implementation
+# zhand - native Zig implementation
 
-`zhand` is a native Zig implementation of the TokenCode / FreeHand coding agent, following `DESIGN_DOC.MD` and `IMPLEMENTATION_PLAN.MD`.
+`zhand` is a native Zig implementation of the FreeHand coding agent, following `DESIGN_DOC.MD` and `IMPLEMENTATION_PLAN.MD`.
 It is a small terminal coding agent: the model receives one editable transcript, one tool (`bash`),
 and one loop. It runs shell commands, edits its own context, and stops by replying without a tool call.
 
-Compatible with the TokenCode v0.1.0 / FreeHand legacy formats.
+Compatible with the FreeHand legacy formats.
 
 ## Build
 
@@ -44,7 +44,7 @@ zhand --provider anthropic --model claude-opus-5-5 -p "..."
 
 Model/profile flags: `--model`, `--effort low|medium|high|xhigh|max`, `--provider NAME` (`openai-responses`, `anthropic`,
 `openai-chat`, or a named preset: `openai`, `openrouter`, `gemini`, `deepseek`, `kimi`/`kimi-cn`, `qwen`/`qwen-cn`, `zai`,
-`zhipu`, `minimax`/`minimax-cn`, `xai`, `groq`, `mistral`, `opencode`, `opencode-go`, `chatgpt`, `ollama`, `lmstudio`, `vllm`, `custom` — presets fill the
+`zhipu`, `minimax`/`minimax-cn`, `xai`, `groq`, `mistral`, `opencode`, `opencode-go`, `chatgpt`, `ollama`, `lmstudio`, `vllm`, `custom`: presets fill the
 endpoint, key variable, default model and auth; see [`docs/PROVIDERS.md`](docs/PROVIDERS.md)), `--api-base`, `--api-key-env`.
 Sessions live in `$FREEHAND_HOME` (default `~/.freehand`), in the FreeHand-compatible layout:
 `prompt.md`, `config.json`, `session.json`, `transcript.json`, `task.md`, `messages.json`, `snapshots.json`,
@@ -121,7 +121,7 @@ Interfaces and tools:
   `/thinking full` commits the expanded body permanently, `off` hides reasoning entirely, and the mode persists; models
   that expose no reasoning render nothing),
   folded/sanitized tool previews (`$ Bash(arg)` header with bold name, dim arg and status color amber running /
-  green success / red failure — or `●`/`✓`/`✗` status glyphs under NO_COLOR; results start on the line below with
+  green success / red failure, or `●`/`✓`/`✗` status glyphs under NO_COLOR; results start on the line below with
   `  ⎿  ` and dim text, show the first line plus `… (+N lines, ctrl+o to expand)` when truncated, and prepend `exit N`
   in red on failure; while a bash command runs, the last four non-empty output lines stream live dimmed under the
   active tool line, refreshed every 80 ms and cleared when it finishes),
@@ -143,8 +143,8 @@ Interfaces and tools:
   a full-screen in-place live region (synchronized repaint with finished lines committed above it; the reference-style boxed
   input and status bar stay visible while idle, and during turns the in-progress reply is previewed as plain wrapped
   text above the box with an activity/tool line; terminal resizes trigger an immediate viewport reset/repaint so
-  reflowed old border/status rows never linger above the live UI; the composer border reports state at a glance — dim gray when the
-  terminal is idle/unfocused, accent when focused, amber while the agent runs, and green once a message is queued —
+  reflowed old border/status rows never linger above the live UI; the composer border reports state at a glance: dim gray when the
+  terminal is idle/unfocused, accent when focused, amber while the agent runs, and green once a message is queued,
   using terminal focus reports (CSI ? 1004) and failing safe to focused when the terminal does not support them; the
   status bar shows model · effort, a compact dim workspace-root
   path taken from the session config (abbreviated from the front like `…/repo` when narrow and unaffected by child
@@ -301,3 +301,7 @@ docs/ARCHITECTURE.md, docs/PARITY.md
   bodies, or credential values), are bounded by event/byte limits, and audit/tenant rate-limit checks fail closed.
   Request heads are capped at 32 KiB and bodies by `web_body_max_bytes` (default 8 MiB); duplicate Content-Length and
   chunked encoding are rejected.
+
+## License
+
+MIT, see `LICENSE`. Portions are derived from FreeHand, © Microsoft Corporation, under the MIT License kept in `LICENSE-FreeHand`.

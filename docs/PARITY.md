@@ -1,6 +1,6 @@
 # Parity status
 
-Baseline reference: TokenCode v0.1.0 (Rust). Status values: **Done** (implemented and covered by tests/manual
+Baseline reference: FreeHand (Rust reference implementation, commit `c157660`). Status values: **Done** (implemented and covered by tests/manual
 verification), **Partial** (core exists, some surface/edge behavior reduced), **Deferred/Not implemented** (proposed or
 outside current scope). Every implemented claim below has a test or smoke check in `src/` tests,
 `tests/integration.zig`, `tests/conformance.zig`, `tests/web.zig`, `tests/extensions.zig`, `tests/golden.zig`,
