@@ -120,7 +120,9 @@ Interfaces and tools:
   `show_thinking=titles` commits a collapsed past-tense header with `(ctrl+o to expand)`, and Ctrl-O toggles the dim-italic
   reasoning body in a repaintable viewer above the live region/idle composer; `/thinking full` commits the expanded body
   permanently, `off` hides reasoning entirely, and the mode persists; models that expose no reasoning render nothing),
-  folded/sanitized tool previews,
+  folded/sanitized tool previews (while a bash command runs, the last four non-empty output lines
+  stream live in a small dimmed region under the active `$` line, refreshed every 80 ms from the
+  tail of the command's output file and cleared when it finishes),
   subtle transcript framing (a 4-cell left gutter with distinct markers and muted palette accents: `▌ ›` user prompts,
   `▌ ●` assistant replies, `▌ $` tool calls, `▌ ◇` reasoning and `  · ` notices; dim tool previews/notices, one blank
   line between turns with no blank gaps between the blocks inside a turn so the prompt and everything it caused read as

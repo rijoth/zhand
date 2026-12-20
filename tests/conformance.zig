@@ -1565,6 +1565,85 @@ test "interactive TUI shows the in-place live pending preview above the input" {
     try std.testing.expectEqual(@as(usize, 1), ctx.requests.items.len);
 }
 
+test "interactive TUI streams the running bash tail dimmed under the active command" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tail-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tail-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    var cmd_obj = JS.obj();
+    try JS.putStr(a, &cmd_obj, "command", "printf '%s-%s\\n' older one; printf '%s-%s\\n' older two; printf '%s-%s\\n' older three; sleep 0.4; printf '%s-%s\\n' live-tail one; printf '%s-%s\\n' live-tail two; sleep 1.2; printf '%s-%s\\n' last output");
+    try JS.putStr(a, &cmd_obj, "description", "Long build");
+    const tool_call = try callSse(a, "bash", try JS.compact(a, cmd_obj), "call_live");
+    const final_reply = try replySse(a, "live tail done");
+    const responses = [_][]const u8{ tool_call, final_reply };
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &responses, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "run long build\r");
+    try ptyExpect(pty.master, &buf, a, "Long build", mark, 10000);
+
+    // While the command is still sleeping after printing its live lines, the periodic repaint
+    // reads the output file and shows the last lines dimmed under the active `$` tool line.
+    const live_mark = buf.items.len;
+    try ptyExpect(pty.master, &buf, a, "live-tail-two", live_mark, 5000);
+    const live_frame = lastSyncFrame(buf.items, live_mark);
+    const plain_live = try stripSgr(a, live_frame);
+    try std.testing.expect(std.mem.indexOf(u8, plain_live, "     older-two") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_live, "     older-three") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_live, "     live-tail-one") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain_live, "     live-tail-two") != null);
+    // Only the last four lines show: the oldest output is outside the live tail.
+    try std.testing.expect(std.mem.indexOf(u8, plain_live, "older-one") == null);
+
+    // Once the command exits, the live tail disappears and the folded result commits.
+    try ptyExpect(pty.master, &buf, a, "live tail done", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "older-one … (+6 lines)", mark, 10000);
+    const idle_mark = buf.items.len;
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", idle_mark, 5000);
+    const idle_frame = lastSyncFrame(buf.items, idle_mark);
+    try std.testing.expect(std.mem.indexOf(u8, idle_frame, "live-tail-two") == null);
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 2), ctx.requests.items.len);
+}
+
 test "interactive TUI queues live keyboard messages during a running turn" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

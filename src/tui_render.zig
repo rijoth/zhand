@@ -1489,6 +1489,38 @@ pub fn foldToolPreview(a: Allocator, result: []const u8, max_cells_in: usize) ![
     return truncateCells(a, full, max_cells, true);
 }
 
+/// Extracts the last `limit` non-empty lines of a running command's output for the live region:
+/// CRLF normalized, bare-CR progress redraws keep only their final segment, blank lines skipped,
+/// terminal escapes and control characters removed, and each line bounded.
+pub fn liveTailLines(a: Allocator, text: []const u8, limit: usize) ![][]u8 {
+    const line_bytes: usize = 4096;
+    if (limit == 0 or text.len == 0) return a.alloc([]u8, 0);
+    var spans: std.ArrayList([]const u8) = .empty;
+    defer spans.deinit(a);
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i <= text.len) : (i += 1) {
+        if (i != text.len and text[i] != '\n') continue;
+        var seg = text[start..i];
+        if (seg.len > 0 and seg[seg.len - 1] == '\r') seg = seg[0 .. seg.len - 1];
+        if (std.mem.lastIndexOfScalar(u8, seg, '\r')) |cr| seg = seg[cr + 1 ..];
+        if (std.mem.trim(u8, seg, " \t\r").len != 0) try spans.append(a, seg);
+        start = i + 1;
+    }
+    const keep = @min(limit, spans.items.len);
+    const out = try a.alloc([]u8, keep);
+    var made: usize = 0;
+    errdefer {
+        for (out[0..made]) |line| a.free(line);
+        a.free(out);
+    }
+    for (spans.items[spans.items.len - keep ..]) |seg| {
+        out[made] = try sanitize(a, seg, line_bytes);
+        made += 1;
+    }
+    return out;
+}
+
 /// Keeps the trailing `max_cells` cells of `text` at UTF-8 boundaries.
 fn tailCells(a: Allocator, text: []const u8, max_cells: usize) ![]u8 {
     if (max_cells == 0) return a.dupe(u8, "");
@@ -2078,6 +2110,25 @@ test "tool preview folds lines and never forwards escapes" {
     const tiny = try foldToolPreview(testing.allocator, "first\nsecond\nthird", 10);
     defer testing.allocator.free(tiny);
     try testing.expect(displayWidth(tiny) <= 10);
+}
+
+test "live tool tail keeps the last non-empty sanitized lines and CR progress" {
+    const raw = "step one\n\x1b[32mstep two\x1b[0m\n\nprogress 10%\rprogress 50%\r\nok\ttab\nlast\n";
+    const lines = try liveTailLines(testing.allocator, raw, 4);
+    defer freeLines(testing.allocator, lines);
+    try testing.expectEqual(@as(usize, 4), lines.len);
+    try testing.expectEqualStrings("step two", lines[0]);
+    try testing.expectEqualStrings("progress 50%", lines[1]);
+    try testing.expectEqualStrings("ok    tab", lines[2]);
+    try testing.expectEqualStrings("last", lines[3]);
+    for (lines) |line| try testing.expect(std.mem.indexOfScalar(u8, line, 0x1b) == null);
+
+    const none = try liveTailLines(testing.allocator, raw, 0);
+    defer freeLines(testing.allocator, none);
+    try testing.expectEqual(@as(usize, 0), none.len);
+    const blank = try liveTailLines(testing.allocator, "\n \t\r\n", 3);
+    defer freeLines(testing.allocator, blank);
+    try testing.expectEqual(@as(usize, 0), blank.len);
 }
 
 test "transcript gutters use distinct markers, widths and palette roles" {

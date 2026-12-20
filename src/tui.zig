@@ -61,6 +61,11 @@ fn takeChars(a: Allocator, s: []const u8, limit: usize) ![]u8 {
 
 const MAX_TUI_LINE_BYTES: usize = 8192;
 const MAX_TUI_BLOCK_BYTES: usize = 262_144;
+/// Orig's live tool tail: refresh while busy, read the last 16 KiB of the output file, and show
+/// at most four dimmed lines below the running command.
+const LIVE_OUTPUT_TAIL_BYTES: u64 = 16 * 1024;
+const LIVE_TAIL_LINES: usize = 4;
+const LIVE_FRAME_S: f64 = 0.08;
 
 const Phase = enum { thinking, writing, tool };
 
@@ -308,6 +313,10 @@ const TuiCtx = struct {
     live_status: tui_input.StatusInfo = .{},
     tool_label: ?[]u8 = null,
     tool_started: f64 = 0,
+    /// While a bash tool runs: the output file holding live stdout/stderr and the exact
+    /// "$ command\n" header written by the agent so the tail can hide it.
+    tool_output_path: ?[]u8 = null,
+    tool_output_prefix: ?[]u8 = null,
     /// The last tool's header and full sanitized output, for ctrl+o.
     last_output_head: ?[]u8 = null,
     last_output_body: ?[]u8 = null,
@@ -414,6 +423,14 @@ const TuiCtx = struct {
         if (self.tool_label) |t| {
             self.a.free(t);
             self.tool_label = null;
+        }
+        if (self.tool_output_path) |path| {
+            self.a.free(path);
+            self.tool_output_path = null;
+        }
+        if (self.tool_output_prefix) |prefix| {
+            self.a.free(prefix);
+            self.tool_output_prefix = null;
         }
     }
 
@@ -892,6 +909,39 @@ const TuiCtx = struct {
         }
     }
 
+    /// Orig's `Thread::live_tail`: read the running bash command's output file (bounded to its
+    /// last 16 KiB), hide the agent's "$ command\n" header, and add up to four sanitized,
+    /// dimmed lines below the active `$` line. Nothing is written to scrollback.
+    fn appendToolTail(self: *TuiCtx, ar: Allocator, w: usize, busy: *std.ArrayList([]const u8)) void {
+        if (self.phase != .tool) return;
+        const path = self.tool_output_path orelse return;
+        const file = Io.Dir.cwd().openFile(self.io, path, .{}) catch return;
+        defer file.close(self.io);
+        const st = file.stat(self.io) catch return;
+        if (st.size == 0) return;
+        const start: u64 = st.size -| LIVE_OUTPUT_TAIL_BYTES;
+        const len: usize = @intCast(@min(st.size, LIVE_OUTPUT_TAIL_BYTES));
+        const buf = ar.alloc(u8, len) catch return;
+        const got = file.readPositionalAll(self.io, buf, start) catch return;
+        var text = buf[0..@min(got, len)];
+        if (start == 0) {
+            if (self.tool_output_prefix) |prefix| {
+                if (std.mem.startsWith(u8, text, prefix)) text = text[prefix.len..];
+            }
+        }
+        const decoded = core.lossyUtf8(ar, text) catch return;
+        const lines = tui_render.liveTailLines(ar, decoded, LIVE_TAIL_LINES) catch return;
+        const avail = @max(w -| 8, 8);
+        const dim = tui_render.Style{ .fg = .{ .role = .dim } };
+        for (lines) |raw| {
+            const fitted = tui_render.truncateCells(ar, raw, avail, true) catch continue;
+            var out: std.ArrayList(u8) = .empty;
+            const line = std.fmt.allocPrint(ar, "     {s}", .{fitted}) catch continue;
+            tui_render.appendStyled(ar, &out, line, dim, self.theme) catch continue;
+            busy.append(ar, out.items) catch {};
+        }
+    }
+
     fn paintLiveArena(self: *TuiCtx, ar: Allocator) void {
         const size = tui_input.terminalSize();
         const width = @max(size.cols, 20);
@@ -912,6 +962,7 @@ const TuiCtx = struct {
         if (self.buildActivity(ar, w)) |line| busy.append(ar, line) catch {} else |_| {}
         const tool_opt = self.buildToolLine(ar, w) catch null;
         if (tool_opt) |line| busy.append(ar, line) catch {};
+        self.appendToolTail(ar, w, &busy);
         self.appendQueuedLines(ar, w, &busy);
         var status = self.live_status;
         if (status.model.len == 0 and status.effort.len == 0 and status.workspace.len == 0) {
@@ -1035,8 +1086,15 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
     tc.lockUi();
     tc.paintLiveLocked();
     tc.unlockUi();
+    var next_live_paint = core.now() + LIVE_FRAME_S;
     var chunk: [256]u8 = undefined;
     while (!ti.stop.load(.acquire)) {
+        if (core.now() >= next_live_paint) {
+            tc.lockUi();
+            tc.paintLiveLocked();
+            tc.unlockUi();
+            next_live_paint = core.now() + LIVE_FRAME_S;
+        }
         if (!tui_input.waitReadable(30)) {
             // A single Esc stops the turn after a short grace period, so a fast double Esc
             // can still mean "rewind" (like the idle prompt) instead of interrupting.
@@ -1234,6 +1292,13 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
         if (tui_render.oneLine(tc.a, cmd, cols -| 5)) |label| {
             tc.tool_label = label;
         } else |_| {}
+        if (JS.string(data, "output")) |path| {
+            if (path.len > 0) {
+                tc.tool_output_path = tc.a.dupe(u8, path) catch null;
+                const raw_cmd = JS.string(args, "command") orelse "";
+                tc.tool_output_prefix = std.fmt.allocPrint(tc.a, "$ {s}\n", .{raw_cmd}) catch null;
+            }
+        }
         if (tc.last_output_head) |old| tc.a.free(old);
         tc.last_output_head = std.fmt.allocPrint(tc.a, "▌ $ {s}", .{safe}) catch null;
         if (tc.last_output_body) |old| {
@@ -3126,6 +3191,57 @@ test "transcript turns group blocks and separate with one blank line" {
     try testing.expectEqual(before_user + 3, tctx.commit_lines.items.len);
     const next_plain = try tui_render.sanitize(a, tctx.commit_lines.items[before_user + 2], 4096);
     try testing.expect(std.mem.startsWith(u8, next_plain, "▌ ● next reply"));
+}
+
+test "live tool tail reads output, hides the command header and paints dim" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-tui-tail-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    defer fsutil.removeTree(io, root);
+    fsutil.makePath(io, root);
+    const path = try std.fs.path.join(a, &.{ root, "out.txt" });
+    try fsutil.writeFile(io, a, path, "$ zig build test\nold line\nfirst kept\n\x1b[31msecond\x1b[0m\nthird\nlast\n", null);
+
+    var tctx = TuiCtx.init(io, a);
+    defer {
+        tctx.live_active = false;
+        tctx.deinit();
+    }
+    tctx.theme = .{ .mode = .basic, .dark = true };
+    tctx.phase = .tool;
+    tctx.tool_output_path = try a.dupe(u8, path);
+    tctx.tool_output_prefix = try a.dupe(u8, "$ zig build test\n");
+
+    var frame_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer frame_arena.deinit();
+    const ar = frame_arena.allocator();
+    var busy: std.ArrayList([]const u8) = .empty;
+    tctx.appendToolTail(ar, 80, &busy);
+    try testing.expectEqual(@as(usize, 4), busy.items.len);
+    const first_plain = try tui_render.sanitize(testing.allocator, busy.items[0], 512);
+    defer testing.allocator.free(first_plain);
+    try testing.expectEqualStrings("     first kept", first_plain);
+    const second_plain = try tui_render.sanitize(testing.allocator, busy.items[1], 512);
+    defer testing.allocator.free(second_plain);
+    try testing.expectEqualStrings("     second", second_plain);
+    try testing.expect(std.mem.indexOf(u8, busy.items[0], "\x1b[90m") != null);
+    try testing.expect(std.mem.indexOf(u8, busy.items[0], "zig build test") == null);
+    for (busy.items) |line| {
+        const clean = try tui_render.sanitize(testing.allocator, line, 512);
+        defer testing.allocator.free(clean);
+        try testing.expect(tui_render.displayWidth(clean) <= 80);
+    }
+
+    // Only an active tool paints the tail; completion clears the file/prefix.
+    tctx.phase = .thinking;
+    var idle: std.ArrayList([]const u8) = .empty;
+    tctx.appendToolTail(ar, 80, &idle);
+    try testing.expectEqual(@as(usize, 0), idle.items.len);
+    tctx.clearTool();
+    try testing.expect(tctx.tool_output_path == null);
+    try testing.expect(tctx.tool_output_prefix == null);
 }
 
 test "resume picker details show id, age, calls and known cost" {
