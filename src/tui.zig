@@ -249,11 +249,20 @@ const TurnInput = struct {
     }
 };
 
+const LastReasoning = struct {
+    title: []u8,
+    body: []u8,
+    finished: bool,
+};
+
 const TuiCtx = struct {
     io: Io,
     a: Allocator,
     theme: tui_render.Theme = .{},
     thinking_mode: ThinkingMode = .titles,
+    /// Ctrl-O collapses/expands the latest reasoning block (collapsed by default).
+    reasoning_expanded: bool = false,
+    last_reasoning: ?LastReasoning = null,
     cols: usize = 80,
     rows: usize = 24,
     printed: bool = false,
@@ -310,6 +319,7 @@ const TuiCtx = struct {
         self.discardDrafts();
         self.freeCommits();
         self.clearTool();
+        self.clearLastReasoning();
         if (self.last_output_head) |h| self.a.free(h);
         if (self.last_output_body) |b| self.a.free(b);
         self.commit_lines.deinit(std.heap.c_allocator);
@@ -331,6 +341,71 @@ const TuiCtx = struct {
         }
         self.summary.clearRetainingCapacity();
         self.summary_shown = 0;
+    }
+
+    fn clearLastReasoning(self: *TuiCtx) void {
+        if (self.last_reasoning) |lr| {
+            self.a.free(lr.title);
+            self.a.free(lr.body);
+            self.last_reasoning = null;
+        }
+    }
+
+    fn storeLastReasoning(self: *TuiCtx, title: []const u8, body: []const u8, finished: bool) void {
+        self.clearLastReasoning();
+        const title_copy = self.a.dupe(u8, title) catch return;
+        const body_copy = self.a.dupe(u8, body) catch {
+            self.a.free(title_copy);
+            return;
+        };
+        self.last_reasoning = .{ .title = title_copy, .body = body_copy, .finished = finished };
+    }
+
+    /// Ctrl-O: toggle the latest reasoning block. Returns false when there is nothing to
+    /// toggle (mode off/full, or no reasoning received yet) so callers can expand tool output.
+    fn toggleReasoning(self: *TuiCtx) bool {
+        if (self.thinking_mode != .titles) return false;
+        const streaming = self.summary.items.len > 0 or self.summary_title != null;
+        if (!streaming and self.last_reasoning == null) return false;
+        self.reasoning_expanded = !self.reasoning_expanded;
+        return true;
+    }
+
+    fn thoughtView(self: *const TuiCtx) ?tui_input.ThoughtView {
+        if (self.thinking_mode != .titles or !self.reasoning_expanded) return null;
+        const lr = self.last_reasoning orelse return null;
+        return .{ .title = lr.title, .body = lr.body, .finished = lr.finished };
+    }
+
+    /// Live reasoning block shown above the pending reply/activity while streaming or while the
+    /// person has Ctrl-O expanded the latest block.
+    fn liveReasoningLines(self: *TuiCtx, ar: Allocator, cols: usize) ![]const []const u8 {
+        if (self.thinking_mode == .off) return &.{};
+        const streaming = self.summary.items.len > 0 or self.summary_title != null;
+        var title: []const u8 = "";
+        var body: []const u8 = "";
+        var finished = false;
+        if (streaming) {
+            title = self.summary_title orelse "Thinking";
+            body = if (self.summary_title != null and self.summary_shown <= self.summary.items.len)
+                self.summary.items[self.summary_shown..]
+            else
+                self.summary.items;
+        } else {
+            if (self.thinking_mode != .titles or !self.reasoning_expanded) return &.{};
+            const lr = self.last_reasoning orelse return &.{};
+            title = lr.title;
+            body = lr.body;
+            finished = lr.finished;
+        }
+        const expanded = self.thinking_mode == .full or self.reasoning_expanded;
+        const hint: []const u8 = if (self.thinking_mode == .full)
+            ""
+        else if (expanded)
+            "ctrl+o to collapse"
+        else
+            "ctrl+o to expand";
+        return try tui_render.renderThinkingLines(ar, title, body, expanded, finished, hint, cols, self.theme, MAX_TUI_BLOCK_BYTES);
     }
 
     fn clearTool(self: *TuiCtx) void {
@@ -444,6 +519,7 @@ const TuiCtx = struct {
         self.lockUi();
         defer self.unlockUi();
         self.discardDrafts();
+        self.clearLastReasoning();
         self.freeCommits();
         self.streamed_any = false;
         self.saw_text = false;
@@ -671,14 +747,17 @@ const TuiCtx = struct {
             self.summary.clearRetainingCapacity();
             self.summary_shown = 0;
         }
-        // Orig hides reasoning from the conversation for both `titles` and `off`;
-        // only `full` prints the title and summary paragraph.
-        if (self.thinking_mode != .full) return;
         const body_raw: []const u8 = if (self.summary_shown <= self.summary.items.len) self.summary.items[self.summary_shown..] else "";
         const body = std.mem.trim(u8, body_raw, " \t\r\n");
         const title_trim = std.mem.trim(u8, title, " \t\r\n");
         if (title_trim.len == 0) return;
-        if (tui_render.renderThinkingLines(self.a, title_trim, body, true, finished, self.cols, self.theme, MAX_TUI_BLOCK_BYTES)) |lines| {
+        if (self.thinking_mode == .off) return;
+        self.storeLastReasoning(title_trim, body, finished);
+        // `full` commits the body permanently; the default `titles` mode commits a collapsed
+        // block whose body is toggled by Ctrl-O in the repaintable viewer.
+        const expanded = self.thinking_mode == .full;
+        const hint: []const u8 = if (expanded) "" else if (body.len > 0) "ctrl+o to expand" else "";
+        if (tui_render.renderThinkingLines(self.a, title_trim, body, expanded, finished, hint, self.cols, self.theme, MAX_TUI_BLOCK_BYTES)) |lines| {
             defer tui_render.freeAnsiLines(self.a, lines);
             if (lines.len > 0) {
                 self.gap();
@@ -845,9 +924,18 @@ const TuiCtx = struct {
         const footer_count: usize = if (footer != null) 1 else 0;
         const fixed = box.lines.len + footer_count + busy.items.len;
         const room = height -| (fixed + 3);
-        const pending_rows = @min(room, height / 2);
+        const thought_all = self.liveReasoningLines(ar, width) catch &[_][]const u8{};
+        var thought_rows: usize = 0;
+        if (thought_all.len > 0 and room > 1) {
+            thought_rows = @min(thought_all.len, @max(@min(room / 2, 8), 1));
+        }
+        const pending_rows = @min(room -| thought_rows, height / 2);
         const pending: []const []u8 = tui_render.pendingPreview(ar, self.block_lines.items, self.partial.items, self.partial_truncated, self.in_reply, self.printed, width, pending_rows) catch &[_][]u8{};
         var live: std.ArrayList([]const u8) = .empty;
+        if (thought_rows > 0) {
+            const clipped_thought = tui_render.clipLinesWithOverflow(ar, thought_all, thought_rows, self.theme) catch &[_][]const u8{};
+            for (clipped_thought) |line| live.append(ar, line) catch {};
+        }
         for (pending) |line| live.append(ar, line) catch {};
         live.append(ar, "") catch {};
         for (busy.items) |line| live.append(ar, line) catch {};
@@ -916,6 +1004,8 @@ fn handleBusyCommand(tc: *TuiCtx, ti: *TurnInput, trimmed: []const u8) bool {
             return true;
         };
         tc.thinking_mode = mode;
+        tc.reasoning_expanded = false;
+        if (mode == .off) tc.clearLastReasoning();
         const name = thinkingName(mode);
         _ = settings.saveSetting(tc.io, ti.alloc, "show_thinking", JS.str(name)) catch null;
         const msg = std.fmt.allocPrint(ti.alloc, "Reasoning summaries: {s} (the full text is always kept in the transcript)", .{name}) catch "Reasoning summaries updated";
@@ -1021,7 +1111,9 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
                         writeOut(io, "\x1b[2J\x1b[H");
                         tc.screen = .{};
                     },
-                    .expand_last => tc.expandLastLocked(),
+                    .expand_last => {
+                        if (!tc.toggleReasoning()) tc.expandLastLocked();
+                    },
                     .edit => {},
                 }
                 tc.paintLiveLocked();
@@ -1562,6 +1654,8 @@ fn pickEffort(ui: *UiCtx) void {
 
 fn applyThinking(ui: *UiCtx, mode: ThinkingMode) void {
     ui.tctx.thinking_mode = mode;
+    ui.tctx.reasoning_expanded = false;
+    if (mode == .off) ui.tctx.clearLastReasoning();
     const name = thinkingName(mode);
     _ = settings.saveSetting(ui.io, ui.a, "show_thinking", JS.str(name)) catch null;
     const msg = std.fmt.allocPrint(ui.a, "Reasoning summaries: {s} (the full text is always kept in the transcript)\n", .{name}) catch return;
@@ -1571,7 +1665,7 @@ fn applyThinking(ui: *UiCtx, mode: ThinkingMode) void {
 fn pickThinking(ui: *UiCtx) void {
     const modes = [_]ThinkingMode{ .titles, .full, .off };
     const labels = [_][]const u8{ "titles", "full", "off" };
-    const details = [_][]const u8{ "not in the conversation (the default)", "each step's whole summary in the conversation", "nothing anywhere" };
+    const details = [_][]const u8{ "collapsed blocks (the default; ctrl+o expands)", "each step's whole summary in the conversation", "nothing anywhere" };
     var items: [modes.len]tui_input.PickerItem = undefined;
     var initial: usize = 0;
     for (modes, 0..) |m, i| {
@@ -2027,7 +2121,7 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
             writeOut(io, line);
         }
         writeOut(io, "Type a message and press Enter. / opens commands (Tab completes, ↑↓ selects, Esc closes).\n");
-        writeOut(io, "Keys: ↑/↓ history (or move between lines) · Alt/Ctrl/Shift-Enter or Ctrl-J new line · Ctrl-R search sent history · Alt-P model · Ctrl-G $EDITOR · Ctrl-O full tool output · Ctrl-L redraw · Ctrl-Z suspend · Ctrl-C clears/again quits · Ctrl-D quits · Esc again clears or rewinds.\n");
+        writeOut(io, "Keys: ↑/↓ history (or move between lines) · Alt/Ctrl/Shift-Enter or Ctrl-J new line · Ctrl-R search sent history · Alt-P model · Ctrl-G $EDITOR · Ctrl-O expand/collapse thinking (or full tool output) · Ctrl-L redraw · Ctrl-Z suspend · Ctrl-C clears/again quits · Ctrl-D quits · Esc again clears or rewinds.\n");
         writeOut(io, "Images: paste a PNG/JPEG/GIF/WebP path or use /attach PATH (up to 8 per message).\n");
         return .handled;
     }
@@ -2402,6 +2496,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 .status = status,
                 .cwd = agent.cfg.text("workdir") orelse cwd,
                 .files = &file_index,
+                .thought = tctx.thoughtView(),
             })) {
                 .eof => {
                     writeOut(io, "\n");
@@ -2416,7 +2511,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                     continue;
                 },
                 .expand_last => {
-                    tctx.expandLast();
+                    if (!tctx.toggleReasoning()) tctx.expandLast();
                     continue;
                 },
                 .line => |m| message = m,
@@ -2746,7 +2841,7 @@ test "status workspace follows configured session workdir rather than process cw
     try testing.expectEqualStrings("/process/cwd", fallback.workspace);
 }
 
-test "reasoning summaries hide by default and only full mode commits them" {
+test "reasoning blocks are collapsed dimmed headers by default and Ctrl-O toggles the body" {
     const io = testing.io;
     try testing.expect(parseThinking("titles") == .titles);
     try testing.expect(parseThinking("full") == .full);
@@ -2759,26 +2854,81 @@ test "reasoning summaries hide by default and only full mode commits them" {
         tctx.deinit();
     }
     try testing.expectEqual(ThinkingMode.titles, tctx.thinking_mode);
+    try testing.expect(!tctx.reasoning_expanded);
+    defer tctx.clearLastReasoning();
 
     const summary = "**Inspecting the layout**\n\nChecking the Markdown path.";
-    for ([_]ThinkingMode{ .titles, .off }) |mode| {
-        tctx.live_active = true;
-        tctx.thinking_mode = mode;
-        try tctx.summary.appendSlice(testing.allocator, summary);
-        tctx.findTitle(true);
-        try testing.expect(tctx.summary_title != null);
-        const doing = try tctx.doingText(testing.allocator);
-        defer testing.allocator.free(doing);
-        try testing.expectEqualStrings("Inspecting the layout", doing);
-        tctx.settleThinking(true);
-        try testing.expectEqual(@as(usize, 0), tctx.commit_lines.items.len);
-        try testing.expect(tctx.summary_title == null);
-        try testing.expectEqual(@as(usize, 0), tctx.summary.items.len);
-        tctx.live_active = false;
-    }
-
+    // Default `titles` mode: a collapsed dimmed header is committed, never the body.
     tctx.live_active = true;
+    tctx.cols = 80;
+    tctx.theme = .{ .mode = .true_color, .dark = true };
+    try tctx.summary.appendSlice(testing.allocator, summary);
+    tctx.findTitle(false);
+    try testing.expect(tctx.summary_title != null);
+    const doing = try tctx.doingText(testing.allocator);
+    defer testing.allocator.free(doing);
+    try testing.expectEqualStrings("Inspecting the layout", doing);
+    {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const live = try tctx.liveReasoningLines(arena_state.allocator(), 80);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(testing.allocator);
+        for (live) |line| try joined.appendSlice(testing.allocator, line);
+        try testing.expect(std.mem.indexOf(u8, joined.items, "◇ ") != null);
+        try testing.expect(std.mem.indexOf(u8, joined.items, "ctrl+o to expand") != null);
+        try testing.expect(std.mem.indexOf(u8, joined.items, "Checking the Markdown path.") == null);
+    }
+    tctx.settleThinking(true);
+    try testing.expect(tctx.commit_lines.items.len >= 1);
+    try testing.expectEqual(@as(usize, 0), tctx.summary.items.len);
+    {
+        const plain = try tui_render.sanitize(testing.allocator, tctx.commit_lines.items[0], 4096);
+        defer testing.allocator.free(plain);
+        try testing.expect(std.mem.startsWith(u8, plain, "▌ ◇ Inspected the layout (ctrl+o to expand)"));
+        try testing.expect(std.mem.indexOf(u8, plain, "Checking the Markdown path.") == null);
+    }
+    try testing.expect(tctx.last_reasoning != null);
+    try testing.expect(tctx.thoughtView() == null);
+
+    // Ctrl-O expands the dimmed body in the repaintable viewer, and toggles it off again.
+    try testing.expect(tctx.toggleReasoning());
+    try testing.expect(tctx.reasoning_expanded);
+    const view = tctx.thoughtView() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Inspecting the layout", view.title);
+    try testing.expect(std.mem.indexOf(u8, view.body, "Checking the Markdown path.") != null);
+    try testing.expect(view.finished);
+    {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const live = try tctx.liveReasoningLines(arena_state.allocator(), 80);
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(testing.allocator);
+        for (live) |line| try joined.appendSlice(testing.allocator, line);
+        try testing.expect(std.mem.indexOf(u8, joined.items, "Checking the Markdown path.") != null);
+        try testing.expect(std.mem.indexOf(u8, joined.items, "ctrl+o to collapse") != null);
+        try testing.expect(std.mem.indexOf(u8, joined.items, "\x1b[3;") != null);
+    }
+    try testing.expect(tctx.toggleReasoning());
+    try testing.expect(!tctx.reasoning_expanded);
+    try testing.expect(tctx.thoughtView() == null);
+
+    // `off` commits nothing; `full` commits the expanded body and does not use the viewer toggle.
+    tctx.live_active = true;
+    tctx.thinking_mode = .off;
+    tctx.printed = false;
+    tctx.clearLastReasoning();
+    tctx.freeCommits();
+    try tctx.summary.appendSlice(testing.allocator, summary);
+    tctx.findTitle(true);
+    tctx.settleThinking(true);
+    try testing.expectEqual(@as(usize, 0), tctx.commit_lines.items.len);
+    try testing.expect(tctx.last_reasoning == null);
+    try testing.expect(!tctx.toggleReasoning());
+
     tctx.thinking_mode = .full;
+    tctx.reasoning_expanded = false;
+    tctx.printed = false;
     try tctx.summary.appendSlice(testing.allocator, summary);
     tctx.findTitle(true);
     tctx.settleThinking(true);
@@ -2787,11 +2937,15 @@ test "reasoning summaries hide by default and only full mode commits them" {
     defer joined.deinit(testing.allocator);
     for (tctx.commit_lines.items, 0..) |line, i| {
         if (i > 0) try joined.append(testing.allocator, '\n');
-        try joined.appendSlice(testing.allocator, line);
+        const plain = try tui_render.sanitize(testing.allocator, line, 4096);
+        defer testing.allocator.free(plain);
+        try joined.appendSlice(testing.allocator, plain);
     }
     try testing.expect(std.mem.indexOf(u8, joined.items, " ◇ ") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "Inspected the layout") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "Checking the Markdown path.") != null);
+    try testing.expect(std.mem.indexOf(u8, joined.items, "ctrl+o") == null);
+    try testing.expect(!tctx.toggleReasoning());
 }
 
 test "transcript blocks carry distinct gutters and blank spacing" {

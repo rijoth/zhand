@@ -1383,15 +1383,16 @@ pub fn pastTense(a: Allocator, title: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-/// Renders one reasoning summary: `▌ ◇ Title` in faint text under the shared 4-cell transcript
-/// gutter, then body lines in dim italic indented under the same gutter.
-pub fn renderThinkingLines(a: Allocator, title_in: []const u8, body_in: []const u8, show_body: bool, finished: bool, cols: usize, theme: Theme, max_bytes: usize) ![][]u8 {
+/// Renders one reasoning summary: `▌ ◇ Title` in faint/dim text under the shared 4-cell transcript
+/// gutter, plus an optional hint (`ctrl+o to expand`), then body lines in dim italic indented under
+/// the same gutter. Callers pass `show_body = false` for the collapsed block.
+pub fn renderThinkingLines(a: Allocator, title_in: []const u8, body_in: []const u8, show_body: bool, finished: bool, hint: []const u8, cols: usize, theme: Theme, max_bytes: usize) ![][]u8 {
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
     const ar = arena_state.allocator();
     const cap: usize = if (max_bytes == 0) 262_144 else @min(@max(max_bytes, 4096), 262_144);
     const title_clean = try sanitize(ar, title_in[0..@min(title_in.len, 4096)], 4096);
-    const body_clean = try sanitize(ar, body_in[0..@min(body_in.len, cap)], cap);
+    const hint_clean = try sanitize(ar, hint[0..@min(hint.len, 256)], 256);
     const cells = @max(cols -| 1, 20);
     var rendered: std.ArrayList(RenderLine) = .empty;
     if (std.mem.trim(u8, title_clean, " \t\r\n").len > 0) {
@@ -1401,10 +1402,15 @@ pub fn renderThinkingLines(a: Allocator, title_in: []const u8, body_in: []const 
         const rest = try spacesLine(ar, GUTTER_CELLS, Style{});
         var spans: std.ArrayList(RenderSpan) = .empty;
         try spans.append(ar, .{ .text = std.mem.trim(u8, shown, " \t\r\n"), .style = .{ .fg = .{ .role = .dim } } });
+        if (std.mem.trim(u8, hint_clean, " \t\r\n").len > 0) {
+            const suffix = try std.fmt.allocPrint(ar, " ({s})", .{std.mem.trim(u8, hint_clean, " \t\r\n")});
+            try spans.append(ar, .{ .text = suffix, .style = .{ .fg = .{ .role = .faint } } });
+        }
         const wrapped = try wrapSpans(ar, spans.items, cells, &first, &rest);
         for (wrapped) |line| try rendered.append(ar, line);
     }
     if (show_body) {
+        const body_clean = try sanitize(ar, body_in[0..@min(body_in.len, cap)], cap);
         var it = std.mem.splitScalar(u8, body_clean, '\n');
         while (it.next()) |line_in| {
             if (std.mem.trim(u8, line_in, " \t\r").len == 0) continue;
@@ -1416,6 +1422,26 @@ pub fn renderThinkingLines(a: Allocator, title_in: []const u8, body_in: []const 
         }
     }
     return renderLinesToAnsi(a, rendered.items, theme);
+}
+
+/// Clips already-rendered ANSI lines to at most `max_rows`, keeping the first rows and adding a
+/// faint continuation marker when content is dropped. The result lives in `a` (callers normally
+/// pass an arena allocator).
+pub fn clipLinesWithOverflow(a: Allocator, lines: []const []const u8, max_rows: usize, theme: Theme) ![]const []const u8 {
+    if (max_rows == 0 or lines.len == 0) return &.{};
+    if (lines.len <= max_rows) return lines;
+    const keep = if (max_rows > 1) max_rows - 1 else 0;
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(a);
+    for (lines[0..keep]) |line| try out.append(a, line);
+    var marker: std.ArrayList(u8) = .empty;
+    defer marker.deinit(a);
+    try appendStyled(a, &marker, GUTTER_INDENT, .{ .fg = .{ .role = .faint } }, theme);
+    const suffix = try std.fmt.allocPrint(a, "… (+{d} lines)", .{lines.len - keep});
+    defer a.free(suffix);
+    try appendStyled(a, &marker, suffix, .{ .fg = .{ .role = .dim } }, theme);
+    try out.append(a, try marker.toOwnedSlice(a));
+    return out.toOwnedSlice(a);
 }
 
 /// Folds tool output into one sanitized bounded line: first non-empty text line, an ellipsis when
@@ -2003,13 +2029,31 @@ test "past tense titles and thinking lines match Orig" {
     defer testing.allocator.free(read);
     try testing.expectEqualStrings("Read files", read);
 
-    const lines = try renderThinkingLines(testing.allocator, "Clarifying the task", "First line\n\nsecond line", true, true, 60, .{ .mode = .true_color, .dark = true }, 4096);
+    const lines = try renderThinkingLines(testing.allocator, "Clarifying the task", "First line\n\nsecond line", true, true, "", 60, .{ .mode = .true_color, .dark = true }, 4096);
     defer freeAnsiLines(testing.allocator, lines);
     const joined = try plainJoined(testing.allocator, lines);
     defer testing.allocator.free(joined);
     try testing.expectEqualStrings("▌ ◇ Clarified the task\n    First line\n    second line", joined);
     try testing.expect(std.mem.indexOf(u8, lines[0], "\x1b[38;2;162;167;175m") != null);
     try testing.expect(std.mem.indexOf(u8, lines[1], "\x1b[3;38;2;162;167;175m") != null);
+
+    const collapsed = try renderThinkingLines(testing.allocator, "Clarifying the task", "First line\n\nsecond line", false, true, "ctrl+o to expand", 60, .{ .mode = .true_color, .dark = true }, 4096);
+    defer freeAnsiLines(testing.allocator, collapsed);
+    const collapsed_joined = try plainJoined(testing.allocator, collapsed);
+    defer testing.allocator.free(collapsed_joined);
+    try testing.expectEqualStrings("▌ ◇ Clarified the task (ctrl+o to expand)", collapsed_joined);
+    {
+        var clip_arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer clip_arena.deinit();
+        const clipped = try clipLinesWithOverflow(clip_arena.allocator(), lines, 2, .{ .mode = .true_color, .dark = true });
+        try testing.expectEqual(@as(usize, 2), clipped.len);
+        const clipped_plain = try sanitize(testing.allocator, clipped[1], 4096);
+        defer testing.allocator.free(clipped_plain);
+        try testing.expect(std.mem.indexOf(u8, clipped_plain, "… (+2 lines)") != null);
+        const kept_plain = try sanitize(testing.allocator, clipped[0], 4096);
+        defer testing.allocator.free(kept_plain);
+        try testing.expect(std.mem.startsWith(u8, kept_plain, "▌ ◇ Clarified the task"));
+    }
 }
 
 test "markdown rendering bounds output" {

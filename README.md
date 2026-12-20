@@ -112,9 +112,11 @@ Interfaces and tools:
   or Ctrl-J new lines, backslash-Enter continuation, word/line motions, Ctrl-A/E/B/F/H/K/U/W, Alt-Backspace, Home/End),
   bracketed paste, Orig-style
   streaming Markdown replies (`●` blocks with the Orig palette, headings, lists, tables, quotes and wrapping) and
-  reasoning summaries (hidden from the conversation by default: `show_thinking=titles` only exposes the streamed step
-  title as live activity; `/thinking full` commits `◇` past-tense titles plus dim-italic body, while `titles`/`off` leave
-  settled summaries out, matching Orig's `Thread::settle` and `Thread::doing`), folded/sanitized tool previews,
+  reasoning summaries (when a model exposes reasoning, each step renders as a dimmed collapsible `▌ ◇` block: the default
+  `show_thinking=titles` commits a collapsed past-tense header with `(ctrl+o to expand)`, and Ctrl-O toggles the dim-italic
+  reasoning body in a repaintable viewer above the live region/idle composer; `/thinking full` commits the expanded body
+  permanently, `off` hides reasoning entirely, and the mode persists; models that expose no reasoning render nothing),
+  folded/sanitized tool previews,
   subtle transcript framing (a 4-cell left gutter with distinct markers and muted palette accents: `▌ ›` user prompts,
   `▌ ●` assistant replies, `▌ $` tool calls, `▌ ◇` reasoning and `  · ` notices; dim tool previews/notices, blank lines
   between turns/blocks, and a blank spacer row above the composer box, with no full-width borders or background tint so
@@ -132,7 +134,7 @@ Interfaces and tools:
   Tab completion and an `@` file/folder completion drop-down (project scan, path ranking, folder drill-down, Tab/Enter insert),
   snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/branch`, in-session `/login`/`/logout`, gated `/race`
   picker/review with explicit apply, permissions/status/session/compact/quit commands, `!`/`!!` shell commands,
-  `?` shortcut help, filterable Alt-P model picker, Ctrl-O full tool output, Ctrl-G `$EDITOR`, Ctrl-L redraw, Ctrl-Z suspend,
+  `?` shortcut help, filterable Alt-P model picker, Ctrl-O expand/collapse thinking (falling back to full tool output), Ctrl-G `$EDITOR`, Ctrl-L redraw, Ctrl-Z suspend,
   Ctrl-C double-press quit/clear, Ctrl-D delete/quit, and a live turn composer: while a turn is running, raw-mode
   typing stays in the boxed input with the `enter queues a message` footer, Enter queues text for the model's next
   step (`↳ … · at the next step`; `↑` on an empty input takes the newest unsent message back), `/thinking` and Ctrl-O

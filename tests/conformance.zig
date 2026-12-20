@@ -1097,7 +1097,7 @@ test "interactive TUI model picker filters models and supports typed names" {
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
-test "interactive TUI hides reasoning except in full thinking mode" {
+test "interactive TUI shows reasoning as a collapsed dimmed block toggled by Ctrl-O" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1142,11 +1142,25 @@ test "interactive TUI hides reasoning except in full thinking mode" {
     var mark: usize = 0;
     try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
 
-    // Unset show_thinking defaults to titles: reasoning stays out of the conversation.
+    // Unset show_thinking defaults to collapsed `titles`: header visible, body hidden.
     mark = buf.items.len;
     ptySend(pty.master, "default run\r");
     try ptyExpect(pty.master, &buf, a, "default answer", mark, 10000);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], " ◇ ") == null);
+    try ptyExpect(pty.master, &buf, a, "▌ ◇ ", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "Inspected hidden defaults", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "ctrl+o to expand", mark, 5000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret default body.") == null);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
+
+    // Ctrl-O expands the dimmed reasoning body above the idle composer; Ctrl-O collapses it again.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x0f");
+    try ptyExpect(pty.master, &buf, a, "Secret default body.", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "ctrl+o to collapse", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x0f");
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret default body.") == null);
 
     mark = buf.items.len;
@@ -1155,7 +1169,10 @@ test "interactive TUI hides reasoning except in full thinking mode" {
     mark = buf.items.len;
     ptySend(pty.master, "titles run\r");
     try ptyExpect(pty.master, &buf, a, "titles answer", mark, 10000);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], " ◇ ") == null);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "▌ ◇ ", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "Checked titles mode", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "ctrl+o to expand", mark, 5000);
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret titles body.") == null);
 
     mark = buf.items.len;
@@ -1173,6 +1190,7 @@ test "interactive TUI hides reasoning except in full thinking mode" {
     mark = buf.items.len;
     ptySend(pty.master, "full run\r");
     try ptyExpect(pty.master, &buf, a, "full answer", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
     try ptyExpect(pty.master, &buf, a, " ◇ ", mark, 5000);
     try ptyExpect(pty.master, &buf, a, "Inspected full mode", mark, 5000);
     try ptyExpect(pty.master, &buf, a, "Visible full body.", mark, 5000);

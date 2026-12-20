@@ -54,7 +54,7 @@ pub const SHORTCUTS = [_][2][]const u8{
     .{ "ctrl+g", "edit in $EDITOR" },
     .{ "alt+p", "switch model" },
     .{ "esc", "stop the model" },
-    .{ "ctrl+o", "command output" },
+    .{ "ctrl+o", "expand thinking" },
     .{ "ctrl+l", "redraw" },
     .{ "ctrl+z", "suspend" },
     .{ "ctrl+c", "clear, or stop" },
@@ -1854,10 +1854,18 @@ pub const History = struct {
     }
 };
 
+/// Latest reasoning block shown above the idle composer while Ctrl-O has it expanded.
+pub const ThoughtView = struct {
+    title: []const u8 = "",
+    body: []const u8 = "",
+    finished: bool = true,
+};
+
 const DrawState = struct {
     screen: Screen = .{},
     theme: render.Theme = .{},
     status: StatusInfo = .{},
+    thought: ?ThoughtView = null,
     help: bool = false,
     flash: std.ArrayList(u8) = .empty,
     flash_until: f64 = 0,
@@ -2083,6 +2091,14 @@ fn redraw(io: Io, prompt_base: []const u8, history: *const History, editor: *con
     const hint = "Ask anything · / commands · @ files";
     const box = renderInputBoxPrompt(ar, w, prompt_base, editor.text.items, editor.cursor, hint, state.theme) catch return;
     var live: std.ArrayList([]const u8) = .empty;
+    // The expanded reasoning viewer repaints above the composer, so Ctrl-O can collapse it
+    // without touching committed scrollback.
+    if (state.thought) |thought| {
+        const thought_lines = render.renderThinkingLines(ar, thought.title, thought.body, true, thought.finished, "ctrl+o to collapse", width -| 1, state.theme, 262_144) catch &[_][]u8{};
+        const cap = @max(@min(height / 2, height -| (box.lines.len + 4)), 1);
+        const clipped = render.clipLinesWithOverflow(ar, thought_lines, cap, state.theme) catch &[_][]const u8{};
+        for (clipped) |line| live.append(ar, line) catch {};
+    }
     // One blank rule above the composer keeps transcript output visually separate from the box.
     live.append(ar, "") catch {};
     const box_start = live.items.len;
@@ -2711,6 +2727,8 @@ pub const InputStyle = struct {
     cwd: []const u8 = "",
     /// Persistent file index shared across prompts (the TUI session owns it).
     files: ?*FileIndex = null,
+    /// Expanded reasoning viewer shown above the composer (Ctrl-O toggles it).
+    thought: ?ThoughtView = null,
 };
 
 fn styleStatus(style: InputStyle) StatusInfo {
@@ -2774,7 +2792,7 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
     defer picker.deinit(a);
     var draft: std.ArrayList(u8) = .empty;
     defer draft.deinit(a);
-    var state = DrawState{ .theme = style.theme, .status = styleStatus(style) };
+    var state = DrawState{ .theme = style.theme, .status = styleStatus(style), .thought = style.thought };
     defer state.deinit(a);
     var nav_at: usize = history.len();
     var chunk: [256]u8 = undefined;
