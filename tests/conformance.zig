@@ -1302,6 +1302,7 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     try ptyExpect(pty.master, &buf, a, "attached shot.png", mark, 3000);
     try ptyExpect(pty.master, &buf, a, "[1 image]", mark, 3000);
     mark = buf.items.len;
+    const turn2_mark = mark;
     ptySend(pty.master, "second turn\r");
     try ptyExpect(pty.master, &buf, a, "second done", mark, 10000);
     const change2_path = try std.fs.path.join(a, &.{ work, "change2.txt" });
@@ -1313,6 +1314,29 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     try ptyExpect(pty.master, &buf, a, "restored 1 file", mark, 5000);
     try ptyExpect(pty.master, &buf, a, "› second turn", mark, 5000);
     try std.testing.expect(!tk.fsutil.exists(io, change2_path));
+
+    // By the end of the second turn its submitted prompt had one blank separator before it
+    // and the committed reply followed directly under it with no blank gap inside the turn.
+    const turn2 = buf.items[turn2_mark..];
+    try std.testing.expect(std.mem.indexOf(u8, turn2, "\x1b[?25h\x1b[J\r\n") != null);
+    const turn2_plain = try stripSgr(a, turn2);
+    try std.testing.expect(std.mem.indexOf(u8, turn2_plain, "▌ › [1 image] second turn") != null);
+    var committed_reply = false;
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, turn2, pos, "▌ ● ")) |at| {
+        if (std.mem.lastIndexOf(u8, turn2[0..at], "\x1b[J")) |clear| {
+            const between = turn2[clear + 3 .. at];
+            const line_end = std.mem.indexOfScalarPos(u8, turn2, at, '\n') orelse turn2.len;
+            if (std.mem.indexOfAny(u8, between, "\r\n") == null and
+                std.mem.indexOf(u8, turn2[at..line_end], "second done") != null)
+            {
+                committed_reply = true;
+                break;
+            }
+        }
+        pos = at + 1;
+    }
+    try std.testing.expect(committed_reply);
 
     ptySend(pty.master, "\x03/quit\r");
     const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);

@@ -265,6 +265,8 @@ const TuiCtx = struct {
     last_reasoning: ?LastReasoning = null,
     cols: usize = 80,
     rows: usize = 24,
+    /// True once something was committed (or a prompt is already in scrollback); gates
+    /// transcript gaps and the pending preview's leading blank line.
     printed: bool = false,
     streamed_any: bool = false,
     saw_text: bool = false,
@@ -454,7 +456,6 @@ const TuiCtx = struct {
     fn expandLastLocked(self: *TuiCtx) void {
         const head = self.last_output_head orelse return;
         const body = self.last_output_body orelse "";
-        self.gap();
         self.emitCommitLine(true, "", head);
         const trimmed = std.mem.trimEnd(u8, body, "\r\n");
         if (trimmed.len == 0) {
@@ -532,11 +533,17 @@ const TuiCtx = struct {
         self.stream_chars = 0;
         self.clearTool();
         self.live_active = tui_input.isTty();
+        // The plain (non-TTY) prompt is written without a trailing newline; start the turn's
+        // committed blocks on their own row.
+        if (!self.live_active) writeOut(self.io, "\n");
         self.refreshLiveStatus();
         self.paintLiveLocked();
     }
 
-    fn gap(self: *TuiCtx) void {
+    /// One empty line between transcript units: the boundary before a new user turn or a
+    /// paragraph break inside the same reply. Blocks within a turn sit directly under the
+    /// previous block so the user prompt and everything it caused read as one unit.
+    fn transcriptGap(self: *TuiCtx) void {
         if (!self.printed) return;
         if (self.live_active) self.queueCommitLine("") else writeOut(self.io, "\n");
         self.printed = true;
@@ -633,7 +640,9 @@ const TuiCtx = struct {
         const lines = tui_render.renderMarkdownLines(self.a, source.items, content_cells, self.theme, MAX_TUI_BLOCK_BYTES) catch return;
         defer tui_render.freeAnsiLines(self.a, lines);
         if (lines.len == 0) return;
-        self.gap();
+        // Paragraphs inside one reply stay separated by a blank line; the first block of a
+        // reply follows the turn's previous block directly.
+        if (self.in_reply) self.transcriptGap();
         var first_prefix: std.ArrayList(u8) = .empty;
         defer first_prefix.deinit(self.a);
         tui_render.appendGutter(self.a, &first_prefix, .assistant, self.theme) catch return;
@@ -688,7 +697,7 @@ const TuiCtx = struct {
     fn commitUserBlockLocked(self: *TuiCtx, text: []const u8) void {
         self.closeAssistantLine();
         self.in_reply = false;
-        self.gap();
+        self.transcriptGap();
         var first_prefix: std.ArrayList(u8) = .empty;
         defer first_prefix.deinit(self.a);
         tui_render.appendGutter(self.a, &first_prefix, .user, self.theme) catch return;
@@ -760,7 +769,6 @@ const TuiCtx = struct {
         if (tui_render.renderThinkingLines(self.a, title_trim, body, expanded, finished, hint, self.cols, self.theme, MAX_TUI_BLOCK_BYTES)) |lines| {
             defer tui_render.freeAnsiLines(self.a, lines);
             if (lines.len > 0) {
-                self.gap();
                 for (lines) |line| self.emitCommitLine(false, "", line);
                 self.printed = true;
             }
@@ -1216,7 +1224,6 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
         var head: std.ArrayList(u8) = .empty;
         defer head.deinit(tc.a);
         tui_render.appendGutter(tc.a, &head, .tool, tc.theme) catch return;
-        tc.gap();
         tc.emitCommitLine(false, head.items, safe);
         tc.printed = true;
     } else if (std.mem.eql(u8, kind, "tool_end")) {
@@ -1240,7 +1247,6 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
         if (had) {
             tc.discardDrafts();
             tc.in_reply = false;
-            tc.gap();
             tc.commitNotice("The reply was cut off; it starts again below.");
             tc.printed = true;
         }
@@ -2948,7 +2954,7 @@ test "reasoning blocks are collapsed dimmed headers by default and Ctrl-O toggle
     try testing.expect(!tctx.toggleReasoning());
 }
 
-test "transcript blocks carry distinct gutters and blank spacing" {
+test "transcript turns group blocks and separate with one blank line" {
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -2961,27 +2967,46 @@ test "transcript blocks carry distinct gutters and blank spacing" {
     tctx.live_active = true;
     tctx.cols = 80;
     tctx.theme = .{ .mode = .true_color, .dark = true };
+    // The submitted user prompt is already in scrollback, so a turn starts with `printed`.
     tctx.printed = true;
 
-    // An assistant block starts after a blank separator and carries the assistant gutter.
+    // The first assistant block of a turn follows the user prompt directly (no blank gap) and
+    // carries the assistant gutter; styled output stays themed.
     tctx.pushBlockLine("hello **world**");
     tctx.flushAssistantBlock();
-    try testing.expect(tctx.commit_lines.items.len >= 2);
-    try testing.expectEqualStrings("", tctx.commit_lines.items[0]);
-    const assistant_plain = try tui_render.sanitize(a, tctx.commit_lines.items[1], 4096);
+    try testing.expect(tctx.commit_lines.items.len >= 1);
+    const assistant_plain = try tui_render.sanitize(a, tctx.commit_lines.items[0], 4096);
     try testing.expect(std.mem.startsWith(u8, assistant_plain, "▌ ● hello world"));
-    try testing.expect(std.mem.indexOf(u8, tctx.commit_lines.items[1], "\x1b[") != null);
+    try testing.expect(std.mem.indexOf(u8, tctx.commit_lines.items[0], "\x1b[") != null);
 
-    // Continuation lines align under the 4-cell gutter without repeating border characters.
-    tctx.in_reply = true;
+    // Paragraphs within the same reply keep a blank separator, and continuation lines align
+    // under the 4-cell gutter without repeating border characters.
     tctx.pushBlockLine("second paragraph");
     tctx.flushAssistantBlock();
-    const last_commit = tctx.commit_lines.items[tctx.commit_lines.items.len - 1];
-    try testing.expect(std.mem.startsWith(u8, last_commit, tui_render.GUTTER_INDENT));
+    try testing.expect(tctx.commit_lines.items.len >= 3);
+    try testing.expectEqualStrings("", tctx.commit_lines.items[tctx.commit_lines.items.len - 2]);
+    const continuation = tctx.commit_lines.items[tctx.commit_lines.items.len - 1];
+    try testing.expect(std.mem.startsWith(u8, continuation, tui_render.GUTTER_INDENT));
 
-    // Muted notices use their own dot gutter and stay dim.
+    // Tool/thinking/notice activity inside the turn is committed without extra blank gaps.
     tctx.commitNotice("context compacted (3 -> 2 items)");
     const notice = tctx.commit_lines.items[tctx.commit_lines.items.len - 1];
     const notice_plain = try tui_render.sanitize(a, notice, 4096);
     try testing.expectEqualStrings("  · context compacted (3 -> 2 items)", notice_plain);
+    try testing.expect(!std.mem.eql(u8, tctx.commit_lines.items[tctx.commit_lines.items.len - 2], ""));
+
+    // A delivered user message starts the next turn with exactly one blank separator; its
+    // assistant reply then follows directly under the prompt without a blank gap.
+    const before_user = tctx.commit_lines.items.len;
+    tctx.commitUserBlockLocked("next turn");
+    try testing.expectEqual(before_user + 2, tctx.commit_lines.items.len);
+    try testing.expectEqualStrings("", tctx.commit_lines.items[before_user]);
+    const user_plain = try tui_render.sanitize(a, tctx.commit_lines.items[before_user + 1], 4096);
+    try testing.expect(std.mem.startsWith(u8, user_plain, "▌ › next turn"));
+
+    tctx.pushBlockLine("next reply");
+    tctx.flushAssistantBlock();
+    try testing.expectEqual(before_user + 3, tctx.commit_lines.items.len);
+    const next_plain = try tui_render.sanitize(a, tctx.commit_lines.items[before_user + 2], 4096);
+    try testing.expect(std.mem.startsWith(u8, next_plain, "▌ ● next reply"));
 }

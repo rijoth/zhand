@@ -118,9 +118,10 @@ Interfaces and tools:
   permanently, `off` hides reasoning entirely, and the mode persists; models that expose no reasoning render nothing),
   folded/sanitized tool previews,
   subtle transcript framing (a 4-cell left gutter with distinct markers and muted palette accents: `▌ ›` user prompts,
-  `▌ ●` assistant replies, `▌ $` tool calls, `▌ ◇` reasoning and `  · ` notices; dim tool previews/notices, blank lines
-  between turns/blocks, and a blank spacer row above the composer box, with no full-width borders or background tint so
-  committed lines stay clean in native scrollback and copy-paste),
+  `▌ ●` assistant replies, `▌ $` tool calls, `▌ ◇` reasoning and `  · ` notices; dim tool previews/notices, one blank
+  line between turns with no blank gaps between the blocks inside a turn so the prompt and everything it caused read as
+  one unit, and a blank spacer row above the composer box, with no full-width borders or background tint so committed
+  lines stay clean in native scrollback and copy-paste),
   an inline startup header printed once into scrollback above the conversation and composer: a compact five-line thin
   line-art `ZHAND` wordmark split beside a metadata block with the version tag, active workspace path, Git branch and clean/dirty
   status, connected model name, and max session token limit (stacked on medium terminals, collapsed to `zhand v…` with
