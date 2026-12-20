@@ -156,7 +156,7 @@ pub const Response = struct {
             try out.appendSlice(out_a, buf[0..n]);
         }
         const raw = try out.toOwnedSlice(out_a);
-        // Orig's `http::read_all` decodes bodies with `String::from_utf8_lossy`.
+        // reference `http::read_all` decodes bodies with `String::from_utf8_lossy`.
         if (std.unicode.utf8ValidateSlice(raw)) return raw;
         return core.lossyUtf8(out_a, raw);
     }

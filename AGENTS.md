@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Native Zig port of TokenCode / FreeHand, implemented as `zhand` (a small terminal coding agent with one editable transcript, one `bash` tool, and one loop). `Orig/` is the Rust reference implementation (TokenCode v0.1.0 / FreeHand); it is **read-only and never modified**.
+Native Zig implementation of the TokenCode / FreeHand coding agent, built as `zhand` (a small terminal coding agent with one editable transcript, one `bash` tool, and one loop).
 
 ## Setup
 
@@ -43,7 +43,7 @@ The build does not wire `--test-filter` args into the test steps; to focus, temp
 
 - **Zig 0.16 APIs**: `std.Io`, `std.process.Init`, explicit allocators. Pass allocators through; use per-request/per-agent arenas and `fsutil` atomic temp+rename writes for persistent state. Long-lived web-hub state uses `std.heap.c_allocator` guarded by `std.Io.Mutex`.
 - **JSON compatibility**: use `zhand.json` (`J = std.json.Value`, `JS.obj/put*/get/flag`, `Style` writers) and `fsutil.writeJson` rather than ad-hoc JSON. Session/config/trace files must stay byte-compatible with FreeHand/Python formatting (insertion-ordered objects, specific dump styles); don't change wire/file shapes casually.
-- **Opt-in features stay opt-in**: every Phase 8-10 surface is gated through `src/features.zig` (truthy config key or `ZHAND_*` env var). With gates off, default single-agent prompts, schemas, flags, and behavior must remain unchanged (parity with `Orig/`).
+- **Opt-in features stay opt-in**: every Phase 8-10 surface is gated through `src/features.zig` (truthy config key or `ZHAND_*` env var). With gates off, default single-agent prompts, schemas, flags, and behavior must remain unchanged (parity with the reference tree).
 - **Security invariants**: never write Authorization headers, OAuth tokens, or API keys to logs, traces, or session files. Web routes require loopback Host, Origin/JSON Content-Type checks, and the per-process token/cookie; workbench/typed-tool/race/agent paths confine paths to canonical roots and reject traversal/symlink escapes. `bash` is unsandboxed under the default `legacy_compat` profile; sandboxed profiles must fail closed, and no confinement may be claimed without tests.
 - **Tests**: every behavior change needs a hermetic test (no live providers/credentials; fake servers on loopback; temp `FREEHAND_HOME`). Keep default `zig build test` fast and passing; platform-specific (Linux sandbox/PTY) tests must skip or degrade cleanly where the kernel feature is unavailable.
 - **Formatting/style**: match surrounding code (`zig fmt` clean, `//!` module doc comments, lowercase snake_case, `errdefer`/`defer` cleanup, no unused imports). Keep `src/lib.zig` exports and `build.zig` roots in sync when adding top-level modules.

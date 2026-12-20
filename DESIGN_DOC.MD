@@ -4,12 +4,12 @@
 |---|---|
 | Status | Architectural redesign; no Zig application code implemented |
 | Design date | 2026-12-18 |
-| Reference implementation | `Orig/` at commit `c157660` (TokenCode v0.1.0, Rust port of FreeHand) |
+| Reference implementation | the reference tree at commit `c157660` (TokenCode v0.1.0, Rust port of FreeHand) |
 | Selected compiler | Zig 0.16.0 (`/home/rijo/.zvm/0.16.0/zig`) |
 | Companion document | [`IMPLEMENTATION_PLAN.MD`](IMPLEMENTATION_PLAN.MD) |
 | Scope | Design for a native Zig implementation named `zhand`, preserving real TokenCode behavior and explicitly separating proposed capabilities |
 
-> **Evidence rule used in this document.** Everything in the “existing” sections was verified from `Orig/src`, `Orig/tests`, `Orig/web`, and the existing suite (184 tests passed with build output outside `Orig/`). Multi-agent orchestration, `/race`, A2A, workflows, SDKs, a general permission engine, and typed built-in tools other than `bash` do **not** exist in this reference revision. They are designed below as **proposed extensions** and are never presented as parity requirements.
+> **Evidence rule used in this document.** Everything in the “existing” sections was verified from the reference `src`, the reference `tests`, the reference `web`, and the existing suite (184 tests passed with build output outside the reference tree). Multi-agent orchestration, `/race`, A2A, workflows, SDKs, a general permission engine, and typed built-in tools other than `bash` do **not** exist in this reference revision. They are designed below as **proposed extensions** and are never presented as parity requirements.
 
 ---
 
@@ -28,7 +28,7 @@ The Zig architecture is layered around ports that matter: model providers, tool 
 
 **Primary preservation target:** the existing single-agent product surface — interactive session, `-p` headless mode, `--json` event stream, resume/continue/fork, three providers, FreeHand-compatible session files, transcript editing/recovery, compaction, auth/account commands, MCP/skills/commands/hooks, exports/traces/stats, inline TUI, local web server and workbench, snapshots, Git flow, and terminals.
 
-**Primary proposed target:** composable typed tools, enforced permissions, a bounded multi-agent runtime, a Git-worktree race engine with objective validation and LLM judging, first-class MCP tools, resumable streaming APIs, an A2A endpoint, an embedded SDK/JSON-RPC interface, and workflow composition. These are roadmap items, not claims about `Orig/`.
+**Primary proposed target:** composable typed tools, enforced permissions, a bounded multi-agent runtime, a Git-worktree race engine with objective validation and LLM judging, first-class MCP tools, resumable streaming APIs, an A2A endpoint, an embedded SDK/JSON-RPC interface, and workflow composition. These are roadmap items, not claims about the reference tree.
 
 ---
 
@@ -265,7 +265,7 @@ All rows here are **Core** because model integration is required for the product
 
 ### 4.5 Implemented but partial / explicit gaps
 
-`README.md` and `PORTING.tsv` are unusually candid; these are **not** implemented in `Orig/`:
+`README.md` and `PORTING.tsv` are unusually candid; these are **not** implemented in the reference tree:
 
 - No `/race`, no subagents, no agent scheduler, no A2A protocol, no workflow engine, no embedded SDK, no team/Slack-style integrations.
 - No permission/approval engine, no sandbox, no command allow/deny policy, no secret redaction subsystem beyond key-storage discipline and shell env filtering.
@@ -304,7 +304,7 @@ Their designs are in §§12–23. They must not be counted as “preserved” in
 
 ### 5.2 Weaknesses and architectural causes
 
-| Weakness | Evidence in `Orig/` | Consequence | Zig response |
+| Weakness | Evidence in the reference tree | Consequence | Zig response |
 |---|---|---|---|
 | God object and dynamic domain | `Agent` plus `Value` transcripts/config/meta; provider helpers used by recovery/compaction/context | Hard to reason about invariants, test units, or add tools/providers safely | Typed `Conversation`, `Config`, `Event`, `Usage`; domain modules |
 | Provider-native transcript is the core state | `Vec<Value>` checked by `it["type"]` / `role` switches in compaction, estimates, context edits, recovery | Provider details leak into every subsystem; model edits can create provider-invalid states | Canonical blocks + lossless wire extensions + provider projectors |
@@ -1691,7 +1691,7 @@ Exports and timelines reconstruct from journal + transcript + spool files as ori
 ---
 ## 17. Multi-agent orchestration (proposed)
 
-> This subsystem does not exist in `Orig/`. It is an architectural extension designed to reuse the single-agent engine and scheduler, not a second runtime. Single-agent parity does not depend on it.
+> This subsystem does not exist in the reference tree. It is an architectural extension designed to reuse the single-agent engine and scheduler, not a second runtime. Single-agent parity does not depend on it.
 
 ### 17.1 Model and vocabulary
 
@@ -1876,7 +1876,7 @@ pub const AgentManager = struct {
 
 ## 18. Race execution architecture (proposed)
 
-> `/race` and its engine do not exist in `Orig/`. This design turns the required race workflow into explicit services over the scheduler, agent manager, permission engine, workspace/VCS port, validator, and judge. It must never weaken single-agent session correctness or write into the target workspace without an audited apply step.
+> `/race` and its engine do not exist in the reference tree. This design turns the required race workflow into explicit services over the scheduler, agent manager, permission engine, workspace/VCS port, validator, and judge. It must never weaken single-agent session correctness or write into the target workspace without an audited apply step.
 
 ### 18.1 Responsibilities and boundaries
 
@@ -2250,7 +2250,7 @@ Terminal/workbench human actions are authorized as the local user. They are stil
 
 ### 22.5 A2A integration (proposed)
 
-A2A is not present in `Orig/`. The design makes it an **inbound/outbound adapter over AgentManager/Turn service**, disabled by default and never a privileged back door.
+A2A is not present in the reference tree. The design makes it an **inbound/outbound adapter over AgentManager/Turn service**, disabled by default and never a privileged back door.
 
 - **Agent Card:** `GET /.well-known/agent-card.json` describes agent identity/capabilities/skills, supported transports/content types, authentication schemes, and limits. It must not leak local paths, session IDs, model credentials, or tool internals. Capabilities reflect policy (e.g. no file writes or no spawning if not enabled).
 - **Task mapping:** an A2A `Task` maps to a zhand task handled by a dedicated top-level agent/session namespace. A2A message parts map to text/data/file references after schema/size validation; unsupported parts get a typed error. Task state maps: `submitted -> submitted/working`; `working` while turn/child agents run; `input-required` for approval/clarification; `completed` on final reply; `failed` on terminal error; `canceled` on cancellation. Artifacts are bounded content or explicit download handles, never arbitrary host paths.
@@ -2312,7 +2312,7 @@ The default build should contain **no third-party Zig packages** in the core run
 | `gh` / remote credentials | Original optional PR creation | Return explanatory failure; core Git operations unaffected |
 | OS sandbox facility | Enforced process confinement (proposed) | Policy must fail closed if sandbox required; otherwise report `unsandboxed` explicitly |
 
-Licensing review at implementation time: Zig std is MIT; vendored candidate md4c is MIT; existing web icons/fonts/licenses remain as in `Orig/web/*.LICENSE` and must be preserved in embedded assets. No GPL/AGPL dependency is planned for the distributed binary.
+Licensing review at implementation time: Zig std is MIT; vendored candidate md4c is MIT; existing web icons/fonts/licenses remain as in the reference `web/*.LICENSE` and must be preserved in embedded assets. No GPL/AGPL dependency is planned for the distributed binary.
 
 ---
 
@@ -2324,7 +2324,7 @@ Licensing review at implementation time: Zig std is MIT; vendored candidate md4c
 - Every subsystem has a seam that is cheap to fake: `Io`/allocator, clock, random, transport, filesystem temp root, process runner (real or fake), VCS (real git in temp repo or fake), credential provider, scheduler queues.
 - Conformance is separated from improvement: a v1 compatibility suite records legacy behavior; new behaviors (permissions, agents, races) have their own specs and cannot accidentally change v1 outputs.
 - Tests assert structured values/events and bounded resource behavior, not timing sleeps where a deterministic ordering primitive can be used. Real-time tests use generous upper bounds only for OS/PTY/network integration.
-- The existing 184 tests are a starting oracle. Port test *intent* first to Zig's `std.testing` fixtures; keep golden files from `Orig/tests/golden` under `tests/conformance/fixtures` (copies, never modifying `Orig/`).
+- The existing 184 tests are a starting oracle. Port test *intent* first to Zig's `std.testing` fixtures; keep golden files from the reference `tests/golden` under `tests/conformance/fixtures` (copies, never modifying the reference tree).
 
 ### 24.2 Layers and required coverage
 
@@ -2364,7 +2364,7 @@ These are engineering gates, all testable offline unless noted.
 
 `zig build test` runs fast unit tests by default. Additional build steps: `test-integration`, `test-conformance`, `test-pty`, `test-stress`, `test-fuzz-smoke`, `bench`. A test fixture module creates unique temp `$FREEHAND_HOME`/workspace directories, sets env per child process (never process-global where avoidable), registers cleanup, and verifies no files left. Fake model servers bind 127.0.0.1 random ports and implement SSE/JSON scripts; fake auth server handles PKCE/token refresh; fake VCS/process implementations are used only for deterministic failure injection, with real Git/shell tests ensuring no mock drift.
 
-Differential tests against the Rust `Orig` binary (built externally with output outside `Orig/`) and optionally FreeHand remain a **release compatibility gate**, not a normal unit dependency. The harness runs both against the same scripted provider, compares requests/transcripts/meta/journal/stdout/events/exit codes and cross-resumes sessions. If an external binary is unavailable, checked-in goldens cover the same contracts. Benchmarks in `BENCHMARKS.md` measure coding-task performance, not runtime speed; do not use them as latency benchmarks.
+Differential tests against the Rust `reference` binary (built externally with output outside the reference tree) and optionally FreeHand remain a **release compatibility gate**, not a normal unit dependency. The harness runs both against the same scripted provider, compares requests/transcripts/meta/journal/stdout/events/exit codes and cross-resumes sessions. If an external binary is unavailable, checked-in goldens cover the same contracts. Benchmarks in `BENCHMARKS.md` measure coding-task performance, not runtime speed; do not use them as latency benchmarks.
 
 ---
 
@@ -2493,7 +2493,7 @@ Linux (glibc and musl if supported for build), macOS current + previous major, l
 
 ## 28. Open architectural questions
 
-These are decisions not settled by evidence in `Orig/`; each has a proposed default and a deadline so implementation is not blocked.
+These are decisions not settled by evidence in the reference tree; each has a proposed default and a deadline so implementation is not blocked.
 
 | ID | Question | Proposed default / options | Decide by |
 |---|---|---|---|
@@ -2661,7 +2661,7 @@ ADR status values: **Accepted for design** (binding on implementation unless sup
 ### ADR-018 — Stage proposed capabilities after single-agent parity
 
 - **Status:** Accepted for design.
-- **Context:** `Orig/` has no multi-agent/race/typed tools/A2A; trying to build them before parity would obscure regressions and inflate risk.
+- **Context:** the reference tree has no multi-agent/race/typed tools/A2A; trying to build them before parity would obscure regressions and inflate risk.
 - **Decision:** Implementation follows the phase order in `IMPLEMENTATION_PLAN.MD`: parity foundations → providers/runtime/tools/sessions → CLI/TUI/web parity → proposed tools/agents/race/interfaces after stable gates. Proposed features are feature-gated and do not alter v1 behavior unless explicitly enabled.
 - **Alternatives rejected:** Build race first to motivate new abstractions; big-bang rewrite; maintain two independent core implementations.
 - **Consequences:** Slower visible delivery of ambitious features but stable checkpoints; architecture is already shaped so they do not require replacing the engine.

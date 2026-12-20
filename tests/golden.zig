@@ -68,7 +68,7 @@ fn runCli(a: std.mem.Allocator, io: Io, home: []const u8, work: []const u8, args
 }
 
 fn goldenPath(a: std.mem.Allocator, name: []const u8) ![]u8 {
-    return std.fs.path.join(a, &.{ source_root, "Orig", "tests", "golden", name });
+    return std.fs.path.join(a, &.{ source_root, "tests", "fixtures", "golden", name });
 }
 
 test "all legacy Markdown exports and stats reports match reference goldens" {
@@ -83,7 +83,7 @@ test "all legacy Markdown exports and stats reports match reference goldens" {
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
     tk.fsutil.makePath(io, work);
-    const fixture_home = try std.fs.path.join(a, &.{ source_root, "Orig", "tests", "fixtures", "home" });
+    const fixture_home = try std.fs.path.join(a, &.{ source_root, "tests", "fixtures", "home" });
     try tk.fsutil.copyTree(io, a, fixture_home, home);
     try substituteHome(io, a, try std.fs.path.join(a, &.{ home, "sessions" }), home);
 
@@ -142,7 +142,7 @@ test "HTML export uses zero defaults and escapes active Markdown content" {
     defer tk.fsutil.removeTree(io, work);
     tk.fsutil.makePath(io, home);
     tk.fsutil.makePath(io, work);
-    try tk.fsutil.copyTree(io, a, try std.fs.path.join(a, &.{ source_root, "Orig", "tests", "fixtures", "home" }), home);
+    try tk.fsutil.copyTree(io, a, try std.fs.path.join(a, &.{ source_root, "tests", "fixtures", "home" }), home);
     try substituteHome(io, a, try std.fs.path.join(a, &.{ home, "sessions" }), home);
     const out = try runCli(a, io, home, work, &.{ "sessions", "export", "20261130-000000-t1", "--html" });
     try std.testing.expectEqual(@as(u8, 0), out.rc);

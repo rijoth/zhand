@@ -40,7 +40,7 @@ pub fn forEach(
         if (line_buf.items.len > 0 and line_buf.items[line_buf.items.len - 1] == '\r') {
             _ = line_buf.pop();
         }
-        // Orig decodes each SSE line with `String::from_utf8_lossy`; JSON strings carrying raw
+        // reference decodes each SSE line with `String::from_utf8_lossy`; JSON strings carrying raw
         // non-UTF-8 bytes still parse after the replacement.
         var lossy_line: ?[]u8 = null;
         defer if (lossy_line) |b| a.free(b);

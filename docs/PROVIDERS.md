@@ -1,6 +1,6 @@
 # Provider support plan
 
-The Rust reference (`Orig/`) names one wire protocol set and a wider set of API services. The three protocol
+The Rust reference implementation names one wire protocol set and a wider set of API services. The three protocol
 kinds remain `openai-responses`, `anthropic`, and `openai-chat` (the value stored in session/connection configs so
 FreeHand parity is unchanged). Every API provider mentioned by the reference is also accepted by name anywhere a
 provider is configured — `--provider`, `config.json`, `zhand models --provider`, `login`/`logout`, and the
@@ -36,8 +36,8 @@ workbench connection APIs — and resolves to its protocol plus default endpoint
 | `vllm` | vLLM (local) | openai-chat | http://localhost:8000/v1 | — | (required) | none |
 | `custom` | Custom compatible service | openai-chat | (required) | OPENAI_API_KEY | (required) | api_key |
 
-The original service rows come from `Orig/src/services_table.rs`; local/custom rows come from
-`Orig/src/workbench.rs` presets and the Chat Completions module note (vLLM/Ollama). `opencode` and `opencode-go`
+The original service rows come from the reference `src/services_table.rs`; local/custom rows come from
+the reference `src/workbench.rs` presets and the Chat Completions module note (vLLM/Ollama). `opencode` and `opencode-go`
 are OpenAI-compatible Chat providers added for their inference endpoints, using `OPENCODE_API_KEY`, the default
 models above, and OpenCode's `x-opencode-session` header (plus an identifying `User-Agent`) on `opencode.ai` hosts.
 Unknown names still fail with an actionable error.

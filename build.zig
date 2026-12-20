@@ -3,6 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    const reference_root = b.option([]const u8, "reference-root", "Path to a local Rust reference checkout for test-differential") orelse "";
 
     const options = b.addOptions();
     options.addOption([]const u8, "version", "0.2.0");
@@ -219,29 +220,35 @@ pub fn build(b: *std.Build) void {
     const crash_step = b.step("test-crash-recovery", "Crash injection, damaged journals and stale lock recovery");
     crash_step.dependOn(&run_crash.step);
 
-    const ref_build = b.addSystemCommand(&.{
-        "cargo",        "build",                                  "--manifest-path", b.pathFromRoot("Orig/Cargo.toml"),
-        "--target-dir", b.pathFromRoot(".zig-cache/orig-target"), "--offline",       "--locked",
-    });
-    const diff_opts = b.addOptions();
-    diff_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "zhand"));
-    diff_opts.addOption([]const u8, "ref_bin", b.pathFromRoot(".zig-cache/orig-target/debug/tokencode"));
-    const diff_mod = b.createModule(.{
-        .root_source_file = b.path("tests/differential.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = true,
-        .imports = &.{
-            .{ .name = "zhand", .module = lib_mod },
-            .{ .name = "build_options", .module = diff_opts.createModule() },
-        },
-    });
-    const diff_test = b.addTest(.{ .name = "differential", .root_module = diff_mod });
-    const run_diff = b.addRunArtifact(diff_test);
-    run_diff.step.dependOn(b.getInstallStep());
-    run_diff.step.dependOn(&ref_build.step);
-    const diff_step = b.step("test-differential", "Live differential conformance against Orig/ (requires cargo offline)");
-    diff_step.dependOn(&run_diff.step);
+    const diff_step = b.step("test-differential", "Live differential conformance against a local reference checkout (requires -Dreference-root=<path> and cargo offline)");
+    if (reference_root.len > 0) {
+        const manifest = std.fs.path.join(std.heap.page_allocator, &.{ reference_root, "Cargo.toml" }) catch @panic("out of memory");
+        const ref_build = b.addSystemCommand(&.{
+            "cargo",        "build",                                 "--manifest-path", b.pathFromRoot(manifest),
+            "--target-dir", b.pathFromRoot(".zig-cache/ref-target"), "--offline",       "--locked",
+        });
+        const diff_opts = b.addOptions();
+        diff_opts.addOption([]const u8, "exe_path", b.getInstallPath(.bin, "zhand"));
+        diff_opts.addOption([]const u8, "ref_bin", b.pathFromRoot(".zig-cache/ref-target/debug/tokencode"));
+        const diff_mod = b.createModule(.{
+            .root_source_file = b.path("tests/differential.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "zhand", .module = lib_mod },
+                .{ .name = "build_options", .module = diff_opts.createModule() },
+            },
+        });
+        const diff_test = b.addTest(.{ .name = "differential", .root_module = diff_mod });
+        const run_diff = b.addRunArtifact(diff_test);
+        run_diff.step.dependOn(b.getInstallStep());
+        run_diff.step.dependOn(&ref_build.step);
+        diff_step.dependOn(&run_diff.step);
+    } else {
+        const hint = b.addSystemCommand(&.{ "sh", "-c", "echo 'set -Dreference-root=/path/to/reference-checkout to run differential tests' >&2; exit 1" });
+        diff_step.dependOn(&hint.step);
+    }
 
     const test_all = b.step("test", "All hermetic fast tests");
     test_all.dependOn(unit_step);

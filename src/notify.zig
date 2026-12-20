@@ -1,18 +1,18 @@
 //! Turn-end notifications (`notify` setting): the shared `bell`/`system`/`off` vocabulary and
-//! the TUI's long-turn terminal bell, matching Orig's `turn_end` behavior.
+//! the TUI's long-turn terminal bell, matching reference `turn_end` behavior.
 
 const std = @import("std");
 const JS = @import("json.zig");
 const J = JS.J;
 
-/// A turn shorter than this is not worth interrupting the person; Orig uses 30 seconds.
+/// A turn shorter than this is not worth interrupting the person; reference uses 30 seconds.
 pub const LONG_TURN_SECONDS: f64 = 30.0;
 
 /// `bell` is the terminal default, `system` asks the web workbench for an OS notification,
 /// and `off` silences turn-end notifications everywhere.
 pub const Mode = enum { bell, system, off };
 
-/// Mirrors Orig's consumers: only the exact strings `off` and `system` have special meaning;
+/// Mirrors reference consumers: only the exact strings `off` and `system` have special meaning;
 /// a missing, non-string or unknown value keeps the terminal bell.
 pub fn fromSettings(settings: J) Mode {
     if (JS.string(settings, "notify")) |value| {
@@ -23,7 +23,7 @@ pub fn fromSettings(settings: J) Mode {
 }
 
 /// True when a finished turn should ring the terminal bell. In the TUI, `system` rings too
-/// (the desktop/browser notification is the web workbench's job, as in Orig).
+/// (the desktop/browser notification is the web workbench's job, as in reference).
 pub fn turnEndBell(mode: Mode, elapsed_s: f64) bool {
     if (mode == .off) return false;
     return elapsed_s >= LONG_TURN_SECONDS;
@@ -36,7 +36,7 @@ pub fn turnEndBellBytes(mode: Mode, elapsed_s: f64) []const u8 {
 
 const testing = std.testing;
 
-test "notify setting values mirror Orig defaults and explicit opt-outs" {
+test "notify setting values mirror reference defaults and explicit opt-outs" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -45,7 +45,7 @@ test "notify setting values mirror Orig defaults and explicit opt-outs" {
     try testing.expectEqual(Mode.bell, fromSettings(try JS.parse(a, "{\"notify\":\"bell\"}")));
     try testing.expectEqual(Mode.system, fromSettings(try JS.parse(a, "{\"notify\":\"system\"}")));
     try testing.expectEqual(Mode.off, fromSettings(try JS.parse(a, "{\"notify\":\"off\"}")));
-    // Unknown or malformed values keep Orig's terminal-bell behavior.
+    // Unknown or malformed values keep reference terminal-bell behavior.
     try testing.expectEqual(Mode.bell, fromSettings(try JS.parse(a, "{\"notify\":\"loud\"}")));
     try testing.expectEqual(Mode.bell, fromSettings(try JS.parse(a, "{\"notify\":false}")));
     try testing.expectEqual(Mode.bell, fromSettings(try JS.parse(a, "{\"notify\":null}")));

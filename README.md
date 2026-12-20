@@ -4,7 +4,7 @@
 It is a small terminal coding agent: the model receives one editable transcript, one tool (`bash`),
 and one loop. It runs shell commands, edits its own context, and stops by replying without a tool call.
 
-Reference baseline: `Orig/` (TokenCode v0.1.0, Rust port of FreeHand). `Orig/` is never modified.
+Compatible with the TokenCode v0.1.0 / FreeHand legacy formats.
 
 ## Build
 
@@ -24,12 +24,11 @@ zig build test-stress           # deterministic scheduler/race/SDK concurrency s
 zig build test-fuzz-smoke       # deterministic-seed parser/codec fuzz smoke
 zig build test-golden           # byte-exact reference Markdown export and stats fixtures
 zig build test-crash-recovery   # damaged journals, stale locks, no auto-run checks
-zig build test-differential     # live flags-off comparison against Orig/ (needs cargo offline cache)
+zig build test-differential -Dreference-root=<path>   # live flags-off differential check (needs cargo offline cache)
 zig fmt --check build.zig src tests
 ```
 
-`test-differential` builds the Rust reference offline into `.zig-cache/orig-target` (leaving `Orig/` untouched)
-and compares normalized requests, transcripts, meta, journals, stderr and exit codes against the Zig binary.
+`test-differential` builds a local Rust reference checkout (passed with `-Dreference-root=<path>`) offline into `.zig-cache/ref-target` and compares normalized requests, transcripts, meta, journals, stderr and exit codes against the Zig binary.
 
 ## Usage
 
@@ -97,7 +96,7 @@ Core runtime and persistence:
   detection, edit journal/trace/events), progress reminders, status line, max turns/cost, interruption, crash state.
 - `bash` tool: `bash -lc` in configured workdir, own process group, timeout/cancel group kill, full output spooled under
   `log/outputs/tNNN_cK.txt`, head/tail 4 MB window, middle truncation in transcript, non-UTF-8 output decoded lossily
-  (`U+FFFD`, matching Orig) before it enters the transcript/providers, shell environment policy filtering, pre/post hooks.
+  (`U+FFFD`, matching reference) before it enters the transcript/providers, shell environment policy filtering, pre/post hooks.
 - FreeHand-compatible session create/list/find/fork/delete/title, context block (environment, AGENTS/CLAUDE files, trust,
   skills, MCP note), compaction (prepare/split/summarize/validate/archive), call trace writer/reader/verify,
   Markdown/HTML export (Markdown byte-matches all reference legacy fixtures, including truncated legacy tool arguments,
@@ -112,10 +111,10 @@ Interfaces and tools:
 - CLI parser/dispatch, headless text and `--json` schema 1, resume/continue/fork/overrides, stdin task, runtime mode,
   account/sessions/trace/stats/skills commands, `_oneshot` worker for titles/suggestions.
 - Inline interactive terminal session (functional streaming loop with raw-mode input when on a TTY): bounded prompt
-  history and Orig's filterable Ctrl-R history picker, UTF-8/CJK cell-width wrapped multiline editing (Alt/Ctrl/Shift-Enter
+  history and reference filterable Ctrl-R history picker, UTF-8/CJK cell-width wrapped multiline editing (Alt/Ctrl/Shift-Enter
   or Ctrl-J new lines, backslash-Enter continuation, word/line motions, Ctrl-A/E/B/F/H/K/U/W, Alt-Backspace, Home/End),
-  bracketed paste, Orig-style
-  streaming Markdown replies (`●` blocks with the Orig palette, headings, lists, tables, quotes and wrapping) and
+  bracketed paste, reference-style
+  streaming Markdown replies (`●` blocks with the reference palette, headings, lists, tables, quotes and wrapping) and
   reasoning summaries (when a model exposes reasoning, each step renders as a collapsible `◇ Thinking` block: the default
   `show_thinking=titles` commits a collapsed dim-italic `◇ Thinking (ctrl+o to expand)` line, and Ctrl-O toggles the dim
   reasoning body (indented to column 2 with no connector) in a repaintable viewer above the live region/idle composer;
@@ -141,7 +140,7 @@ Interfaces and tools:
   line-art `ZHAND` wordmark split beside a metadata block with the version tag, active workspace path, Git branch and clean/dirty
   status, connected model name, and max session token limit (stacked on medium terminals, collapsed to `zhand v…` with
   truncated paths/metadata on narrow ones, with no tagline, outer border, or background fill),
-  a full-screen in-place live region (synchronized repaint with finished lines committed above it; the Orig-style boxed
+  a full-screen in-place live region (synchronized repaint with finished lines committed above it; the reference-style boxed
   input and status bar stay visible while idle, and during turns the in-progress reply is previewed as plain wrapped
   text above the box with an activity/tool line; terminal resizes trigger an immediate viewport reset/repaint so
   reflowed old border/status rows never linger above the live UI; the composer border reports state at a glance — dim gray when the
@@ -220,7 +219,7 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
   stdio execution is bounded by scheduler limits; opt-in `parallel_read` parallelizes only pure read-only typed tools
   while writes, bash/processes, MCP calls and approvals remain serialized barriers. The workflow runner stays sequential.
 - Vendor-specific team/chat adapters are deferred; the generic signed webhook adapter and workflow engine are provided.
-- Full-screen TUI canvas/widget parity with `Orig/src/tui`: the Phase 10D inline editor, Orig keyboard shortcuts and
+- Full-screen TUI canvas/widget parity with the reference `src/tui`: the Phase 10D inline editor, reference keyboard shortcuts and
   app key handling (multiline editing, word/line motions, filterable Ctrl-R history, boxed input, `?` help, Alt-P,
   Ctrl-O/G/L/Z, Esc clear/rewind, double Ctrl-C, `!`/`!!` shell), CJK cell layout, bracketed paste, Markdown/tool
   rendering, left-gutter transcript framing and composer spacing, pickers (including filterable `/model`/Alt-P search and typed custom models), image attachments, snapshot/rewind/branch/auth commands, `/race` review, `@` file/folder
@@ -235,7 +234,7 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
   reference are not claimed.
 - Snapshot overlap ambiguity checks across sessions and the legacy per-session `snapshots.git` migration details are
   simplified; the shared store, checkpoints, diffs, undo/restore, and rewind paths are implemented and tested.
-- macOS WKWebView and Android wrapper build scripts are preserved in `Orig/` and were not rebuilt/packaged here.
+- macOS WKWebView and Android wrapper build scripts are not included or rebuilt here.
 - Windows is not supported.
 
 ## Layout

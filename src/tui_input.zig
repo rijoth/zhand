@@ -44,7 +44,7 @@ pub const COMMANDS = [_]Command{
     .{ .name = "/quit", .description = "leave the session (also /exit)" },
 };
 
-/// Orig's shortcut list, shown below the input while `?` help is open.
+/// reference shortcut list, shown below the input while `?` help is open.
 pub const SHORTCUTS = [_][2][]const u8{
     .{ "/", "commands" },
     .{ "@", "mention a file" },
@@ -106,7 +106,7 @@ fn menuQuery(before: []const u8) ?[]const u8 {
     return before;
 }
 
-/// Project files and folders for `@` suggestions (Orig's `FileIndex`). `root` is borrowed
+/// Project files and folders for `@` suggestions (reference `FileIndex`). `root` is borrowed
 /// and must outlive the index or until `setRoot` replaces it.
 pub const FileIndex = struct {
     io: Io,
@@ -481,7 +481,7 @@ fn isWordChar(cp: u21) bool {
 }
 
 /// The multi-line input buffer: bytes with a UTF-8 boundary cursor, wrapped rows for display
-/// and Up/Down, and line-scoped Home/End/kill (Orig's `Editor`).
+/// and Up/Down, and line-scoped Home/End/kill (reference `Editor`).
 pub const LineEditor = struct {
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -1171,7 +1171,7 @@ pub fn terminalSize() Size {
 pub const Cursor = struct { row: usize, col: usize };
 pub const PaintResult = struct { bytes: []u8, cursor_row: usize };
 
-/// Orig's Screen::paint as bytes: synchronized update, move to the top of the previous live
+/// reference Screen::paint as bytes: synchronized update, move to the top of the previous live
 /// area, clear it, print finished lines above it, then draw the live region in place and leave
 /// the cursor at `cursor` (hidden when there is none). `reset_screen` repaints from a clean
 /// viewport instead (used when a resize reflowed the previous live area so its top row can no
@@ -1236,7 +1236,7 @@ pub fn clearScreenBytes(a: Allocator, cursor_row_in: usize) ![]u8 {
 }
 
 /// The bottom live region's painter: finished lines scroll above it, the live area is redrawn
-/// in place on each frame (Orig's `Screen`). A terminal resize reflows the screen, so the old
+/// in place on each frame (reference `Screen`). A terminal resize reflows the screen, so the old
 /// live area's top row can no longer be located from `cursor_row`; the next frame clears the
 /// viewport and draws from the top-left instead of leaving stale borders above the live UI.
 pub const Screen = struct {
@@ -1304,7 +1304,7 @@ pub fn composerBorderStyle(state: ComposerState) render.Style {
     } } };
 }
 
-/// Orig's `input_box`: a bordered single-row editor (`╭─╮ │ › text │ ╰─╯`) with a dim hint
+/// reference `input_box`: a bordered single-row editor (`╭─╮ │ › text │ ╰─╯`) with a dim hint
 /// when empty. The border color tracks `state`. Returns owned lines and the cursor position
 /// in cells.
 pub fn renderInputBoxPrompt(a: Allocator, width_in: usize, prompt: []const u8, text: []const u8, cursor_byte: usize, hint: []const u8, theme: render.Theme, state: ComposerState) !InputFrame {
@@ -1405,7 +1405,7 @@ pub fn renderFooterLine(a: Allocator, width_in: usize, model: []const u8, effort
 }
 
 /// What the status bar under the input shows: model and effort on the left, context use and
-/// cost on the right (Orig's `App::footer`).
+/// cost on the right (reference `App::footer`).
 pub const StatusInfo = struct {
     model: []const u8 = "",
     effort: []const u8 = "",
@@ -1441,7 +1441,7 @@ fn lerpChannel(from: f64, to: f64, t: f64) u8 {
     return @intFromFloat(@round(from + (to - from) * t));
 }
 
-/// The accent at `t` along Orig's blue-to-violet run (dark and light backgrounds).
+/// The accent at `t` along reference blue-to-violet run (dark and light backgrounds).
 fn statusGradient(t_in: f64, dark: bool) render.Color {
     const from: [3]f64 = if (dark) .{ 0x6e, 0x8b, 0xff } else .{ 0x4e, 0x6e, 0xf2 };
     const to: [3]f64 = if (dark) .{ 0x84, 0x66, 0xff } else .{ 0x7b, 0x5c, 0xff };
@@ -1453,7 +1453,7 @@ fn statusGradient(t_in: f64, dark: bool) render.Color {
     } };
 }
 
-/// Orig's `context_bar`: filled cells run along the accent gradient (at least one from 0.5%),
+/// reference `context_bar`: filled cells run along the accent gradient (at least one from 0.5%),
 /// the remainder is faint.
 fn appendStatusBar(a: Allocator, out: *std.ArrayList(u8), level_in: f64, cells: usize, theme: render.Theme) !void {
     const level = @min(@max(level_in, 0.0), 1.0);
@@ -1483,8 +1483,8 @@ pub fn fitWorkspacePath(a: Allocator, path_in: []const u8, max_cells: usize) ![]
     return render.fitPath(a, path_in, max_cells);
 }
 
-/// Full-width Orig-style status bar: `  model · effort` left (plus a compact dim workspace path
-/// when available), context bar + percentage and cost right, degrading like Orig (16-cell bar →
+/// Full-width reference-style status bar: `  model · effort` left (plus a compact dim workspace path
+/// when available), context bar + percentage and cost right, degrading like reference (16-cell bar →
 /// 8 → percentage only → drop cost) before falling back to a truncated left label. The workspace
 /// path is abbreviated from the front (`…/repo`) rather than dropped, and stays above hints.
 pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme: render.Theme) ![]u8 {
@@ -1647,7 +1647,7 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
     try render.appendStyled(a, &out, fitted, dim_style, theme);
     return out.toOwnedSlice(a);
 }
-/// Orig's `help_lines`: the shortcut table below the input, in up to three columns.
+/// reference `help_lines`: the shortcut table below the input, in up to three columns.
 pub fn renderHelpLines(a: Allocator, width_in: usize, rows_in: usize, theme: render.Theme) ![][]u8 {
     const width = @max(width_in, 20);
     const max_rows = @max(rows_in, 2);
@@ -2663,7 +2663,7 @@ fn processTuiKey(io: Io, a: Allocator, history: *History, editor: *LineEditor, m
 
 pub const LiveKeyAction = enum { edit, submit, interrupt, escape_pressed, redraw, retrieve_queued, expand_last };
 
-/// Key handling for the composer while a turn is running (Orig keeps the editor live and
+/// Key handling for the composer while a turn is running (reference keeps the editor live and
 /// queues Enter for the model's next step). Editing/shortcut parity with the idle editor, but
 /// Esc/Ctrl-C interrupt the turn instead of clearing/rewinding the input.
 pub fn handleLiveKey(a: Allocator, editor: *LineEditor, menu: *Menu, history: *const History, nav_at: *usize, draft: *std.ArrayList(u8), key: Key, cells: usize, queue_nonempty: bool) LiveKeyAction {
@@ -3220,7 +3220,7 @@ pub const FilteredPick = union(enum) {
 pub const FILTER_MAX_BYTES: usize = 512;
 
 /// Filterable picker state shared by the raw-mode loop and unit tests. Matching is a
-/// case-insensitive substring over both the label and detail, as in Orig's `Picker::shown`.
+/// case-insensitive substring over both the label and detail, as in reference `Picker::shown`.
 pub const FilterPicker = struct {
     items: []const PickerItem,
     filter: std.ArrayList(u8) = .empty,
@@ -3260,7 +3260,7 @@ pub const FilterPicker = struct {
         return n;
     }
 
-    /// Keeps a still-visible selection; otherwise moves to the first match (Orig's behavior).
+    /// Keeps a still-visible selection; otherwise moves to the first match (reference behavior).
     pub fn ensureSelection(self: *FilterPicker) void {
         if (self.hasSelection()) return;
         for (self.items, 0..) |item, i| {
@@ -3341,7 +3341,7 @@ pub const FilterPicker = struct {
     }
 
     /// Enter picks the selected row when it is still shown; otherwise a non-empty filter is
-    /// accepted as a typed value when `typed_template` is configured (Orig's `Choice::Typed`).
+    /// accepted as a typed value when `typed_template` is configured (reference `Choice::Typed`).
     pub fn choice(self: *const FilterPicker, a: Allocator) ?FilteredPick {
         if (self.hasSelection()) return .{ .row = self.at };
         if (self.typed_template == null) return null;
@@ -4026,7 +4026,7 @@ test "screen painter redraws the live area in place and restores cursor" {
     try testing.expectEqualStrings("\r\x1b[2A\x1b[J\x1b[?25h", cleared);
 }
 
-test "input box renders Orig borders, prompt, hint and stays within width" {
+test "input box renders reference borders, prompt, hint and stays within width" {
     const theme = render.Theme{ .mode = .true_color, .dark = true };
     const frame = try renderInputBox(testing.allocator, 40, "", 0, "Write to the model", theme, .focused);
     defer freeInputFrame(testing.allocator, frame);
@@ -4126,7 +4126,7 @@ test "idle live frame uses the boxed input prompt and model footer" {
     try testing.expect(any_status);
 }
 
-test "status bar shows model, effort, context percentage and cost like Orig" {
+test "status bar shows model, effort, context percentage and cost like reference" {
     const theme = render.Theme{ .mode = .true_color, .dark = true };
     const status = StatusInfo{ .model = "deepseek-v4.1-flash", .effort = "max", .context_level = 0.42, .cost_usd = 0.12 };
     const line = try renderStatusBar(testing.allocator, 80, status, theme);
@@ -4142,10 +4142,10 @@ test "status bar shows model, effort, context percentage and cost like Orig" {
     try testing.expect(model_at < context_at and context_at < pct_at and pct_at < cost_at);
     // 42% of 16 cells rounds to 7 filled cells; the rest are faint.
     try testing.expect(std.mem.indexOf(u8, plain, "━━━━━━━─────────") != null);
-    // The bar runs from the blue to violet end of Orig's accent gradient.
+    // The bar runs from the blue to violet end of reference accent gradient.
     try testing.expect(std.mem.indexOf(u8, line, "\x1b[38;2;110;139;255m━\x1b[0m") != null);
 
-    // Narrow widths degrade like Orig: 16-cell bar -> 8 -> percentage only + cost -> context only.
+    // Narrow widths degrade like reference: 16-cell bar -> 8 -> percentage only + cost -> context only.
     const mid = try renderStatusBar(testing.allocator, 59, status, theme);
     defer testing.allocator.free(mid);
     const mid_plain = try render.sanitize(testing.allocator, mid, 8192);
@@ -4531,7 +4531,7 @@ test "mention menu only opens for an @ word and renders paths/folders safely" {
     try testing.expect(std.mem.indexOf(u8, safe, "31mname") == null);
 }
 
-test "key parser matches Orig newline, word motion, alt and OSC sequences" {
+test "key parser matches reference newline, word motion, alt and OSC sequences" {
     var p = KeyParser{};
     p.feed("a\r");
     try testing.expectEqual(Key{ .char = 'a' }, p.next(false).?);
@@ -4592,7 +4592,7 @@ test "key parser matches Orig newline, word motion, alt and OSC sequences" {
     try testing.expect(p.next(false) == null);
 }
 
-test "line editor matches Orig multiline layout, vertical motion, words and kills" {
+test "line editor matches reference multiline layout, vertical motion, words and kills" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -4736,7 +4736,7 @@ test "multiline input box, shortcut help and hinted status bar render within wid
     try testing.expectEqual(@as(usize, 80), render.displayWidth(status_plain));
 }
 
-test "handleKey maps Orig navigation, word and kill shortcuts" {
+test "handleKey maps reference navigation, word and kill shortcuts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

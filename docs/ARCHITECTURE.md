@@ -33,7 +33,7 @@
   `cmd_ext.zig` experimental CLI commands; `c_api.zig` optional C ABI over the SDK.
 - **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` + `tui_render.zig` (raw-mode line editor with bounded history,
   Ctrl-R incremental search, cell-width CJK layout, bracketed paste and filtered `/` command menu; safe streaming
-  Markdown/tool-preview renderer; pickers and image attachments; Orig-style in-place live region with a persistent
+  Markdown/tool-preview renderer; pickers and image attachments; reference-style in-place live region with a persistent
   boxed input/footer and, during turns, a bounded plain pending-reply preview above it via synchronized `Screen`
   paint/commit/cursor tracking),
   `web.zig` + `web_journal.zig` + embedded assets under
@@ -179,7 +179,7 @@ the bounded SSE journal/audit log and rate limiter own c-allocator state (journa
 - `tests/fuzz_smoke.zig` drives deterministic PRNG seeds over bounded JSON, SSE/provider-stream, MCP descriptor/result,
   A2A message/tenant/file, webhook signature/replay, compaction/archive codec and export lossy-line inputs. Every case
   resets an arena, asserts parser bounds and never lets a malformed input abort the harness.
-- `tests/differential.zig` runs `test-differential`: it builds `Orig/` offline into `.zig-cache/orig-target` and executes
+- `tests/differential.zig` runs `test-differential`: it builds a local reference checkout (passed with `-Dreference-root=<path>`) offline into `.zig-cache/ref-target` and executes
   both binaries on the same fixed container session against a scripted fake Responses server. Simple and bash-tool
   turns compare request bytes (excluding the per-session cache key), transcript, meta counters, journal events, stderr
   and exit codes after normalizing only ids, timestamps and wall-clock tool durations. This guards the flags-off

@@ -1108,7 +1108,7 @@ test "interactive TUI model picker filters models and supports typed names" {
     var mark: usize = 0;
     try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
 
-    // /model opens a filterable model list with Orig's hint and full catalogue count.
+    // /model opens a filterable model list with reference hint and full catalogue count.
     mark = buf.items.len;
     ptySend(pty.master, "/model \r");
     try ptyExpect(pty.master, &buf, a, "Choose a model", mark, 3000);
@@ -2082,7 +2082,7 @@ test "interactive TUI @ shows project file/folder completion drop-down" {
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
-test "interactive TUI keyboard shortcuts match Orig" {
+test "interactive TUI keyboard shortcuts match reference" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -2274,7 +2274,7 @@ test "interactive TUI /new and /resume switch project sessions with keyboard pic
     }
     try std.testing.expect(new_id.len > 0);
 
-    // /clear is the Orig alias for /new.
+    // /clear is the reference alias for /new.
     try before.appendSlice(a, names.items);
     mark = buf.items.len;
     ptySend(pty.master, "/clear\r");

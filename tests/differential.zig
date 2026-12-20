@@ -1,4 +1,4 @@
-//! Live differential conformance against the Rust reference in Orig/ for legacy single-agent
+//! Live differential conformance against the Rust reference in the reference  for legacy single-agent
 //! flags-off behavior. Both binaries run the same container session against the same fake
 //! Responses server; volatile ids/timestamps/version stamps are normalized, everything else must
 //! match byte-for-byte.
@@ -282,7 +282,7 @@ fn normalizeJournal(a: std.mem.Allocator, raw: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-test "legacy flags-off runtime is prompt, request, transcript and state compatible with Orig" {
+test "legacy flags-off runtime is prompt, request, transcript and state compatible with reference" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -325,7 +325,7 @@ test "legacy flags-off runtime is prompt, request, transcript and state compatib
     try std.testing.expectEqualStrings("bash", JS.string(tools.array.items[0], "name") orelse "");
 }
 
-test "legacy flags-off bash tool turn matches Orig request, transcript and journal" {
+test "legacy flags-off bash tool turn matches reference request, transcript and journal" {
     const io = std.testing.io;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -70,7 +70,7 @@ fn takeChars(a: Allocator, s: []const u8, limit: usize) ![]u8 {
 
 const MAX_TUI_LINE_BYTES: usize = 8192;
 const MAX_TUI_BLOCK_BYTES: usize = 262_144;
-/// Orig's live tool tail: refresh while busy, read the last 16 KiB of the output file, and show
+/// reference live tool tail: refresh while busy, read the last 16 KiB of the output file, and show
 /// at most four dimmed lines below the running command.
 const LIVE_OUTPUT_TAIL_BYTES: u64 = 16 * 1024;
 const LIVE_TAIL_LINES: usize = 4;
@@ -96,7 +96,7 @@ fn countCodepoints(s: []const u8) usize {
     return std.unicode.utf8CountCodepoints(s) catch s.len;
 }
 
-/// Status-bar values matching Orig's `App::footer`: context use only with a positive window and
+/// Status-bar values matching reference `App::footer`: context use only with a positive window and
 /// last request, cost only when known, after at least one request, and at least $0.01.
 fn statusFromValues(
     model: ?[]const u8,
@@ -289,7 +289,7 @@ const TuiCtx = struct {
     in_reply: bool = false,
 
     // The assistant reply being streamed: complete lines are held in a Markdown block
-    // until a blank line or closing fence (just like Orig's Thread::emit).
+    // until a blank line or closing fence (just like reference Thread::emit).
     partial: std.ArrayList(u8) = .empty,
     partial_truncated: bool = false,
     block_lines: std.ArrayList([]u8) = .empty,
@@ -548,7 +548,7 @@ const TuiCtx = struct {
         if (self.agent) |ag| self.live_status = statusFromAgent(ag, self.cwd);
     }
 
-    /// Orig's `turn_end` re-reads the `notify` setting each turn and rings the terminal bell
+    /// reference `turn_end` re-reads the `notify` setting each turn and rings the terminal bell
     /// for a turn that took at least 30 seconds unless notifications are `off`.
     fn turnEndBellBytes(self: *const TuiCtx) []const u8 {
         const elapsed = @max(core.now() - self.turn_t0, 0.0);
@@ -821,7 +821,7 @@ const TuiCtx = struct {
         } else |_| {}
     }
 
-    /// The short label for the live activity line: Orig's Thread::doing shows the current
+    /// The short label for the live activity line: reference Thread::doing shows the current
     /// reasoning title while it streams, then falls back to the phase name.
     fn doingText(self: *TuiCtx, ar: Allocator) ![]const u8 {
         if (core.requested()) return "Stopping";
@@ -932,7 +932,7 @@ const TuiCtx = struct {
         }
     }
 
-    /// Orig's `Thread::live_tail`: read the running bash command's output file (bounded to its
+    /// reference `Thread::live_tail`: read the running bash command's output file (bounded to its
     /// last 16 KiB), hide the agent's "$ command\n" header, and add up to four sanitized,
     /// dimmed lines below the active `$` line. Nothing is written to scrollback.
     fn appendToolTail(self: *TuiCtx, ar: Allocator, w: usize, busy: *std.ArrayList([]const u8)) void {
@@ -1091,7 +1091,7 @@ fn interruptTurn(ti: *TurnInput) void {
     _ = std.c.pthread_kill(ti.main_thread, .INT);
 }
 
-/// Commands Orig allows while a turn runs (`BUSY_OK`). `/thinking` is the stateful one the
+/// Commands reference allows while a turn runs (`BUSY_OK`). `/thinking` is the stateful one the
 /// TUI can apply safely under `ui_mutex`; other slash commands stay in the input.
 fn handleBusyCommand(tc: *TuiCtx, ti: *TurnInput, trimmed: []const u8) bool {
     if (std.mem.eql(u8, trimmed, "/thinking") or std.mem.startsWith(u8, trimmed, "/thinking ")) {
@@ -1239,7 +1239,7 @@ fn sessionSavedText(a: Allocator, session_dir: []const u8) ![]u8 {
     return std.fmt.allocPrint(a, "Session saved · zhand -c resumes it here (or --resume {s})", .{std.fs.path.basename(session_dir)});
 }
 
-/// Prints Orig's exit summary with the active session's unique ID for `-c`/`--resume`.
+/// Prints reference exit summary with the active session's unique ID for `-c`/`--resume`.
 fn printSessionSaved(io: Io, a: Allocator, session_dir: []const u8, theme: tui_render.Theme) void {
     const text = sessionSavedText(a, session_dir) catch return;
     var out: std.ArrayList(u8) = .empty;
@@ -1969,7 +1969,7 @@ fn replayEntry(tctx: *TuiCtx, e: export_mod.Entry) void {
     }
 }
 
-/// Replays the trailing conversation from the session journal onto the screen. Mirrors Orig's
+/// Replays the trailing conversation from the session journal onto the screen. Mirrors reference
 /// `start_screen`: at most `REPLAY_STEPS` entries, starting at an unqueued user turn and printing
 /// a dim notice when earlier steps were omitted.
 fn replayHistory(tctx: *TuiCtx, dir: []const u8) void {
@@ -2695,7 +2695,7 @@ fn tailChars(a: Allocator, s: []const u8, limit: usize) ![]u8 {
 }
 
 /// `!command` runs in the user's shell; `!!command` keeps the output private. A shared command
-/// is added to the transcript as context-only text, like Orig's `Cmd::Share`.
+/// is added to the transcript as context-only text, like reference `Cmd::Share`.
 fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
     const io = ui.io;
     const a = ui.a;
@@ -2959,7 +2959,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         tctx.turn_input = &turn_input;
         tctx.startTurnInput(&turn_input);
         var res = agent.submitParts(final_message, parts);
-        // Messages queued after the model's last step become the next turn, like Orig's
+        // Messages queued after the model's last step become the next turn, like reference
         // Worker Followup. Stop and join the input thread at each turn boundary so the
         // pending set is stable; restart it when a follow-up turn begins.
         while (true) {
@@ -3201,7 +3201,7 @@ test "canonical attachment parts convert to provider-specific image formats" {
     try testing.expect(std.mem.indexOf(u8, chat_s, "\"image_url\":{\"url\":\"data:image/png;base64,") != null);
 }
 
-test "status values mirror Orig context and cost visibility rules" {
+test "status values mirror reference context and cost visibility rules" {
     // Model/effort always present; context requires a window and a previous request.
     const base = statusFromValues("model-x", "max", 100_000, 42_000, true, 7, 0.12, null);
     try testing.expectEqualStrings("model-x", base.model);

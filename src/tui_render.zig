@@ -269,7 +269,7 @@ pub fn truncateCells(a: Allocator, text: []const u8, max_cells: usize, ellipsis:
     return out.toOwnedSlice(a);
 }
 
-// ---- Orig-compatible terminal palette and style engine ---------------------------------------------------- //
+// ---- reference-compatible terminal palette and style engine ---------------------------------------------------- //
 
 pub const StyleMode = enum { none, basic, indexed, true_color };
 pub const Role = enum { accent, assistant, dim, faint, border, link, ok, err, warn, code, add, del };
@@ -405,7 +405,7 @@ fn envTruthy(value: []const u8) bool {
         std.ascii.eqlIgnoreCase(v, "none"));
 }
 
-/// Detects the terminal palette the way Orig does: NO_COLOR/dumb, COLORTERM, TERM, and the
+/// Detects the terminal palette the way reference does: NO_COLOR/dumb, COLORTERM, TERM, and the
 /// `theme` setting / COLORFGBG background when known.
 pub fn detectTheme(theme_setting: ?[]const u8) Theme {
     return detectThemeWith(theme_setting, false);
@@ -1708,7 +1708,7 @@ pub fn appendGutter(a: Allocator, out: *std.ArrayList(u8), kind: TranscriptKind,
     try out.appendSlice(a, " ");
 }
 
-/// Plain-text word wrap using display cells (same breaks as Orig's width::wrap).
+/// Plain-text word wrap using display cells (same breaks as reference width::wrap).
 pub fn wrapPlain(a: Allocator, text: []const u8, cells_in: usize) ![][]u8 {
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -2079,7 +2079,7 @@ pub fn renderToolBlockLines(a: Allocator, name: []const u8, arg: []const u8, bod
     return out.toOwnedSlice(a);
 }
 
-/// Orig's `Thread::pending`: the unfinished Markdown block as plain wrapped preview lines,
+/// reference `Thread::pending`: the unfinished Markdown block as plain wrapped preview lines,
 /// with `● ` on the first line and a two-column hanging indent on continuations, clipped to
 /// the last `rows` rows, with a single leading blank line once something was printed.
 pub fn pendingPreview(
@@ -2438,7 +2438,7 @@ fn plainJoined(a: Allocator, lines: [][]u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
-test "markdown renderer applies Orig styles and strips injected escapes" {
+test "markdown renderer applies reference styles and strips injected escapes" {
     const src = "# Title\n\n**bold** and `code` and [link](https://example.com)\n- item\n> quote\n```zig\nconst x = 1; // 中文\n```\n\x1b[31mEVIL\x1b[0m\n";
     const theme = Theme{ .mode = .true_color, .dark = true };
     const lines = try renderMarkdownLines(testing.allocator, src, 40, theme, 4096);
@@ -2462,7 +2462,7 @@ test "markdown renderer applies Orig styles and strips injected escapes" {
     }
 }
 
-test "markdown blocks render like Orig without markup" {
+test "markdown blocks render like reference without markup" {
     const src = "# Title\n\nHere is **bold** and `code`.\n\n- one\n- two\n\n1. first\n2. second\n\n```python\nprint('hi')\n```\n";
     const lines = try renderMarkdownLines(testing.allocator, src, 40, .{}, 4096);
     defer freeAnsiLines(testing.allocator, lines);
@@ -2508,7 +2508,7 @@ test "tables line up in columns and nested lists/quotes render" {
     try testing.expectEqualStrings("│ quoted", quote_plain);
 }
 
-test "palette degrades across terminal colour modes like Orig" {
+test "palette degrades across terminal colour modes like reference" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(testing.allocator);
     try testing.expect(try appendSgr(testing.allocator, &out, .{ .fg = .{ .role = .accent } }, .{ .mode = .true_color, .dark = false }));

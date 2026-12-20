@@ -4,11 +4,11 @@
 |---|---|
 | Status | Actionable engineering roadmap; no implementation started |
 | Design basis | [`DESIGN_DOC.MD`](DESIGN_DOC.MD), especially §§6–29 and ADRs 001–018 |
-| Reference baseline | `Orig/` commit `c157660`, TokenCode v0.1.0; 184 existing tests pass |
+| Reference baseline | the reference tree commit `c157660`, TokenCode v0.1.0; 184 existing tests pass |
 | Compiler | Zig 0.16.0, pinned |
 | Roadmap shape | 12 phases (0–11), split from the suggested 11-phase outline so complete single-agent parity (Phase 7) precedes proposed orchestration |
 | First shippable parity point | End of Phase 7 / Milestone M4; proposed Phase 10 features are optional after that |
-| Rule | Never modify `Orig/`; never begin a phase by adding empty placeholder modules or fake feature claims |
+| Rule | Never modify the reference tree; never begin a phase by adding empty placeholder modules or fake feature claims |
 
 ---
 
@@ -18,15 +18,15 @@ This plan turns the design into increments that **build, test, and demonstrate v
 
 Definitions used throughout:
 
-- **Parity item:** behavior present in `Orig/` that must be preserved. A parity item is not optional just because it is difficult.
-- **Proposed item:** behavior absent from `Orig/` (typed tools, enforced permissions beyond legacy, multi-agent, race, A2A, workflows, SDK, team adapters). It is feature-gated and must never be advertised as parity.
+- **Parity item:** behavior present in the reference tree that must be preserved. A parity item is not optional just because it is difficult.
+- **Proposed item:** behavior absent from the reference tree (typed tools, enforced permissions beyond legacy, multi-agent, race, A2A, workflows, SDK, team adapters). It is feature-gated and must never be advertised as parity.
 - **Gate:** measurable acceptance criteria that must pass before dependants begin or before the phase is declared done.
 - **Buildable increment:** the repository compiles and its tests run without real API credentials; incomplete user-facing features are either not exposed or clearly typed as unsupported in the phase’s scope, not half-wired.
 - **No placeholder Zig files:** a module is created when it has a real contract, tests, or an adapter used by its phase. Directory sketches in the design are destinations.
 
 ### 1.1 Global engineering rules
 
-1. Never edit, move, or generate build output inside `Orig/`. Set `CARGO_TARGET_DIR` outside it for any baseline checks.
+1. Never edit, move, or generate build output inside the reference tree. Set `CARGO_TARGET_DIR` outside it for any baseline checks.
 2. Pin Zig 0.16.0 in developer setup and CI. Verify any std API used in a new phase against the installed compiler; do not copy Zig 0.13–0.15 examples.
 3. Pass `std.Io` and `std.mem.Allocator` explicitly. Follow the ownership rules in DESIGN §10: arena for transient work, owner + `deinit` for durable values, ref-counted immutable snapshots across effects, no borrowed pointer across async boundaries.
 4. Every potentially blocking operation exposes cancellation. Scheduler owns `Future.cancel`; workers do not call it on another task’s future. External process cancellation targets the process group.
@@ -49,7 +49,7 @@ A phase is done only when:
 - changed compatibility outputs have golden/differential evidence;
 - user-visible unsupported features return typed, actionable messages rather than panic or silently substitute;
 - documentation/ADR/open-question status is updated for decisions made;
-- `Orig/` remains untouched (verify `git -C Orig status --short` is empty);
+- the reference tree remains untouched (verify `reference checkout status check` is empty);
 - the phase’s specific deliverables and acceptance criteria below are met.
 
 ---
@@ -123,8 +123,8 @@ The real build will add separate test roots/modules for integration suites and g
 | Fresh interactive session | `zig build run --` in a PTY |
 | Web once available | `zig build run -- web --no-open --port 0` |
 | Release-shaped build | `zig build -Doptimize=ReleaseSafe` |
-| Verify reference untouched | `git -C Orig status --short` (must print nothing) |
-| Optional baseline Rust tests | `cd Orig && CARGO_TARGET_DIR=/tmp/zhand-rust-target cargo test --locked` (read-only source; output outside) |
+| Verify reference untouched | `reference checkout status check` (must print nothing) |
+| Optional baseline Rust tests | `cd <reference> && CARGO_TARGET_DIR=/tmp/zhand-rust-target cargo test --locked` (read-only source; output outside) |
 
 Test step names are contracts: each phase adds suites to the relevant step and CI invokes `zig build test` for blocking tests, with stress/fuzz/bench scheduled separately. A missing suite step must not be added as a no-op that reports success; steps exist only when tests exist.
 
@@ -132,7 +132,7 @@ Test step names are contracts: each phase adds suites to the relevant step and C
 
 | Phase | Required commands before exit |
 |---|---|
-| 0 | `zig build`, `zig build test`, `zig fmt --check ...`, probe report, `git -C Orig status --short` |
+| 0 | `zig build`, `zig build test`, `zig fmt --check ...`, probe report, `reference checkout status check` |
 | 1 | `zig build test`, property/codec suites, allocator leak checks |
 | 2 | `zig build test`, `zig build test-conformance` provider subset, cancellation tests |
 | 3 | `zig build test`, deterministic agent scenarios, scheduler stress-smoke |
@@ -256,7 +256,7 @@ Size estimates are relative engineering effort (S/M/L/XL), not calendar promises
 
 - CLI entry skeleton that can report version/help and an explicit “feature not present” error.
 - Build steps listed in §2.2; Debug allocator leak checking in tests; `ReleaseSafe` build option.
-- Temp `$FREEHAND_HOME`/workspace support for tests; child-process environment isolation; fixture copy policy from `Orig/tests` (copies only, never writes to `Orig/`).
+- Temp `$FREEHAND_HOME`/workspace support for tests; child-process environment isolation; fixture copy policy from the reference `tests` (copies only, never writes to the reference tree).
 - Structured diagnostic/log interface with bounded fields; no global mutable logger.
 - Initial `docs/architecture.md`/ADR update convention if implementation deviates from design. (These are implementation-time docs; the only current deliverables are the two design/plan MDs.)
 
@@ -271,9 +271,9 @@ Size estimates are relative engineering effort (S/M/L/XL), not calendar promises
 - **0.3 Ownership/leak harness.** Decide the production allocator wiring from `init.gpa`; add test helpers that fail on leaks/bounds. Add an arena/`defer` example test and a `std.Io.Mutex` lock/unlock helper pattern with explicit `io`; do not build a global wrapper that hides `io`.
 - **0.4 Transport/streaming probe.** In a test module, use `std.http.Client` with `io`/allocator against the fake server to verify: POST JSON, chunked/SSE body incremental reads, response head/status/headers, abrupt close, cancellation of a running request Future via the owner, redirect/limit behavior as configured, proxy env behavior if std supports it, custom CA/native cert loading path, and HTTP/1.1 keep-alive. Record limitations and decide whether ADR-007 remains accepted or needs a libcurl transport adapter task.
 - **0.5 Process/PTY probe.** Verify `std.process.spawn(io, ...)` with pipes, cwd/env, `process_group`/`pgid` or POSIX fork/setpgid fallback, TERM→KILL group cleanup, timeout/cancel/reap, and PTY allocation/resize on Linux/macOS. Record whether platform code uses std spawn options or a small fork/exec adapter (no secret/untested assumptions).
-- **0.6 JSON/format probe.** Compare `std.json` output with representative `Orig/tests/golden` exports/config/auth/transcript files; identify Python-style formatting differences (indent, newlines, Unicode escaping, float formatting, ordering). Produce a test-backed plan for the v1 formatter (Phase 1). Confirm `std.crypto` SHA-256/random/base64 output for known vectors.
+- **0.6 JSON/format probe.** Compare `std.json` output with representative the reference `tests/golden` exports/config/auth/transcript files; identify Python-style formatting differences (indent, newlines, Unicode escaping, float formatting, ordering). Produce a test-backed plan for the v1 formatter (Phase 1). Confirm `std.crypto` SHA-256/random/base64 output for known vectors.
 - **0.7 Logging/version/config path skeleton.** Implement bounded log record writing to stderr and a file path supplied by caller, version constants from build options, home-path resolution honoring `FREEHAND_HOME`, and read-only “settings file exists but cannot be parsed” setup. No runtime config merge beyond what Phase 1 will type.
-- **0.8 Reference guard and baseline scripts.** Add a check that `Orig/` is untouched; document the external `CARGO_TARGET_DIR` command for baseline tests. Copy needed golden fixtures (with provenance note) into `tests/conformance/fixtures`; do not alter originals.
+- **0.8 Reference guard and baseline scripts.** Add a check that the reference tree is untouched; document the external `CARGO_TARGET_DIR` command for baseline tests. Copy needed golden fixtures (with provenance note) into `tests/conformance/fixtures`; do not alter originals.
 
 **Deliverables**
 
@@ -292,7 +292,7 @@ Size estimates are relative engineering effort (S/M/L/XL), not calendar promises
 - Two tests can run concurrently with different homes without interference.
 - Transport probe proves or refutes every capability required by DESIGN §13.4/§23.2 with evidence; any gap has an explicit decision and owner before Phase 2.
 - Process probe proves timeout/cancel can terminate a child and a grandchild in the configured group on Linux/macOS.
-- `Orig/` is untouched.
+- the reference tree is untouched.
 
 **Risks and mitigations**
 
@@ -342,7 +342,7 @@ All global DoD criteria plus probe evidence and CI are present; no agent, provid
 - **1.1 Ownership primitives.** Implement `Shared(T)` with atomic refcount, allocator capture, acquire/release; test concurrent acquire/release and zero leaks. Implement arena helpers and bounded buffer types. Add a written ownership checklist in module docs. Avoid generic abstractions that hide allocator ownership; each type exposes explicit `deinit`.
 - **1.2 Core values.** Define typed IDs/revisions, clock/time source (real via `Io`, fake via test module), random source, durations/deadlines. Error categories and diagnostic types from DESIGN §11; a `Diagnostic` must not depend on UI text. Budget structs/ledger primitives with atomic debit/reserve/release and overflow checks.
 - **1.3 Cancellation tree.** Implement token parent/child registration under an owner/coordinator, idempotent `request(reason)`, downward propagation, completed-state checks, and an atomic fast-path readable by effect loops. Write tests for parent cancel, leaf cancel, double cancel, late child registration, and no dependency on a global flag. Leave scheduler Future integration to Phase 3.
-- **1.4 Config schema/codec.** Type known settings from DESIGN/Orig `config.rs` (`model`, provider, base, auth/key env, stream, reasoning, retries, budgets, workspace/bash limits, compaction, progress/status, shell env policy, accounts, etc.). Preserve unknown keys and `_doc`; implement validation errors with field paths. Implement v1 indented/escaped writer and compare against golden config/auth/session files; implement atomic-save interface as a port (real filesystem writer can arrive in Phase 5, but tests use temp files now).
+- **1.4 Config schema/codec.** Type known settings from DESIGN/reference `config.rs` (`model`, provider, base, auth/key env, stream, reasoning, retries, budgets, workspace/bash limits, compaction, progress/status, shell env policy, accounts, etc.). Preserve unknown keys and `_doc`; implement validation errors with field paths. Implement v1 indented/escaped writer and compare against golden config/auth/session files; implement atomic-save interface as a port (real filesystem writer can arrive in Phase 5, but tests use temp files now).
 - **1.5 Conversation model/codec.** Define `Item`, `ContentBlock`, `ToolCall`, `ToolResult`, `ReasoningPart`, `ExtensionPart`, `OwnedJson`; implement deep clone/free, snapshot creation, text extraction, open-call pairing algorithms with placement hooks, `truncateMiddle`, token estimates with image handling, canonical hashing/fingerprints. Implement v1 transcript decode/encode that preserves unknown fields/native JSON, with round-trip fixtures for Responses/Anthropic/Chat shapes. Do not implement provider request bodies yet.
 - **1.6 Transcript edit diff/edit primitives (no live file watcher yet).** Implement typed diff/tokenization for image-view detection and “does this edit only add images/text” classification using canonical content; tests mirror `transcript.rs::viewed_images`/truncation behavior. Live adoption is Phase 5.
 - **1.7 Events.** Implement event envelope with sequence assignment under an owner, typed payload union for every DESIGN §7.3 core event, bounded subscriber queues with coalescing policy hooks for deltas, slow-subscriber disconnect/resync signal, and journal projection data. Test ordering, no-use-after-free when subscriber retains copied payloads, overflow policy, and 100k event stress without leaks.
@@ -390,7 +390,7 @@ Global DoD plus no provider/tool/runtime code yet; all core primitives are prove
 **Objectives**
 
 1. Implement an incremental HTTP/SSE transport with limits, deadlines/cancellation hooks, and no credentials in traces.
-2. Implement the provider-neutral request/response/stream/failure contract and all three existing provider profiles with fidelity to Orig quirks.
+2. Implement the provider-neutral request/response/stream/failure contract and all three existing provider profiles with fidelity to reference quirks.
 3. Implement retry decorators over injectable clock/sleep and the typed failure classifier; verify every recovery signal needed later is recognized.
 4. Prove provider behavior entirely with fixtures/fake servers, without an agent or real API key.
 
@@ -418,7 +418,7 @@ Global DoD plus no provider/tool/runtime code yet; all core primitives are prove
 - **2.6 Chat adapter.** Implement message system+conversation projection, tool schema wrapping, stream options and 400 fallback retry, target host/model classification, effort/thinking field mappings, reasoning replay policy (`send_reasoning` auto/true/false), Mistral ID rewriting, OpenRouter session/cache markers, Gemini/vendor extra fields on tool calls, interleaved reasoning gates. Implement stream merge of text/reasoning/reasoning_details/tool_calls by index, finish reasons, [DONE]/completion checks, JSON fallback, usage normalization.
 - **2.7 Failure classifier and retry decorator.** Encode the DESIGN §11.2 table as typed predicates over `FailureDetail` plus narrow tested text-only recognizers where APIs are unstructured (context/image/unpaired/reasoning/effort/usage codes). Implement `RetryPolicy.plan(failure, attempt counters, budget, config, now, jitter)` as a pure value; decorator executes sleeps via injectable sleeper/cancel hook and emits retry events. Test every recovery action signal and no-retry cases; localhost refused special handling and unbounded connection policy configurable.
 - **2.8 Credentials interface and request authorization.** Implement precedence decisions with injected env/key-store values and provider `planSigns` rules (default Responses host only, key env/gateway checks, session override). Never let a provider read env/store directly; it receives resolved header/token/`chatgpt` flag from gateway. Add tests that trace/request snapshots contain no Authorization header/secret.
-- **2.9 Provider conformance harness.** Build fixture format (HTTP status/headers/body/chunk splits + expected semantic events/final digest/failure/recovery flags). Add representative fixtures for each provider quirks from Orig tests (`providers` unit tests) plus split-boundary and cancellation cases. Add opt-in live smoke harness design/docs but no CI dependency.
+- **2.9 Provider conformance harness.** Build fixture format (HTTP status/headers/body/chunk splits + expected semantic events/final digest/failure/recovery flags). Add representative fixtures for each provider quirks from reference tests (`providers` unit tests) plus split-boundary and cancellation cases. Add opt-in live smoke harness design/docs but no CI dependency.
 
 **Deliverables**
 
@@ -432,7 +432,7 @@ Global DoD plus no provider/tool/runtime code yet; all core primitives are prove
 
 **Acceptance criteria**
 
-- All existing provider behavior represented by `Orig/src/providers` tests has a passing Zig test/fixture or a documented incompatibility accepted by an ADR.
+- All existing provider behavior represented by the reference `src/providers` tests has a passing Zig test/fixture or a documented incompatibility accepted by an ADR.
 - A typed conversation can be submitted to each provider fake server and decoded to canonical items with correct calls/text/usage/status.
 - Cancellation of an in-flight stream completes promptly and leaves no leaked reader/connection/future.
 - Every row of DESIGN §11.2 has at least one classifier/recovery-signal test.
@@ -440,10 +440,10 @@ Global DoD plus no provider/tool/runtime code yet; all core primitives are prove
 
 **Risks and mitigations**
 
-- *Provider quirks are numerous:* fixture-first porting from Orig tests; do not simplify to a lowest-common wire model.
+- *Provider quirks are numerous:* fixture-first porting from reference tests; do not simplify to a lowest-common wire model.
 - *Retry logic becomes entangled with adapters:* keep policy/classification outside adapters; decorators compose.
 - *Std HTTP lacks feature:* Phase 0 gate already identifies; fallback transport task can proceed without provider rewrites.
-- *Unknown live API changes:* opt-in smoke tests and easily updated profiles; compatibility baseline is Orig behavior.
+- *Unknown live API changes:* opt-in smoke tests and easily updated profiles; compatibility baseline is reference behavior.
 
 **Definition of done**
 
@@ -491,7 +491,7 @@ Global DoD plus provider test fixture corpus, transport decision closed, and no 
 - **3.4 Turn loop parity.** Implement all stop conditions and order from DESIGN §14.4: max turns/cost, context threshold hook, model call/recovery, refusal, account, empty replies x3, incomplete note, calls sequential in order, results append, mid-turn edit hook, notes/status line, reply vs done statuses. Use explicit `TerminationPolicy`/status map so v1 strings are output at boundary only. Test scripted scenarios with exact event/order/status assertions.
 - **3.5 Recovery evaluator.** Implement pure decision table (retry, auth refresh stub, compaction stub port, restore last-good, repair calls, strip images/reasoning, stop) with one-shot guards and context flags. Integrate `conversation/repair` and edit acceptance. Tests cover every DESIGN §11.2 row; providers only return typed failures.
 - **3.6 Conversation commit/session port.** Define `SessionStore`/`Lease`/`Clock` ports. Implement a minimal file-backed v1 store: create session dirs/files, load/save state/meta/transcript with atomic write helper, append journal/harness activity, lock via Phase 0 process lock, hold lease across turn commit. Keep scope to what runtime needs; Phase 5 extends fork/list/export/migration. Test stale lock/reload and partial-write recovery basics. Implement in-memory store for deterministic tests.
-- **3.7 Trace writer.** Hook gateway sending/response/stream summary/edit/notes into content-addressed blobs + index under `$FREEHAND_HOME/trace`; provide read/verify subset from Orig `calltrace` as tests. Do not store Authorization headers. Minimal writer enough for runtime; CLI Phase 6.
+- **3.7 Trace writer.** Hook gateway sending/response/stream summary/edit/notes into content-addressed blobs + index under `$FREEHAND_HOME/trace`; provide read/verify subset from reference `calltrace` as tests. Do not store Authorization headers. Minimal writer enough for runtime; CLI Phase 6.
 - **3.8 Context/status basics.** Assemble system prompt text from injected `prompt.md`/default, basic note placement via provider profiles, progress/status stubs as data, token accounting/context estimate baseline from usage. Full environment/AGENTS/skills/MCP context arrives Phase 5; use empty injection now.
 - **3.9 Interruption and crash state.** Implement interrupt token path that cancels effect, closes open tool calls with interrupted results, optionally retains partial assistant item per application policy, records status/meta. Implement crash marking (`last_error`) and load-state repair of open calls. File transcript edit/watch actual integration deferred Phase 5; interfaces tested with edit candidates.
 - **3.10 Deterministic scenario harness.** Build fake model (scripted responses/stream/failure), fake tool, fake clock, in-memory store; record event/transaction traces. Add real integration smoke with loopback fake provider and test tool that returns text (not shipped as product tool).
@@ -563,10 +563,10 @@ Global DoD plus scripted headless-like engine runs and cancellation/session reco
 **Engineering tasks**
 
 - **4.1 Process runner and process groups.** Implement spawn using verified `std.process.spawn(io, ...)`/POSIX adapter; construct argv/env/cwd explicitly; pipes to caller-provided writers; enforce output/total limits; asynchronously wait/timer/cancel. POSIX creates new session/process group; timeout/cancel sends group signal, grace wait, KILL, reap. Capture exit code/signal/timeout/cancel cleanly. Test grandchild killing, background/daemon limitations, fd leaks, stdin null, binary/large output, cancellation before/after spawn, and repeated leak loops.
-- **4.2 Output spooling.** File naming under session `log/outputs` (`tNNN_cK.txt` compatibility), pre-write preamble if v1 output expected, stream stdout+stderr, bounded ring for fast preview, read head/tail window, middle truncation by Unicode scalar/byte caps, footer formatting. Ensure full output persists and preview text matches Orig golden cases. Add artifact reference/metadata type.
+- **4.2 Output spooling.** File naming under session `log/outputs` (`tNNN_cK.txt` compatibility), pre-write preamble if v1 output expected, stream stdout+stderr, bounded ring for fast preview, read head/tail window, middle truncation by Unicode scalar/byte caps, footer formatting. Ensure full output persists and preview text matches reference golden cases. Add artifact reference/metadata type.
 - **4.3 Workspace/path capability.** Implement root construction from a directory handle/absolute canonical path; relative path resolver; reject traversal/absolute unless capability allows; no-follow path walk for create/open/rename/delete; containment checks via dir handles; basic bounded `ls/glob/walk` primitives prepared for Phase 10. Security tests: `..`, `/etc`, prefix collision, symlinks escaping, dangling symlink creation/writes, FIFO/device skip, race attempts where testable. Process cwd uses root handle/path; clearly document that commands can still leave it without sandbox.
 - **4.4 Tool registry/schema/validation/executor.** Implement immutable registry snapshot; descriptors with name/description/schema/side-effect/concurrency/capability; schema serializer to neutral JSON schema and provider profiles; two-stage validate/normalize. Executor takes call/snapshot/context, handles unknown tool, malformed JSON/missing fields/timeouts, permission decision, approval, hooks, execution, result normalization/redaction/spool, event emission; guarantees no side effect before allow/approval. Test pipeline with fake tools for every outcome (`ok`, `tool_error`, `denied`, `cancelled`) and malformed args never executing.
-- **4.5 Bash parity.** Implement schema (required command/description, optional timeout_s), argument acceptance rules, shell discovery (`bash` then `sh`), `-lc`, cwd default/config, timeout config/default/range, process call, hooks block/observe, output footer/killed marker, error text on spawn failure. Run Orig's bash-related unit/PTY expectations as integration fixtures. Add setting for immediate-vs-grace kill; default decision recorded (DESIGN §15.6 proposes grace with compat option).
+- **4.5 Bash parity.** Implement schema (required command/description, optional timeout_s), argument acceptance rules, shell discovery (`bash` then `sh`), `-lc`, cwd default/config, timeout config/default/range, process call, hooks block/observe, output footer/killed marker, error text on spawn failure. Run reference bash-related unit/PTY expectations as integration fixtures. Add setting for immediate-vs-grace kill; default decision recorded (DESIGN §15.6 proposes grace with compat option).
 - **4.6 Shell environment and hooks.** Port `shellenv` semantics (fnmatch globs, inherit modes, default excludes when `ignore_default_excludes=false`, include_only, set). Mark non-security in docs/tests; never pass API keys recovered from auth store into child env. Implement hook config parsing from settings only, command/timeout constraints (default 15 s, max 120 s), JSON event schema, bounded stdout/stderr, pre-hook exit/timeout denial reason, post/observer hook non-blocking failure isolation. Tests with real shell/malicious config (bad JSON, missing command, timeout, output spam).
 - **4.7 Permissions baseline.** Define modes/rules/capabilities/decisions from DESIGN §19.2. Implement deterministic precedence (deny > ask > allow > mode), scope intersection for future child agents, rule matching over tool name/path/workdir/side-effect (not shell command parsing as a security guarantee). Map default/no-policy sessions to `legacy_compat`: bash allowed under original trust gate, no false confinement; typed tool roots enforced. Approval broker creates records keyed by call digest and blocks/returns decision; headless without approver denies `ask` unless explicit preauthorization policy is provided; journal approval decisions. Tests for precedence, child subset later, digest reuse denial, noninteractive fail-closed.
 - **4.8 Redaction.** Secret wrapper/redactor with registered active secrets and patterns (Bearer/API key query/common forms); integrate before journal/log/event/spool persistence where feasible. Test direct secret values and header removal; document transformed/encoded-secret limitation. No secrets in argv/env by default.
@@ -576,7 +576,7 @@ Global DoD plus scripted headless-like engine runs and cancellation/session reco
 
 - Real bash tool, process runner/spooler, workspace/path primitives, registry/executor/validator, permissions/approval/redactor, env policy, hook runner.
 - Minimal but genuine `zhand -p` headless turn with API-key/env credentials and real bash.
-- Security/process integration suites and updated ADRs if behavior defaults differ from Orig.
+- Security/process integration suites and updated ADRs if behavior defaults differ from reference.
 
 **Tests required**
 
@@ -643,13 +643,13 @@ Global DoD plus real headless turn with bash succeeds against a fake provider; s
 
 - **5.1 Store lifecycle, leases, revisions.** Implement full path layout/codecs using Phase 1 compatibility formatter; atomic commit with revision/CAS, unique temp cleanup, fsync policy, process lock/lease + diagnostic owner, read views. Create/list/info/find/fork/delete/title with safe ID/dir validation. Fork copies required files/snapshots/history, resets status/ownership/IDs correctly. Test multi-process contention, stale writer conflict, crash at each write/rename stage, ephemeral files, permissions.
 - **5.2 Recovery and transcript edit integration.** Implement live digest/revision check and adopt/validate edits at before-call/mid-turn/between-turns points; maintain saved-length/tail semantics; journal/event/trace/estimate/image view diffs. Set `edited_pending`, update last-good only after accepted API call, restore on reject with note, detect stale conflict after compaction and abort appropriately. Recovery loader handles incomplete/truncated JSON/JSONL, invalid transcript → last good, interrupted status, open calls. Test all race orders with deterministic barriers.
-- **5.3 Context builder and skills.** Port environment/instructions/trust/skills/MCP note semantics from Orig, including simple front matter parser, directory precedence, truncation lengths and safe XML escaping as original. Inject trusted/project flag from policy/config; no sandbox claims. Keep MCP note source injectable (actual MCP client Phase 7). Unit/golden tests for paths/instructions/trust/skills/front matter; bounded file reads.
+- **5.3 Context builder and skills.** Port environment/instructions/trust/skills/MCP note semantics from reference, including simple front matter parser, directory precedence, truncation lengths and safe XML escaping as original. Inject trusted/project flag from policy/config; no sandbox claims. Keep MCP note source injectable (actual MCP client Phase 7). Unit/golden tests for paths/instructions/trust/skills/front matter; bounded file reads.
 - **5.4 Compaction.** Implement settings validation/merging/model overrides/thresholds; prepare cut algorithm (call/result integrity, split-turn behavior); prompt construction/serialization for provider; summary model calls through gateway without user tools, limits/output caps/retry/auth; response completeness/nonempty/no-calls/no-refusal checks; replacement estimate reduction; archive/trace/edit/journal/event. Integrate threshold/overflow/recovery and manual service call. Golden/unit tests mirroring `compaction.rs` cases + concurrent edit abort + cancellation/budget effects.
-- **5.5 Trace/export/stats.** Complete trace writer half (open/put/request/response/note/edit/writer) and reader/verify/rebuild for CLI; request content excludes auth. Reconstruct export timeline from journal/outputs/transcript; Markdown/HTML formatting exact against Orig goldens for all fixture sessions (hidden/msg-only/broken/no-keyt/large); store images; HTML escaping/CSP-safe output. Implement pricing built-in/cache/session overrides/long-context rules and stats aggregation/report data. Add fixtures copied from Orig tests; no code import.
-- **5.6 Auth store and OAuth.** Implement auth.json read/defaults/locked saves 0700/0600 atomic; active account/record handling; host_id; API key save/delete; ChatGPT token refresh (margin, locking, rotated refresh/token fields, terminal error clears tokens/keeps registration, failed transport distinction), logout revoke and IDs retained. Implement login state machine/PKCE S256/verifier/state/nonce, loopback callback validation/first request only/timeout/denial/error, client ID/registration rules, ID-token claims validation (iss/aud/nonce/exp per existing code), exchange, account replacement rules. Test with fake auth server/browser callback as Orig `tests/auth.rs` plus concurrent refresh lock.
+- **5.5 Trace/export/stats.** Complete trace writer half (open/put/request/response/note/edit/writer) and reader/verify/rebuild for CLI; request content excludes auth. Reconstruct export timeline from journal/outputs/transcript; Markdown/HTML formatting exact against reference goldens for all fixture sessions (hidden/msg-only/broken/no-keyt/large); store images; HTML escaping/CSP-safe output. Implement pricing built-in/cache/session overrides/long-context rules and stats aggregation/report data. Add fixtures copied from reference tests; no code import.
+- **5.6 Auth store and OAuth.** Implement auth.json read/defaults/locked saves 0700/0600 atomic; active account/record handling; host_id; API key save/delete; ChatGPT token refresh (margin, locking, rotated refresh/token fields, terminal error clears tokens/keeps registration, failed transport distinction), logout revoke and IDs retained. Implement login state machine/PKCE S256/verifier/state/nonce, loopback callback validation/first request only/timeout/denial/error, client ID/registration rules, ID-token claims validation (iss/aud/nonce/exp per existing code), exchange, account replacement rules. Test with fake auth server/browser callback as reference `tests/auth.rs` plus concurrent refresh lock.
 - **5.7 Credential resolution integration.** Replace Phase 2 injected resolver with real Store/env/saved-key/session override; `planSigns` exact default-host/key/gateway/session-override rules; missing credentials problem messages at service validation; never attach ChatGPT token to gateway/custom host. Keep provider auth header-only; trace/log tests. Connection profiles materialize/activate/switch/default provider; gateway route model-family behavior and context window model overrides.
 - **5.8 Model/catalog cache.** Implement models.json locked merge/refresh for Responses/Chat/Anthropic and models.dev sync (context/pricing), built-in context window fallbacks; helpers for sessions/models command data. Fake HTTP server tests for pagination/headers/merge/invalid data; no live network in tests.
-- **5.9 Settings/profile persistence.** Implement locked read-modify-write with unique temp, unknown preservation, sync active connection, trust store key by repo/folder, validation errors that refuse to overwrite broken settings. `new_config` merge semantics/gateway route/model defaults/interactive defaults; compare with Orig session config fixtures. Ensure title/config writes use atomic/revisioned path (no original direct-write race).
+- **5.9 Settings/profile persistence.** Implement locked read-modify-write with unique temp, unknown preservation, sync active connection, trust store key by repo/folder, validation errors that refuse to overwrite broken settings. `new_config` merge semantics/gateway route/model defaults/interactive defaults; compare with reference session config fixtures. Ensure title/config writes use atomic/revisioned path (no original direct-write race).
 
 **Deliverables**
 
@@ -663,7 +663,7 @@ Global DoD plus real headless turn with bash succeeds against a fake provider; s
 
 **Acceptance criteria**
 
-- All existing session/export/trace/stats/auth unit/integration test intents in `Orig/tests` and `src` pass against Zig using checked-in fixtures or fake servers.
+- All existing session/export/trace/stats/auth unit/integration test intents in the reference `tests` and `src` pass against Zig using checked-in fixtures or fake servers.
 - A crash injected at every step leaves either prior or new valid revision; two writers cannot both commit; stale writer gets conflict; transcript edits during compaction are preserved and compaction aborts safely.
 - No API key/OAuth token appears in any persisted trace/log/event/export produced by tests.
 - Compaction never runs tools, never cuts call/result, never installs a non-reducing summary, archives original items and updates counters.
@@ -673,7 +673,7 @@ Global DoD plus real headless turn with bash succeeds against a fake provider; s
 
 - *Large phase scope:* split 5A (store/context/compaction/trace/export) and 5B (auth/profiles/models) with separate gates; both precede Phase 6 user-facing login/TUI.
 - *Exact goldens/Python formatting:* use Phase 1 formatter, fixtures, and a compatibility adapter rather than sprinkling special cases.
-- *OAuth security details:* port decision logic from Orig with fake-server tests; never log tokens; security review before real use.
+- *OAuth security details:* port decision logic from reference with fake-server tests; never log tokens; security review before real use.
 - *File locking differences:* revision/CAS in addition to advisory locks; tests with real child processes.
 
 **Definition of done**
@@ -694,7 +694,7 @@ Global DoD plus parity backend data/services pass; minimal `-p` now uses full co
 
 **Objectives**
 
-1. Complete the CLI argument surface and subcommands present in Orig except `mcp`/`web` (Phase 7), with correct exit codes, help/version, resume/continue/fork, credential/model/session/trace/stats/skills commands.
+1. Complete the CLI argument surface and subcommands present in reference except `mcp`/`web` (Phase 7), with correct exit codes, help/version, resume/continue/fork, credential/model/session/trace/stats/skills commands.
 2. Complete headless `-p` modes including `-p -`, text stderr/stdout split, `--json` NDJSON schema 1 with events/final result, runtime container mode, hook/post-turn behavior, and credential checks.
 3. Implement the full inline TUI architecture from DESIGN §20 preserving existing interaction and terminal behavior, plus approval prompts for the new permission engine.
 4. Implement user commands and local skill/command menus, session pickers/replay, editor history/paste/width/Markdown, and PTY tests.
@@ -716,8 +716,8 @@ Global DoD plus parity backend data/services pass; minimal `-p` now uses full co
 **Engineering tasks**
 
 - **6.1 Application service facade.** Finalize typed operations used by all interfaces: open/create/fork/session list; submit/queue/approval/cancel; subscribe/resume; config get/patch; compact/context/export. Ensure interfaces never construct Agent directly. Add command/result DTOs and error mapping; tests calling facade in-process.
-- **6.2 CLI parser/dispatch.** Port every flag/subcommand/usage/help/default validation from Orig CLI and account/sessions/trace/stats/skills commands; preserve stdout/stderr/exit codes. Add `--approval-policy` only as an explicit extension if approved in Q2; default parity. Tests table-drive parse success/failure and help text essentials; no clap-style dependency.
-- **6.3 Headless text/JSON.** Implement new/resume/fork flows, first-run context/task.md, credential/check before request, hooks attach/post_turn, output buffering semantics, NDJSON schema 1 event mapping (`session`, `text`, `reasoning`, `model_call`, `tool_start`, `tool_end`, `context_edit`, `retry`, `compaction*`, `result`), stdout-only final for text mode, errors to stderr/result. Golden tests from Orig `cli/print.rs`/JSON event tests and fake-server E2E; interruption exit/status and cancellation cleanup.
+- **6.2 CLI parser/dispatch.** Port every flag/subcommand/usage/help/default validation from reference CLI and account/sessions/trace/stats/skills commands; preserve stdout/stderr/exit codes. Add `--approval-policy` only as an explicit extension if approved in Q2; default parity. Tests table-drive parse success/failure and help text essentials; no clap-style dependency.
+- **6.3 Headless text/JSON.** Implement new/resume/fork flows, first-run context/task.md, credential/check before request, hooks attach/post_turn, output buffering semantics, NDJSON schema 1 event mapping (`session`, `text`, `reasoning`, `model_call`, `tool_start`, `tool_end`, `context_edit`, `retry`, `compaction*`, `result`), stdout-only final for text mode, errors to stderr/result. Golden tests from reference `cli/print.rs`/JSON event tests and fake-server E2E; interruption exit/status and cancellation cleanup.
 - **6.4 Runtime/container mode.** Implement `zhand runtime` using `$FREEHAND_SESSION`/default, injected prompt/config/task, crash recording on early stop, SIGINT translation. Test crash reason/result file and no interactive assumptions.
 - **6.5 TUI core primitives.** Implement terminal raw-mode/cleanup (cursor/paste/color/OSC background where available), incremental key/paste decoder, UTF-8 editor with layout/history/kill/yank/word/soft-wrap/CJK/`$EDITOR`, generated width tables/tests, safe Markdown renderer/sanitizer. Unit tests pure; PTY tests restoration/split reads/resize.
 - **6.6 TUI reducer/render/presenter.** Implement typed event->view reducer; scrollback emission; bottom live region/activity/queue/input/menu/footer/context bar/cost/usage; tool card state by call ID with bounded live tail; approvals serialized dialog; pickers; notices; turn boundaries. Coalesce deltas without blocking input; no raw model control sequences. Snapshot tests different sizes/colors/modes plus PTY full-turn/stop/resume/queue tests.
@@ -738,8 +738,8 @@ Global DoD plus parity backend data/services pass; minimal `-p` now uses full co
 
 **Acceptance criteria**
 
-- Original TUI scenarios represented by `Orig/tests/tui.rs` and CLI print tests pass in Zig with fake models; `--json` schema 1 event names/order/final result match required fixtures.
-- Headless uses stdout only for final reply/events and stderr for activity; exit statuses match Orig conditions; no raw error debug names leak.
+- Original TUI scenarios represented by the reference `tests/tui.rs` and CLI print tests pass in Zig with fake models; `--json` schema 1 event names/order/final result match required fixtures.
+- Headless uses stdout only for final reply/events and stderr for activity; exit statuses match reference conditions; no raw error debug names leak.
 - PTY tests prove terminal modes/cursor/paste restored on all tested exits and cancellation affects only the current turn.
 - No TUI/web code accesses Agent/store files directly; all mutations go through services and honor locks/revisions.
 - Approval `ask` cannot proceed without an explicit decision; `legacy_compat` behavior is clearly reported.
@@ -747,7 +747,7 @@ Global DoD plus parity backend data/services pass; minimal `-p` now uses full co
 **Risks and mitigations**
 
 - *TUI scope/Markdown fidelity:* use tested safe subset initially; md4c decision via Q13/ADR-017, renderer interface prevents rewrite of state.
-- *CLI behavior drift:* table/golden tests ported from Orig; preserve wording/exit code where scripts depend on it.
+- *CLI behavior drift:* table/golden tests ported from reference; preserve wording/exit code where scripts depend on it.
 - *Approval UX changes behavior:* keep `legacy_compat` default pending Q2; feature flag modes; document.
 - *Flaky PTY tests:* condition waits, virtual screen, generous CI timeouts; keep pure reducer tests primary.
 
@@ -791,18 +791,18 @@ Global DoD plus complete CLI/headless/TUI parity without web/MCP; all existing t
 
 **Engineering tasks**
 
-- **7A.1 MCP client/protocol/transports.** Port protocol version/headers/session behavior, JSON-RPC IDs, stdio framing/buffering/stderr diagnostics/exit handling, HTTP JSON and event-stream responses, timeouts, tool list/call result text/image/resource mapping. CLI service and tests against fake stdio/HTTP servers copied from Orig fixtures. Validate server names/config, env expansion, paired arguments parsing; keep config in global settings locked.
+- **7A.1 MCP client/protocol/transports.** Port protocol version/headers/session behavior, JSON-RPC IDs, stdio framing/buffering/stderr diagnostics/exit handling, HTTP JSON and event-stream responses, timeouts, tool list/call result text/image/resource mapping. CLI service and tests against fake stdio/HTTP servers copied from reference fixtures. Validate server names/config, env expansion, paired arguments parsing; keep config in global settings locked.
 - **7A.2 Persistent MCP daemon.** Implement Unix-socket daemon path derivation, 0600 permissions/ownership/stale cleanup, request/response protocol, idle shutdown, client fallback if daemon unavailable, persistent vs per-call server policy. Tests: stays up between calls, concurrent clients, crash recovery, no arbitrary socket permissions.
-- **7A.3 Snapshots/undo.** Port snapshot store algorithms with Git plumbing outside target repo (environment isolation, temporary index, exclusions, object borrowing/large-file skip), entries/checkpoint/finish/diff/undo/restore/restore paths/ambiguity checks, safety against symlinks/outside root. Use real Git temp repos tests from Orig `snapshots.rs` and integrate session/turn/journal changes events.
+- **7A.3 Snapshots/undo.** Port snapshot store algorithms with Git plumbing outside target repo (environment isolation, temporary index, exclusions, object borrowing/large-file skip), entries/checkpoint/finish/diff/undo/restore/restore paths/ambiguity checks, safety against symlinks/outside root. Use real Git temp repos tests from reference `snapshots.rs` and integrate session/turn/journal changes events.
 - **7A.4 Git flow/worktrees/terminals.** Implement hardened Git runner (version/availability, no shell interpolation, `core.fsmonitor=false`, safe env, hooks policy) and status/diff/commit/push/PR/worktree operations; parse stable output with bounded sizes. Add PTY implementation/tests with split UTF-8/scrollback/resize/exit/close cleanup. Human workbench only; proposed race will reuse primitives later.
 - **7A.5 Suggestions/one-shot.** Implement process/oneshot entry and in-process ask-once service with bounded context/timeout/cancel/slots/cache, clean title/next message, off setting. Fake model tests; no auto titles added to TUI unless product decision.
-- **7B.1 Web server/security foundation.** Build bounded HTTP/1.1 server over verified std primitives; request parser with limits/timeouts; static embedded asset serving; loopback bind; token generation/cookie/secret compare; Host/Origin/Content-Type/auth middleware; error envelope/status mapping; graceful shutdown. Security tests ported/expanded from Orig `tests/web.rs` (missing/wrong token, evil Host/Origin, form content type, bootstrap cookie, no token leaks in logs).
+- **7B.1 Web server/security foundation.** Build bounded HTTP/1.1 server over verified std primitives; request parser with limits/timeouts; static embedded asset serving; loopback bind; token generation/cookie/secret compare; Host/Origin/Content-Type/auth middleware; error envelope/status mapping; graceful shutdown. Security tests ported/expanded from reference `tests/web.rs` (missing/wrong token, evil Host/Origin, form content type, bootstrap cookie, no token leaks in logs).
 - **7B.2 Controllers/SSE/app service.** Implement controller/session registry and subscriptions over typed events, sequence/since reconnect/buffer/overflow, busy/elsewhere/lock detection, turn scheduling via scheduler (or optional worker protocol), queue/unqueue/steer-as-next-step semantics, interrupt scoping, post-turn hooks, config/title events, sync with CLI turns via leases. Verify original JS event expectations and auth message flow through fake model.
 - **7B.3 Legacy routes and features.** Implement all original GET/POST/session actions needed by `web/app.js`/`workbench.js`: overview/sessions/projects/search/commands/settings/models/auth/connections/MCP/skills/workbench/file/git/terminal/trash/workspaces/usage/health/state/export/PDF/images/context/config/model/title/pin/archive/branch/rewind/undo/approval (new additive). Keep route compatibility tests and clear 404/403 semantics. `/api/shutdown`/background remain unsupported with explicit error until deferred decision.
 - **7B.4 Workbench service/files/Git/terminals.** Implement files operations with workspace path checks, size/content limits, preview MIME detection, open/reveal/download restrictions, upload to session/workspace, trash/workspaces/scripts/settings/health; Git actions via 7A.4; terminal ownership/scrollback/resize/write/close through PTY service and event bus; shared state revisions/bootstrap JS semantics. Tests human actions, path traversal/authorization, concurrent revisions, terminal cleanup.
 - **7B.5 Web auth/account/settings flows.** Wire login/logout/status/keys/service selection/models/connection profile editing/gateway settings/MCP add-remove/trust to existing services under auth and JSON validation; never return key values; model list/icons fetchers fake-tested.
-- **7B.6 Asset embedding/build.** Embed `web/*` at build, preserve license notices and content hashes, no runtime dependency on working directory `web/`; test static paths/CSP/404/traversal and model icon generation/API shapes. Build output stays outside `Orig/`.
-- **7C Compatibility gate.** Run full existing-suite intent matrix: unit/porting.tsv features, session/export/trace/stats goldens, auth/web/terminal/snapshot/MCP tests; optional differential scripts against Rust `Orig` binary/external FreeHand. Record every intentional difference (e.g., in-process turn mechanism, TERM grace, JSON v2 sidecars) with ADR/release note. No unresolved parity row.
+- **7B.6 Asset embedding/build.** Embed `web/*` at build, preserve license notices and content hashes, no runtime dependency on working directory `web/`; test static paths/CSP/404/traversal and model icon generation/API shapes. Build output stays outside the reference tree.
+- **7C Compatibility gate.** Run full existing-suite intent matrix: unit/porting.tsv features, session/export/trace/stats goldens, auth/web/terminal/snapshot/MCP tests; optional differential scripts against Rust `reference` binary/external FreeHand. Record every intentional difference (e.g., in-process turn mechanism, TERM grace, JSON v2 sidecars) with ADR/release note. No unresolved parity row.
 
 **Deliverables**
 
@@ -1114,7 +1114,7 @@ Global DoD plus the acceptance criteria for each subphase actually claimed as de
 Candidate backlog, pulled only when prioritized:
 
 - TUI `/diff`, `/undo`, Esc-Esc rewind, `/branch`, in-session `/login`/`/logout` using snapshots/auth services; session picker for bare `--resume`; automatic titles; remote model picker; vi mode/mouse; optional alternate-screen/full-screen mode; TUI image paste/attachments within provider limits.
-- Web improvements beyond parity (shared v2 state, background server/daemon lifecycle, WebSocket mid-turn steering) only after protocol/security design updates. These were explicitly absent in Orig; no parity requirement.
+- Web improvements beyond parity (shared v2 state, background server/daemon lifecycle, WebSocket mid-turn steering) only after protocol/security design updates. These were explicitly absent in reference; no parity requirement.
 - `doctor`, `gc`, `update`, `check` CLI and cleanup/retention/update channels if product wants; define network/update security, signatures, no auto-overwrite of configs.
 
 Each item requires its own scope/ADR/tests; do not bundle into 10A–10C gates.
@@ -1152,7 +1152,7 @@ Cross-cutting: `src/core/*` ownership/cancellation/events review, `src/process/*
 - **11.3 Stress/concurrency/fault suite.** Long-running scheduler/agent-tree/race stress with randomized cancel/deadlines/provider failures/process kills; repeated session open/commit/lease contention; HTTP slowloris/SSE disconnect; tool output/disk quota/ENOSPC; process table/fd limits; memory plateau verification. No leaked children/fds/futures/permits/temp files/worktrees.
 - **11.4 Security validation.** Map tests to DESIGN §19.8 enforcement matrix; web auth/CSRF/CSP/traversal corpus; secret redaction/no-leak across trace/log/event/export; OAuth callback/refresh race; MCP malicious server; sandbox escape tests where adapters exist; race/agent isolation/tenant tests; dependency/license audit and secret scanning. Document residual risks (unsandboxed bash, transformed secret exfil) prominently.
 - **11.5 Performance baseline and optimization.** Measure targets in DESIGN §25.3 on a reproducible reference environment: startup, idle RSS, session open/save/estimate, SSE decode, cancellation latency, 64-agent fan-out, output spool constant memory, web first byte/event. Fix measured bottlenecks without weakening bounds/security; store baseline and regression bands. Decide release optimization mode (default `ReleaseSafe`; document any change).
-- **11.6 Compatibility/upgrade validation.** Run checked-in goldens + optional differential against Orig/FreeHand + cross-directory resume using v1 shared home. Verify mixed-version file handling (Rust/FreeHand reading Zig files), v2 sidecar isolation, auth refresh interop, trace reader compatibility. Write upgrade/migration/rollback and downgrade-limitations docs (especially if v2 features used, newer schemas, default permission changes).
+- **11.6 Compatibility/upgrade validation.** Run checked-in goldens + optional differential against the reference FreeHand + cross-directory resume using v1 shared home. Verify mixed-version file handling (Rust/FreeHand reading Zig files), v2 sidecar isolation, auth refresh interop, trace reader compatibility. Write upgrade/migration/rollback and downgrade-limitations docs (especially if v2 features used, newer schemas, default permission changes).
 - **11.7 Platform scope.** Finalize Linux/macOS packaging and CI. If Windows is in the release scope, execute a separate portability subproject (not a checkbox here): path/case/ACL/locks, console signals, ConPTY, Windows process/Job Object/sandbox, shell tool semantics, Git, web server, tests. It may ship as a later release if Q3 says so. The existing macOS and Android wrapper behavior is already preserved in Phase 7D; new iOS/desktop shells or broader mobile productization remain out unless separately scoped; web assets remain embeddable for a wrapper.
 - **11.8 Packaging/distribution.** Reproducible release builds, version/commit metadata, static/runtime dependency declaration, embedded asset licenses, no debug secrets, deterministic-ish build notes, checksums/signatures where distribution requires, install/update docs. No auto-update service unless separately designed/security-reviewed.
 - **11.9 Documentation and release notes.** User migration guide from Rust TokenCode to `zhand`: session compatibility, new default/security profile, changed mechanisms (in-process turns, TERM grace kill, Ctrl-C semantics), commands parity/known gaps, experimental flags, data locations. Maintain feature matrix statuses, ADR decisions/open questions resolved. Security guide and threat model pointer.
@@ -1175,7 +1175,7 @@ Full `zig build test`; integration/conformance/PTY/web/security/stress/fuzz-smok
 - No test flakes/leaks in required CI over the release observation window; stress/fault suites show bounded threads/memory/fds/children and clean shutdown.
 - Performance within agreed regression bands and no unbounded growth; cancellation/shutdown meet budgets.
 - Packaging installs/runs on supported platforms without dev tree/credentials; docs accurately distinguish existing parity, proposed flags, and unsandboxed limitations.
-- `Orig/` remains untouched; no accidental application dependency on its Rust artifacts.
+- the reference tree remains untouched; no accidental application dependency on its Rust artifacts.
 
 **Risks and mitigations**
 
@@ -1192,13 +1192,13 @@ Global DoD plus release checklist signed for the declared scope. Any features no
 ---
 ## 6. Feature parity matrix
 
-Every major capability verified in `Orig/` has a disposition below. `Orig` evidence points to the implementing source/tests; the Phase column is where the Zig behavior reaches its gate. `R` = behavior preserved through a changed mechanism. `D` = direct parity implementation. `G` = parity implementation with a platform runner/external tool requirement for evidence. Proposed-only capabilities are **not** listed as parity rows; they are tracked in §7.
+Every major capability verified in the reference tree has a disposition below. `reference` evidence points to the implementing source/tests; the Phase column is where the Zig behavior reaches its gate. `R` = behavior preserved through a changed mechanism. `D` = direct parity implementation. `G` = parity implementation with a platform runner/external tool requirement for evidence. Proposed-only capabilities are **not** listed as parity rows; they are tracked in §7.
 
 Verification references are repositories of tests/commands from §§4–5 and the measurable gates in DESIGN §24.3. A parity row is not “Done” until its cited suite exists and passes.
 
 ### 6.1 Core runtime, tools, providers, recovery
 
-| # | Original capability | Orig evidence | Phase | Disposition | Zig verification / notes |
+| # | Original capability | reference evidence | Phase | Disposition | Zig verification / notes |
 |---|---|---|---|---|---|
 | C1 | One-turn model/tool loop; model decides stop via no tool calls | `src/agent/mod.rs` `run_turn` | 3 | D | Scripted agent state-machine suite; every step/commit/order |
 | C2 | Only model tool `bash` (`bash -lc`, description, timeout, workdir, combined output, exit footer) | `agent::tool_bash`, `agent/transcript.rs` | 4 | D | Process/PTY integration, output/truncation goldens, timeout/cancel descendants |
@@ -1225,7 +1225,7 @@ Verification references are repositories of tests/commands from §§4–5 and th
 
 ### 6.2 Persistence, context, extensions, and account utilities
 
-| # | Original capability | Orig evidence | Phase | Disposition | Zig verification / notes |
+| # | Original capability | reference evidence | Phase | Disposition | Zig verification / notes |
 |---|---|---|---|---|---|
 | S1 | FreeHand-compatible session directory layout/create/list/find/fork/delete/title/messages | `session.rs`, `sessions.rs` | 5, 6 | D | Golden lists/exports/config/session files; real-dir fork/delete tests |
 | S2 | `prompt.md`, `config.json`, `session.json`, `transcript.json`, `task.md` compatibility and config merge/defaults | `session.rs`, `config.rs`, `settings.rs` | 1, 5 | D | Byte golden set + unknown-key preservation + merge fixtures |
@@ -1240,7 +1240,7 @@ Verification references are repositories of tests/commands from §§4–5 and th
 | S11 | Persistent stdio MCP daemon on 0600 Unix socket + idle expiry | `daemon.rs`, `mcp.rs` | 7 | G (Unix) | Real daemon lifecycle/socket mode/concurrent client tests; Windows later adapter |
 | S12 | MCP configuration/context note and env expansion | `mcp.rs`, `session.rs` | 5, 7 | D | Config parse/expand/note snapshot tests |
 | S13 | Custom prompt replacements (`{transcript_path}`, `{image_part}`), interactive suffix, prompt reload policy | `load_prompt`, `session.rs::PROMPT` | 3, 5 | D | Prompt-specific tests/goldens |
-| S14 | Export timeline to Markdown/HTML with images, diffs, compaction/edit notes, CSS, escaping | `export.rs`, `webui.rs`, golden files | 5, 6 | D | All Orig golden export fixtures byte-identical; TUI/CLI command tests |
+| S14 | Export timeline to Markdown/HTML with images, diffs, compaction/edit notes, CSS, escaping | `export.rs`, `webui.rs`, golden files | 5, 6 | D | All reference golden export fixtures byte-identical; TUI/CLI command tests |
 | S15 | Stats across zhand/FreeHand, Codex, Claude Code logs with pricing | `stats.rs`, `pricing.rs` | 5, 6 | D | Golden stats fixtures + date/by-model/filter tests |
 | S16 | Title/next-message suggestions via one-shot model call; auto-title in web, settings off/cache/cancel | `suggestions.rs`, `_oneshot` | 7 | D | Fake model one-shot tests, slots/cancel/title cleaning; web integration |
 | S17 | Credentials/settings errors and locked settings writes/profiles | `settings.rs`, `auth.rs` | 5 | D | Broken settings refusal, lock/profile sync, secret-mode tests |
@@ -1249,7 +1249,7 @@ Verification references are repositories of tests/commands from §§4–5 and th
 
 ### 6.3 Interfaces, TUI, web, workbench, and platform wrappers
 
-| # | Original capability | Orig evidence | Phase | Disposition | Zig verification / notes |
+| # | Original capability | reference evidence | Phase | Disposition | Zig verification / notes |
 |---|---|---|---|---|---|
 | I1 | CLI argument surface, flags/defaults/help/version, config preflight, provider choice constraints | `cli/mod.rs`, `cliargs.rs` | 6 | D | Parser/help/error/exit table tests |
 | I2 | Headless `-p` new/resume/fork, stdin `-`, overrides/resumed pinning, stdout final/stderr activity, exit codes | `cli/print.rs` | 4, 6 | D | Fake-model E2E incl resume/fork/override/signal/login errors |
@@ -1267,7 +1267,7 @@ Verification references are repositories of tests/commands from §§4–5 and th
 | I14 | Web turns/events/queue/unqueue/interrupt/config/title/archive/pin/branch/rewind/undo/image/context/export | `control.rs`, `turn.rs`, `server.rs` | 7 | R (in-process/optional worker) | SSE cursor/reconnect + controller tests; same black-box conformance in optional worker mode |
 | I15 | One turn per process isolation model (`_turn` role, stdin commands/stdout events, SIGINT) | `control.rs`, `turn.rs`, `cancel.rs` | 7 | R | In-process scheduler default; optional worker protocol exposed/tested if retained; typed JSONL cancellation/queue tests. Original per-turn process is not required if observable safety holds |
 | I16 | Workbench files: tree/read/write/create/rename/delete/upload/download/search/preview/open; scripts, health, advanced settings | `workbench.rs`, `web/workbench.js` | 7 | D | Real temp workspace tests, path auth corpus, JS call compatibility |
-| I17 | Workbench projects/workspaces/trash and shared JSON state revision/bootstrap | `workbench.rs`, `web/state.js` | 7 | D | CRUD/trash/state revision/conflict tests; no SQLite required by Orig |
+| I17 | Workbench projects/workspaces/trash and shared JSON state revision/bootstrap | `workbench.rs`, `web/state.js` | 7 | D | CRUD/trash/state revision/conflict tests; no SQLite required by reference |
 | I18 | Human Git workbench: status/diff/log/branch/commit/push/quick action/PR, worktree create/merge | `workbench.rs`, `gitflow.rs` | 7 | G (git/gh) | Real Git temp repos; gh optional fake/PATH stub; missing-tool errors |
 | I19 | Git-backed snapshots outside project repo: checkpoint/diff/changes/undo/restore paths/preview/rewind/branch, ambiguity rules, exclusions | `snapshots.rs`, `control.rs` | 7 | G (git) | Real-Git temp suites incl symlink/ignore/overlap/legacy/chinese-path cases |
 | I20 | Integrated PTY terminals: create/read/scrollback/UTF-8/resize/write/close/owner cleanup; web terminal renderer | `terminals.rs`, `web/terminal.js` | 7 | G (Unix) | Real PTY tests + browser JS unit/integration; Windows ConPTY later |
@@ -1283,7 +1283,7 @@ Parity matrix coverage summary: 22 core/tool/provider rows + 19 persistence/exte
 
 ## 7. Deferred, conditional, and excluded work
 
-### 7.1 Original gaps that remain deferred (not existing in `Orig/`)
+### 7.1 Original gaps that remain deferred (not existing in the reference tree)
 
 These are mentioned in README/PORTING as not ported/planned upstream gaps. They are **not parity debt**, and no phase claims them unless separately prioritized:
 
@@ -1370,7 +1370,7 @@ At each phase review, the owner answers explicitly:
 3. Were all new blocking calls cancellation/deadline-aware? Any unbounded queues/buffers/allocations/processes?
 4. Were ownership/lifetime boundaries respected (no borrowed pointers across effects, proper `defer`, snapshot refcounts, output spooling)?
 5. Were all new errors classified/typed and no secrets written to logs/traces/events? Any changes to permission/sandbox claims?
-6. Did the reference `Orig/` stay untouched, and are golden/fixture provenance and licenses updated?
+6. Did the reference the reference tree stay untouched, and are golden/fixture provenance and licenses updated?
 7. Which ADR/open question was resolved or newly raised? Update `DESIGN_DOC.MD` through a reviewed change if a binding decision changes; this plan then updates affected phases/matrix.
 
 ### 8.3 Stop-the-line conditions
@@ -1382,7 +1382,7 @@ Stop feature work and fix before continuing if any of these occur:
 - a cancellation leaks futures/threads/fds/semaphores or a parent reports terminal before children clean up;
 - a path/permission/secret/web-auth test shows an escape or unauthorized action, or `bash`/sandbox capabilities are overstated;
 - a proposed feature is exposed on the parity path/default without its phase gate and flag;
-- `Orig/` has been modified;
+- the reference tree has been modified;
 - a new dependency/toolchain change has no pinned version, license, and compatibility test.
 
 ### 8.4 Completion criteria for the whole plan
