@@ -1125,24 +1125,18 @@ pub fn renderFrame(a: Allocator, prompt: []const u8, editor: *const LineEditor, 
 }
 
 /// Leaves the accepted input on its own line, with the menu cleared. Emits one blank separator
-/// line before the prompt, a colored left-gutter rail before the prompt, and a 4-space
-/// continuation indent for multiline input so user turns stand apart in native scrollback.
+/// line before the user block, then the `> text` block wrapped with a two-column hanging indent.
 pub fn finishFrameThemed(a: Allocator, prompt: []const u8, text: []const u8, theme: render.Theme) ![]u8 {
+    _ = theme;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     try out.appendSlice(a, "\r\x1b[?25h\x1b[J\n");
-    var it = std.mem.splitScalar(u8, text, '\n');
-    var first = true;
-    while (it.next()) |line| {
-        if (first) {
-            try render.appendGutter(a, &out, .user, theme);
-            try out.appendSlice(a, prompt);
-        } else {
-            try out.appendSlice(a, render.GUTTER_INDENT);
-        }
+    const cols = @max(terminalWidth(), 20);
+    const lines = try render.renderUserBlockLines(a, prompt, text, cols, 262_144);
+    defer render.freeLines(a, lines);
+    for (lines) |line| {
         try out.appendSlice(a, line);
         try out.append(a, '\n');
-        first = false;
     }
     return out.toOwnedSlice(a);
 }
@@ -2125,7 +2119,7 @@ fn redraw(io: Io, prompt_base: []const u8, history: *const History, editor: *con
     // The expanded reasoning viewer repaints above the composer, so Ctrl-O can collapse it
     // without touching committed scrollback.
     if (state.thought) |thought| {
-        const thought_lines = render.renderThinkingLines(ar, thought.title, thought.body, true, thought.finished, "ctrl+o to collapse", width -| 1, state.theme, 262_144) catch &[_][]u8{};
+        const thought_lines = render.renderThinkingLines(ar, thought.title, thought.body, true, thought.finished, "ctrl+o to collapse", width, state.theme, 262_144) catch &[_][]u8{};
         const cap = @max(@min(height / 2, height -| (box.lines.len + 4)), 1);
         const clipped = render.clipLinesWithOverflow(ar, thought_lines, cap, state.theme) catch &[_][]const u8{};
         for (clipped) |line| live.append(ar, line) catch {};
@@ -3697,24 +3691,25 @@ test "rendered frame shows dropdown, selection, filtering and cleanup" {
     menu.up();
     _ = try menu.accept(a, &editor, false);
     const done = try finishFrame(a, "› ", editor.text.items);
-    try testing.expect(std.mem.indexOf(u8, done, "› /status\n") != null);
+    try testing.expect(std.mem.indexOf(u8, done, "> /status\n") != null);
 }
 
-test "submitted prompt leaves a blank separator, accent rail and continuation indent" {
+test "submitted prompt leaves a blank separator, `>` glyph and hanging indent" {
     const theme = render.Theme{ .mode = .true_color, .dark = true };
     const done = try finishFrameThemed(testing.allocator, "› ", "first line\nsecond line", theme);
     defer testing.allocator.free(done);
     try testing.expect(std.mem.startsWith(u8, done, "\r\x1b[?25h\x1b[J\n"));
-    try testing.expect(std.mem.indexOf(u8, done, "▌\x1b[0m › first line\n    second line\n") != null);
+    try testing.expect(std.mem.indexOf(u8, done, "> first line\n  second line\n") != null);
+    try testing.expect(std.mem.indexOf(u8, done, "\x1b[") == std.mem.indexOf(u8, done, "\x1b[?25h"));
 
     const plain = try render.sanitize(testing.allocator, done, 4096);
     defer testing.allocator.free(plain);
     const body = std.mem.trimStart(u8, plain, "\r\n");
-    try testing.expectEqualStrings("▌ › first line\n    second line\n", body);
+    try testing.expectEqualStrings("> first line\n  second line\n", body);
 
     const bare = try finishFrameThemed(testing.allocator, "› ", "one\ntwo", .{ .mode = .none, .dark = true });
     defer testing.allocator.free(bare);
-    try testing.expectEqualStrings("\r\x1b[?25h\x1b[J\n▌ › one\n    two\n", bare);
+    try testing.expectEqualStrings("\r\x1b[?25h\x1b[J\n> one\n  two\n", bare);
 }
 
 test "menu scrolling keeps selection visible" {

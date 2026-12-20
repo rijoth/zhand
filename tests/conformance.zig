@@ -1184,8 +1184,7 @@ test "interactive TUI shows reasoning as a collapsed dimmed block toggled by Ctr
     mark = buf.items.len;
     ptySend(pty.master, "default run\r");
     try ptyExpect(pty.master, &buf, a, "default answer", mark, 10000);
-    try ptyExpect(pty.master, &buf, a, "▌ ◇ ", mark, 5000);
-    try ptyExpect(pty.master, &buf, a, "Inspected hidden defaults", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "◇ Thinking", mark, 5000);
     try ptyExpect(pty.master, &buf, a, "ctrl+o to expand", mark, 5000);
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret default body.") == null);
     try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
@@ -1208,8 +1207,7 @@ test "interactive TUI shows reasoning as a collapsed dimmed block toggled by Ctr
     ptySend(pty.master, "titles run\r");
     try ptyExpect(pty.master, &buf, a, "titles answer", mark, 10000);
     try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
-    try ptyExpect(pty.master, &buf, a, "▌ ◇ ", mark, 5000);
-    try ptyExpect(pty.master, &buf, a, "Checked titles mode", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "◇ Thinking", mark, 5000);
     try ptyExpect(pty.master, &buf, a, "ctrl+o to expand", mark, 5000);
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret titles body.") == null);
 
@@ -1219,7 +1217,7 @@ test "interactive TUI shows reasoning as a collapsed dimmed block toggled by Ctr
     mark = buf.items.len;
     ptySend(pty.master, "off run\r");
     try ptyExpect(pty.master, &buf, a, "off answer", mark, 10000);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], " ◇ ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "◇") == null);
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret off body.") == null);
 
     mark = buf.items.len;
@@ -1229,8 +1227,7 @@ test "interactive TUI shows reasoning as a collapsed dimmed block toggled by Ctr
     ptySend(pty.master, "full run\r");
     try ptyExpect(pty.master, &buf, a, "full answer", mark, 10000);
     try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
-    try ptyExpect(pty.master, &buf, a, " ◇ ", mark, 5000);
-    try ptyExpect(pty.master, &buf, a, "Inspected full mode", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "◇ Thinking", mark, 5000);
     try ptyExpect(pty.master, &buf, a, "Visible full body.", mark, 5000);
 
     ptySend(pty.master, "/quit\r");
@@ -1301,18 +1298,19 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     mark = buf.items.len;
     ptySend(pty.master, "run the tool\r");
     try ptyExpect(pty.master, &buf, a, "Print colored lines", mark, 10000);
-    try ptyExpect(pty.master, &buf, a, "red … (+3 lines)", mark, 10000);
-    try ptyExpect(pty.master, &buf, a, " ◇ ", mark, 10000);
-    try ptyExpect(pty.master, &buf, a, "Inspected the layout", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "red … (+2 lines, ctrl+o to expand)", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "◇ Thinking", mark, 10000);
     try ptyExpect(pty.master, &buf, a, "Checking the Markdown path.", mark, 10000);
-    try ptyExpect(pty.master, &buf, a, " ● ", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "● ", mark, 10000);
     try ptyExpect(pty.master, &buf, a, "\x1b[1;4mResult\x1b[0m", mark, 10000);
     try ptyExpect(pty.master, &buf, a, "\x1b[1mdone\x1b[0m", mark, 10000);
     // Tool ANSI output was folded/sanitized: no red SGR from the command reaches the terminal.
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[31m") == null);
-    // Committed blocks use the shared 4-cell gutter with distinct assistant/tool markers.
-    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "▌ ● ") != null);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "▌ $ ") != null);
+    // Committed blocks use the column-0 bullet/prompt glyphs and the `$ Bash(arg)` header.
+    const committed_plain = try stripSgr(a, buf.items[mark..]);
+    try std.testing.expect(std.mem.indexOf(u8, committed_plain, "● ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, committed_plain, "$ Bash(Print colored lines)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, committed_plain, "  ⎿  ") != null);
     const change_path = try std.fs.path.join(a, &.{ work, "change.txt" });
     try std.testing.expect(tk.fsutil.exists(io, change_path));
 
@@ -1354,18 +1352,18 @@ test "interactive TUI safe Markdown, folded tool output, diff/undo and Esc-Esc r
     try std.testing.expect(!tk.fsutil.exists(io, change2_path));
 
     // By the end of the second turn its submitted prompt had one blank separator before it
-    // and the committed reply followed directly under it with no blank gap inside the turn.
+    // and the committed reply is a separate block with exactly one blank separator too.
     const turn2 = buf.items[turn2_mark..];
     try std.testing.expect(std.mem.indexOf(u8, turn2, "\x1b[?25h\x1b[J\r\n") != null);
     const turn2_plain = try stripSgr(a, turn2);
-    try std.testing.expect(std.mem.indexOf(u8, turn2_plain, "▌ › [1 image] second turn") != null);
+    try std.testing.expect(std.mem.indexOf(u8, turn2_plain, "> [1 image] second turn") != null);
     var committed_reply = false;
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, turn2, pos, "▌ ● ")) |at| {
+    while (std.mem.indexOfPos(u8, turn2, pos, "● ")) |at| {
         if (std.mem.lastIndexOf(u8, turn2[0..at], "\x1b[J")) |clear| {
             const between = turn2[clear + 3 .. at];
             const line_end = std.mem.indexOfScalarPos(u8, turn2, at, '\n') orelse turn2.len;
-            if (std.mem.indexOfAny(u8, between, "\r\n") == null and
+            if (std.mem.trim(u8, between, "\r\n").len == 0 and
                 std.mem.indexOf(u8, turn2[at..line_end], "second done") != null)
             {
                 committed_reply = true;
@@ -1637,7 +1635,7 @@ test "interactive TUI streams the running bash tail dimmed under the active comm
 
     // Once the command exits, the live tail disappears and the folded result commits.
     try ptyExpect(pty.master, &buf, a, "live tail done", mark, 10000);
-    try ptyExpect(pty.master, &buf, a, "older-one … (+6 lines)", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "older-one … (+5 lines, ctrl+o to expand)", mark, 10000);
     const idle_mark = buf.items.len;
     try ptyExpect(pty.master, &buf, a, "? for shortcuts", idle_mark, 5000);
     const idle_frame = lastSyncFrame(buf.items, idle_mark);
@@ -1733,7 +1731,7 @@ test "interactive TUI queues live keyboard messages during a running turn" {
     released.store(true, .release);
     try ptyExpect(pty.master, &buf, a, "next step done", mark, 10000);
     const plain = try stripSgr(a, buf.items[mark..]);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "▌ › queued note") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "> queued note") != null);
     ptySend(pty.master, "/quit\r");
     const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
     pty.reaped = true;
@@ -1885,7 +1883,7 @@ test "interactive TUI footer keeps the workspace root across shell directory cha
     // continues to report the configured session workspace afterwards.
     mark = buf.items.len;
     ptySend(pty.master, "!cd /tmp && pwd\r");
-    try ptyExpect(pty.master, &buf, a, "    /tmp", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "  /tmp", mark, 5000);
     try ptyExpect(pty.master, &buf, a, "Ask anything", mark, 5000);
     const after_shell = lastSyncFrame(buf.items, mark);
     try std.testing.expect(std.mem.indexOf(u8, after_shell, work) != null);

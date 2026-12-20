@@ -116,18 +116,23 @@ Interfaces and tools:
   or Ctrl-J new lines, backslash-Enter continuation, word/line motions, Ctrl-A/E/B/F/H/K/U/W, Alt-Backspace, Home/End),
   bracketed paste, Orig-style
   streaming Markdown replies (`●` blocks with the Orig palette, headings, lists, tables, quotes and wrapping) and
-  reasoning summaries (when a model exposes reasoning, each step renders as a dimmed collapsible `▌ ◇` block: the default
-  `show_thinking=titles` commits a collapsed past-tense header with `(ctrl+o to expand)`, and Ctrl-O toggles the dim-italic
-  reasoning body in a repaintable viewer above the live region/idle composer; `/thinking full` commits the expanded body
-  permanently, `off` hides reasoning entirely, and the mode persists; models that expose no reasoning render nothing),
-  folded/sanitized tool previews (while a bash command runs, the last four non-empty output lines
-  stream live in a small dimmed region under the active `$` line, refreshed every 80 ms from the
-  tail of the command's output file and cleared when it finishes),
-  subtle transcript framing (a 4-cell left gutter with distinct markers and muted palette accents: `▌ ›` user prompts,
-  `▌ ●` assistant replies, `▌ $` tool calls, `▌ ◇` reasoning and `  · ` notices; dim tool previews/notices, one blank
-  line between turns with no blank gaps between the blocks inside a turn so the prompt and everything it caused read as
-  one unit, and a blank spacer row above the composer box, with no full-width borders or background tint so committed
-  lines stay clean in native scrollback and copy-paste),
+  reasoning summaries (when a model exposes reasoning, each step renders as a collapsible `◇ Thinking` block: the default
+  `show_thinking=titles` commits a collapsed dim-italic `◇ Thinking (ctrl+o to expand)` line, and Ctrl-O toggles the dim
+  reasoning body (indented to column 2 with no connector) in a repaintable viewer above the live region/idle composer;
+  `/thinking full` commits the expanded body permanently, `off` hides reasoning entirely, and the mode persists; models
+  that expose no reasoning render nothing),
+  folded/sanitized tool previews (`$ Bash(arg)` header with bold name, dim arg and status color amber running /
+  green success / red failure — or `●`/`✓`/`✗` status glyphs under NO_COLOR; results start on the line below with
+  `  ⎿  ` and dim text, show the first line plus `… (+N lines, ctrl+o to expand)` when truncated, and prepend `exit N`
+  in red on failure; while a bash command runs, the last four non-empty output lines stream live dimmed under the
+  active tool line, refreshed every 80 ms and cleared when it finishes),
+  strict message-stream grid (bullets/glyphs at column 0, all text at column 2, wrapped continuations at column 2,
+  wrap width `terminal width - 2 - right margin`, and result continuations at column 5; `> ` user prompts, `● `
+  assistant replies, `$ ` tool calls, `◇ ` reasoning and `· ` notices; exactly one blank line between blocks and none
+  between a tool header and its result, never leading/trailing/doubled blanks; display-width aware for wide chars,
+  combining marks and emoji; `ascii_glyphs` config or `ZHAND_ASCII_GLYPHS` switches `⎿`→`|_`, `●`→`*`, `✱`→`*`; a
+  blank spacer row above the composer box remains, with no full-width borders or background tint so committed lines
+  stay clean in native scrollback and copy-paste),
   an inline startup header printed once into scrollback above the conversation and composer: a compact five-line thin
   line-art `ZHAND` wordmark split beside a metadata block with the version tag, active workspace path, Git branch and clean/dirty
   status, connected model name, and max session token limit (stacked on medium terminals, collapsed to `zhand v…` with

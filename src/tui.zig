@@ -316,8 +316,11 @@ const TuiCtx = struct {
     /// Status snapshot used by the live painter; refreshed on the agent thread so the input
     /// thread never reads agent-owned config/meta concurrently.
     live_status: tui_input.StatusInfo = .{},
+    tool_name: ?[]u8 = null,
     tool_label: ?[]u8 = null,
     tool_started: f64 = 0,
+    /// Spacing state for the transcript: no leading/trailing/doubled blank lines.
+    last_line_blank: bool = true,
     /// While a bash tool runs: the output file holding live stdout/stderr and the exact
     /// "$ command\n" header written by the agent so the tail can hide it.
     tool_output_path: ?[]u8 = null,
@@ -325,6 +328,7 @@ const TuiCtx = struct {
     /// The last tool's header and full sanitized output, for ctrl+o.
     last_output_head: ?[]u8 = null,
     last_output_body: ?[]u8 = null,
+    last_output_is_bash: bool = false,
 
     fn init(io: Io, a: Allocator) TuiCtx {
         return .{ .io = io, .a = a };
@@ -425,6 +429,10 @@ const TuiCtx = struct {
     }
 
     fn clearTool(self: *TuiCtx) void {
+        if (self.tool_name) |t| {
+            self.a.free(t);
+            self.tool_name = null;
+        }
         if (self.tool_label) |t| {
             self.a.free(t);
             self.tool_label = null;
@@ -460,6 +468,7 @@ const TuiCtx = struct {
         }
         self.in_reply = false;
         self.printed = false;
+        self.last_line_blank = true;
         self.streamed_any = false;
         self.saw_text = false;
         self.phase = .thinking;
@@ -473,59 +482,44 @@ const TuiCtx = struct {
         self.commit_lines.clearRetainingCapacity();
     }
 
-    /// ctrl+o: reprint the last tool's header and full bounded output.
+    fn expandedBlockLines(self: *TuiCtx, ar: Allocator) ![][]const u8 {
+        const head = self.last_output_head orelse return &.{};
+        const full = self.last_output_body orelse "";
+        var body: []const u8 = full;
+        var status: tui_render.ToolStatus = .ok;
+        var exit_code: ?i32 = null;
+        if (self.last_output_is_bash) {
+            const parts = tui_render.parseBashResult(full);
+            body = parts.body;
+            status = parts.status;
+            exit_code = parts.exit_code;
+        }
+        const result_lines = try tui_render.renderToolResultLines(ar, body, status, exit_code, @max(self.cols, 20), self.theme, MAX_TUI_BLOCK_BYTES, true);
+        var lines: std.ArrayList([]const u8) = .empty;
+        try lines.append(ar, head);
+        for (result_lines) |line| try lines.append(ar, line);
+        return lines.toOwnedSlice(ar);
+    }
+
+    /// ctrl+o: reprint the last tool's header and full bounded output as one block.
     fn expandLast(self: *TuiCtx) void {
-        const head = self.last_output_head orelse return;
-        const body = self.last_output_body orelse "";
-        writeOut(self.io, "\n");
-        writeOut(self.io, head);
-        writeOut(self.io, "\n");
-        const trimmed = std.mem.trimEnd(u8, body, "\r\n");
-        if (trimmed.len == 0) {
-            writeOut(self.io, "    (no output)\n");
-            return;
-        }
-        var it = std.mem.splitScalar(u8, trimmed, '\n');
-        var count: usize = 0;
-        var more = false;
-        while (it.next()) |line| {
-            if (count >= 2000) {
-                more = true;
-                break;
-            }
-            writeOut(self.io, tui_render.GUTTER_INDENT);
-            writeOut(self.io, line);
-            writeOut(self.io, "\n");
-            count += 1;
-        }
-        if (more) writeOut(self.io, "    … more lines\n");
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        const cols = @max(tui_input.terminalWidth(), 20);
+        self.cols = cols;
+        const lines = self.expandedBlockLines(ar) catch return;
+        self.emitBlockAnsi(true, lines);
     }
 
     /// ctrl+o while the live region is active: queue the full output above the live area and
     /// let the repaint commit it into native scrollback (safe from the input thread under lock).
     fn expandLastLocked(self: *TuiCtx) void {
-        const head = self.last_output_head orelse return;
-        const body = self.last_output_body orelse "";
-        self.emitCommitLine(true, "", head);
-        const trimmed = std.mem.trimEnd(u8, body, "\r\n");
-        if (trimmed.len == 0) {
-            self.emitCommitLine(true, tui_render.GUTTER_INDENT, "(no output)");
-            self.printed = true;
-            return;
-        }
-        var it = std.mem.splitScalar(u8, trimmed, '\n');
-        var count: usize = 0;
-        var more = false;
-        while (it.next()) |line| {
-            if (count >= 2000) {
-                more = true;
-                break;
-            }
-            self.emitCommitLine(true, tui_render.GUTTER_INDENT, line);
-            count += 1;
-        }
-        if (more) self.emitCommitLine(true, tui_render.GUTTER_INDENT, "… more lines");
-        self.printed = true;
+        var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+        defer arena_state.deinit();
+        const ar = arena_state.allocator();
+        const lines = self.expandedBlockLines(ar) catch return;
+        self.emitBlockAnsi(true, lines);
     }
 
     fn queueCommitLine(self: *TuiCtx, line: []const u8) void {
@@ -559,16 +553,13 @@ const TuiCtx = struct {
         if (bell.len > 0) writeOut(self.io, bell);
     }
 
-    /// Commits a muted system notice under the shared 4-cell gutter (`  · `). Safe from the
-    /// turn input thread under `ui_mutex` (temporary buffers use c_allocator).
+    /// Commits a muted system notice (`· text`) as one transcript block.
     fn commitNotice(self: *TuiCtx, text: []const u8) void {
         const ca = std.heap.c_allocator;
-        var buf: std.ArrayList(u8) = .empty;
-        defer buf.deinit(ca);
-        tui_render.appendGutter(ca, &buf, .notice, self.theme) catch return;
-        tui_render.appendStyled(ca, &buf, text, .{ .fg = .{ .role = .dim } }, self.theme) catch return;
-        buf.append(ca, '\n') catch return;
-        self.commitText(false, buf.items);
+        const line = tui_render.renderNoticeLine(ca, text, self.theme) catch return;
+        defer ca.free(line);
+        const one = [_][]const u8{line};
+        self.emitBlockAnsi(false, &one);
     }
 
     fn discardDrafts(self: *TuiCtx) void {
@@ -589,6 +580,7 @@ const TuiCtx = struct {
         self.saw_text = false;
         self.in_reply = false;
         self.printed = true;
+        self.last_line_blank = false;
         self.model = model;
         self.effort = effort;
         self.phase = .thinking;
@@ -603,34 +595,12 @@ const TuiCtx = struct {
         self.paintLiveLocked();
     }
 
-    /// One empty line between transcript units: the boundary before a new user turn or a
-    /// paragraph break inside the same reply. Blocks within a turn sit directly under the
-    /// previous block so the user prompt and everything it caused read as one unit.
-    fn transcriptGap(self: *TuiCtx) void {
-        if (!self.printed) return;
-        if (self.live_active) self.queueCommitLine("") else writeOut(self.io, "\n");
-        self.printed = true;
+    fn blankCommitLine(line: []const u8) bool {
+        return std.mem.trim(u8, line, " \t\r\n").len == 0;
     }
 
-    /// Multi-line text becomes finished lines above the live area while a turn is live;
-    /// otherwise it is written straight to the chosen stream.
-    fn commitText(self: *TuiCtx, to_stdout: bool, text: []const u8) void {
-        if (!self.live_active) {
-            if (to_stdout) writeOut(self.io, text) else writeErr(self.io, text);
-            return;
-        }
-        var start: usize = 0;
-        var i: usize = 0;
-        while (i < text.len) : (i += 1) {
-            if (text[i] == '\n') {
-                self.queueCommitLine(text[start..i]);
-                start = i + 1;
-            }
-        }
-        if (start < text.len) self.queueCommitLine(text[start..]);
-    }
-
-    fn emitCommitLine(self: *TuiCtx, to_stdout: bool, prefix: []const u8, line: []const u8) void {
+    /// Low-level line writer (spacing policy is applied by `emitBlockAnsi`).
+    fn emitRawCommitLine(self: *TuiCtx, to_stdout: bool, prefix: []const u8, line: []const u8) void {
         if (!self.live_active) {
             if (to_stdout) {
                 writeOut(self.io, prefix);
@@ -649,6 +619,33 @@ const TuiCtx = struct {
         buf.appendSlice(ca, prefix) catch return;
         buf.appendSlice(ca, line) catch return;
         self.queueCommitLine(buf.items);
+    }
+
+    fn beginBlock(self: *TuiCtx, to_stdout: bool) void {
+        if (!self.printed or self.last_line_blank) return;
+        self.emitRawCommitLine(to_stdout, "", "");
+        self.last_line_blank = true;
+    }
+
+    /// Emits one complete transcript block with exactly one blank line before it (unless it
+    /// is the first output), no leading/trailing blank lines, and no consecutive blanks.
+    fn emitBlockAnsi(self: *TuiCtx, to_stdout: bool, lines: []const []const u8) void {
+        var first: usize = 0;
+        while (first < lines.len and blankCommitLine(lines[first])) : (first += 1) {}
+        if (first == lines.len) return;
+        var last = lines.len;
+        while (last > first and blankCommitLine(lines[last - 1])) : (last -= 1) {}
+        self.beginBlock(to_stdout);
+        var prev_blank = false;
+        for (lines[first..last]) |line| {
+            const blank = blankCommitLine(line);
+            if (blank and prev_blank) continue;
+            self.emitRawCommitLine(to_stdout, "", line);
+            self.printed = true;
+            self.last_line_blank = blank;
+            prev_blank = blank;
+        }
+        self.last_line_blank = false;
     }
 
     fn pushBlockLine(self: *TuiCtx, line: []const u8) void {
@@ -698,24 +695,12 @@ const TuiCtx = struct {
         }
         self.clearBlockLines();
         if (std.mem.trim(u8, source.items, " \t\r\n").len == 0) return;
-        const total_cells = @max(self.cols -| 1, 20);
-        const content_cells = total_cells -| tui_render.GUTTER_CELLS;
-        const lines = tui_render.renderMarkdownLines(self.a, source.items, content_cells, self.theme, MAX_TUI_BLOCK_BYTES) catch return;
-        defer tui_render.freeAnsiLines(self.a, lines);
+        const cols = if (self.cols >= 20) self.cols else @max(tui_input.terminalWidth(), 20);
+        const lines = tui_render.renderAssistantBlockLines(self.a, source.items, cols, self.theme, MAX_TUI_BLOCK_BYTES) catch return;
+        defer tui_render.freeLines(self.a, lines);
         if (lines.len == 0) return;
-        // Paragraphs inside one reply stay separated by a blank line; the first block of a
-        // reply follows the turn's previous block directly.
-        if (self.in_reply) self.transcriptGap();
-        var first_prefix: std.ArrayList(u8) = .empty;
-        defer first_prefix.deinit(self.a);
-        tui_render.appendGutter(self.a, &first_prefix, .assistant, self.theme) catch return;
-        for (lines, 0..) |line, i| {
-            const first = i == 0 and !self.in_reply;
-            const prefix: []const u8 = if (first) first_prefix.items else tui_render.GUTTER_INDENT;
-            if (first) self.in_reply = true;
-            self.emitCommitLine(true, prefix, line);
-        }
-        self.printed = true;
+        self.emitBlockAnsi(true, lines);
+        self.in_reply = true;
         self.streamed_any = true;
     }
 
@@ -756,23 +741,15 @@ const TuiCtx = struct {
         self.closeAssistantLine();
     }
 
-    /// Commits a delivered queued message under the user gutter, closing any open reply block.
+    /// Commits a delivered queued message as a `> text` user block, closing any open reply.
     fn commitUserBlockLocked(self: *TuiCtx, text: []const u8) void {
         self.closeAssistantLine();
         self.in_reply = false;
-        self.transcriptGap();
-        var first_prefix: std.ArrayList(u8) = .empty;
-        defer first_prefix.deinit(self.a);
-        tui_render.appendGutter(self.a, &first_prefix, .user, self.theme) catch return;
-        first_prefix.appendSlice(self.a, "› ") catch return;
-        var it = std.mem.splitScalar(u8, text, '\n');
-        var first = true;
-        while (it.next()) |line| {
-            const prefix: []const u8 = if (first) first_prefix.items else tui_render.GUTTER_INDENT;
-            first = false;
-            self.emitCommitLine(true, prefix, line);
-        }
-        self.printed = true;
+        const cols = if (self.cols >= 20) self.cols else @max(tui_input.terminalWidth(), 20);
+        const lines = tui_render.renderUserBlockLines(self.a, "> ", text, cols, MAX_TUI_BLOCK_BYTES) catch return;
+        defer tui_render.freeLines(self.a, lines);
+        if (lines.len == 0) return;
+        self.emitBlockAnsi(true, lines);
     }
 
     fn findTitle(self: *TuiCtx, last: bool) void {
@@ -825,16 +802,14 @@ const TuiCtx = struct {
         if (title_trim.len == 0) return;
         if (self.thinking_mode == .off) return;
         self.storeLastReasoning(title_trim, body, finished);
-        // `full` commits the body permanently; the default `titles` mode commits a collapsed
-        // block whose body is toggled by Ctrl-O in the repaintable viewer.
+        // `full` commits the expanded body permanently; the default `titles` mode commits a
+        // collapsed block whose body is toggled by Ctrl-O in the repaintable viewer.
         const expanded = self.thinking_mode == .full;
-        const hint: []const u8 = if (expanded) "" else if (body.len > 0) "ctrl+o to expand" else "";
-        if (tui_render.renderThinkingLines(self.a, title_trim, body, expanded, finished, hint, self.cols, self.theme, MAX_TUI_BLOCK_BYTES)) |lines| {
+        const hint: []const u8 = if (expanded) "" else "ctrl+o to expand";
+        const cols = if (self.cols >= 20) self.cols else @max(tui_input.terminalWidth(), 20);
+        if (tui_render.renderThinkingLines(self.a, title_trim, body, expanded, finished, hint, cols, self.theme, MAX_TUI_BLOCK_BYTES)) |lines| {
             defer tui_render.freeAnsiLines(self.a, lines);
-            if (lines.len > 0) {
-                for (lines) |line| self.emitCommitLine(false, "", line);
-                self.printed = true;
-            }
+            if (lines.len > 0) self.emitBlockAnsi(false, lines);
         } else |_| {}
     }
 
@@ -881,17 +856,17 @@ const TuiCtx = struct {
             try tail_buf.appendSlice(ar, " tokens");
         }
         if (!core.requested()) try tail_buf.appendSlice(ar, " · ctrl-c interrupts");
+        const total = @max(w, 20) -| tui_render.RIGHT_MARGIN_CELLS;
         const min_doing: usize = 12;
-        const tail_cap = w -| 3 -| 2 -| min_doing;
+        const tail_cap = total -| tui_render.GUTTER_CELLS -| 2 -| min_doing;
         const tail = try tui_render.truncateCells(ar, tail_buf.items, tail_cap, true);
         const tail_w = tui_render.displayWidth(tail);
         const doing0 = try self.doingText(ar);
         const doing_full = try std.fmt.allocPrint(ar, "{s}…", .{doing0});
-        const allowed = w -| 3 -| 2 -| tail_w;
+        const allowed = @max(total -| tui_render.GUTTER_CELLS -| (if (tail_w > 0) tail_w + 2 else 0), 1);
         const doing = try tui_render.truncateCells(ar, doing_full, allowed, true);
         var out: std.ArrayList(u8) = .empty;
-        try tui_render.appendStyled(ar, &out, " ", .{}, self.theme);
-        try tui_render.appendStyled(ar, &out, "●", .{ .fg = .{ .role = .accent } }, self.theme);
+        try tui_render.appendStyled(ar, &out, tui_render.glyph("✱", self.theme), tui_render.toolStatusStyle(.running), self.theme);
         try tui_render.appendStyled(ar, &out, " ", .{}, self.theme);
         try tui_render.appendStyled(ar, &out, doing, .{}, self.theme);
         if (tail_w > 0) {
@@ -904,17 +879,10 @@ const TuiCtx = struct {
     fn buildToolLine(self: *TuiCtx, ar: Allocator, w: usize) !?[]const u8 {
         if (self.phase != .tool) return null;
         const label = self.tool_label orelse return null;
+        const name = self.tool_name orelse "tool";
         const secs = @max(core.now() - self.tool_started, 0.0);
-        const clock = try std.fmt.allocPrint(ar, " · {s}", .{try fmtDuration(ar, secs)});
-        const clock_w = tui_render.displayWidth(clock);
-        const allowed = w -| 7 -| clock_w;
-        if (allowed < 4) return null;
-        const label_fit = try tui_render.truncateCells(ar, label, allowed, true);
-        var out: std.ArrayList(u8) = .empty;
-        try tui_render.appendStyled(ar, &out, "   $ ", .{ .fg = .{ .role = .faint } }, self.theme);
-        try tui_render.appendStyled(ar, &out, label_fit, .{}, self.theme);
-        try tui_render.appendStyled(ar, &out, clock, .{ .fg = .{ .role = .dim } }, self.theme);
-        return out.items;
+        const duration = try fmtDuration(ar, secs);
+        return try tui_render.renderToolHeader(ar, name, label, .running, w, self.theme, duration);
     }
 
     fn paintLive(self: *TuiCtx) void {
@@ -977,12 +945,18 @@ const TuiCtx = struct {
         }
         const decoded = core.lossyUtf8(ar, text) catch return;
         const lines = tui_render.liveTailLines(ar, decoded, LIVE_TAIL_LINES) catch return;
-        const avail = @max(w -| 8, 8);
+        const total = @max(w, 20) -| tui_render.RIGHT_MARGIN_CELLS;
+        const prefix_cells = tui_render.resultPrefixCells(self.theme);
+        const avail = @max(total -| prefix_cells, 8);
+        var indent_buf: [32]u8 = undefined;
+        const indent_len = @min(prefix_cells, indent_buf.len);
+        @memset(indent_buf[0..indent_len], ' ');
+        const indent = indent_buf[0..indent_len];
         const dim = tui_render.Style{ .fg = .{ .role = .dim } };
         for (lines) |raw| {
             const fitted = tui_render.truncateCells(ar, raw, avail, true) catch continue;
             var out: std.ArrayList(u8) = .empty;
-            const line = std.fmt.allocPrint(ar, "     {s}", .{fitted}) catch continue;
+            const line = std.fmt.allocPrint(ar, "{s}{s}", .{ indent, fitted }) catch continue;
             tui_render.appendStyled(ar, &out, line, dim, self.theme) catch continue;
             busy.append(ar, out.items) catch {};
         }
@@ -1014,10 +988,10 @@ const TuiCtx = struct {
         }
         const box = tui_input.renderInputBoxPrompt(ar, w, "› ", input_text, input_cursor, input_hint, self.theme, self.composerState()) catch return;
         var busy: std.ArrayList([]const u8) = .empty;
-        if (self.buildActivity(ar, w)) |line| busy.append(ar, line) catch {} else |_| {}
-        const tool_opt = self.buildToolLine(ar, w) catch null;
+        if (self.buildActivity(ar, width)) |line| busy.append(ar, line) catch {} else |_| {}
+        const tool_opt = self.buildToolLine(ar, width) catch null;
         if (tool_opt) |line| busy.append(ar, line) catch {};
-        self.appendToolTail(ar, w, &busy);
+        self.appendToolTail(ar, width, &busy);
         self.appendQueuedLines(ar, w, &busy);
         var status = self.live_status;
         if (status.model.len == 0 and status.effort.len == 0 and status.workspace.len == 0) {
@@ -1044,7 +1018,7 @@ const TuiCtx = struct {
             thought_rows = @min(thought_all.len, @max(@min(room / 2, 8), 1));
         }
         const pending_rows = @min(room -| thought_rows, height / 2);
-        const pending: []const []u8 = tui_render.pendingPreview(ar, self.block_lines.items, self.partial.items, self.partial_truncated, self.in_reply, self.printed, width, pending_rows) catch &[_][]u8{};
+        const pending: []const []u8 = tui_render.pendingPreview(ar, self.block_lines.items, self.partial.items, self.partial_truncated, self.in_reply, self.printed, width, pending_rows, self.theme) catch &[_][]u8{};
         var live: std.ArrayList([]const u8) = .empty;
         if (thought_rows > 0) {
             const clipped_thought = tui_render.clipLinesWithOverflow(ar, thought_all, thought_rows, self.theme) catch &[_][]const u8{};
@@ -1292,6 +1266,27 @@ fn printErrMsg(io: Io, a: Allocator, text: []const u8) void {
     writeSanitizedLine(io, a, false, text, 8192);
 }
 
+/// Display name used in tool headers (`bash` -> `Bash`; other tools keep their name).
+fn toolDisplayName(name: []const u8) []const u8 {
+    if (std.mem.eql(u8, name, "bash")) return "Bash";
+    return if (name.len > 0) name else "tool";
+}
+
+/// Human-readable primary argument for a tool header: the required bash description when
+/// present (falling back to its command), or the description/path/pattern for other tools.
+fn toolArgText(name: []const u8, args: J) []const u8 {
+    if (std.mem.eql(u8, name, "bash")) {
+        if (JS.string(args, "description")) |d| if (d.len > 0) return d;
+        if (JS.string(args, "command")) |c| if (c.len > 0) return c;
+        return "";
+    }
+    if (JS.string(args, "description")) |d| if (d.len > 0) return d;
+    if (JS.string(args, "path")) |p| if (p.len > 0) return p;
+    if (JS.string(args, "pattern")) |p| if (p.len > 0) return p;
+    if (JS.string(args, "command")) |c| if (c.len > 0) return c;
+    return "";
+}
+
 fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
     const tc: *TuiCtx = @ptrCast(@alignCast(ctx));
     tc.lockUi();
@@ -1338,16 +1333,14 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
         tc.settleThinking(true);
         tc.closeAssistantLine();
         const args = JS.get(data, "args") orelse JS.obj();
-        const shown = JS.string(args, "description") orelse JS.string(args, "command") orelse JS.string(data, "name") orelse "";
-        const safe = tui_render.oneLine(tc.a, shown, cols -| 5) catch return;
-        defer tc.a.free(safe);
+        const name_raw = JS.string(data, "name") orelse "tool";
+        const disp_name = toolDisplayName(name_raw);
+        const arg_raw = toolArgText(name_raw, args);
         tc.phase = .tool;
         tc.tool_started = core.now();
         tc.clearTool();
-        const cmd = JS.string(args, "command") orelse shown;
-        if (tui_render.oneLine(tc.a, cmd, cols -| 5)) |label| {
-            tc.tool_label = label;
-        } else |_| {}
+        tc.tool_name = tui_render.oneLine(tc.a, disp_name, 256) catch null;
+        tc.tool_label = tui_render.oneLine(tc.a, arg_raw, 4096) catch null;
         if (JS.string(data, "output")) |path| {
             if (path.len > 0) {
                 tc.tool_output_path = tc.a.dupe(u8, path) catch null;
@@ -1356,32 +1349,40 @@ fn renderTui(ctx: *anyopaque, kind: []const u8, data: J) void {
             }
         }
         if (tc.last_output_head) |old| tc.a.free(old);
-        tc.last_output_head = std.fmt.allocPrint(tc.a, "▌ $ {s}", .{safe}) catch null;
+        tc.last_output_head = tui_render.renderToolHeader(tc.a, disp_name, arg_raw, .running, cols, tc.theme, "") catch null;
+        tc.last_output_is_bash = std.mem.eql(u8, name_raw, "bash");
         if (tc.last_output_body) |old| {
             tc.a.free(old);
             tc.last_output_body = null;
         }
-        var head: std.ArrayList(u8) = .empty;
-        defer head.deinit(tc.a);
-        tui_render.appendGutter(tc.a, &head, .tool, tc.theme) catch return;
-        tc.emitCommitLine(false, head.items, safe);
-        tc.printed = true;
     } else if (std.mem.eql(u8, kind, "tool_end")) {
         const result = JS.string(data, "result") orelse "";
         if (tui_render.sanitize(tc.a, result[0..@min(result.len, MAX_TUI_BLOCK_BYTES)], MAX_TUI_BLOCK_BYTES)) |clean| {
             if (tc.last_output_body) |old| tc.a.free(old);
             tc.last_output_body = clean;
         } else |_| {}
-        const preview = tui_render.foldToolPreview(tc.a, result, cols -| 5) catch return;
-        defer tc.a.free(preview);
+        const args = JS.get(data, "args") orelse JS.obj();
+        const name_raw = JS.string(data, "name") orelse "tool";
+        const disp_name = toolDisplayName(name_raw);
+        const arg_raw = toolArgText(name_raw, args);
+        const is_bash = std.mem.eql(u8, name_raw, "bash");
+        var body: []const u8 = result;
+        var status: tui_render.ToolStatus = .ok;
+        var exit_code: ?i32 = null;
+        if (is_bash) {
+            const parts = tui_render.parseBashResult(result);
+            body = parts.body;
+            status = parts.status;
+            exit_code = parts.exit_code;
+        }
+        if (tc.last_output_head) |old| tc.a.free(old);
+        tc.last_output_head = tui_render.renderToolHeader(tc.a, disp_name, arg_raw, status, cols, tc.theme, "") catch null;
+        tc.last_output_is_bash = is_bash;
+        const block = tui_render.renderToolBlockLines(tc.a, disp_name, arg_raw, body, status, exit_code, cols, tc.theme, MAX_TUI_BLOCK_BYTES) catch return;
+        defer tui_render.freeLines(tc.a, block);
         tc.phase = .thinking;
         tc.clearTool();
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(tc.a);
-        body.appendSlice(tc.a, tui_render.GUTTER_INDENT) catch return;
-        tui_render.appendStyled(tc.a, &body, preview, .{ .fg = .{ .role = .dim } }, tc.theme) catch return;
-        tc.emitCommitLine(false, "", body.items);
-        tc.printed = true;
+        tc.emitBlockAnsi(false, block);
     } else if (std.mem.eql(u8, kind, "retry")) {
         const had = tc.partial.items.len > 0 or tc.block_lines.items.len > 0 or tc.summary.items.len > 0;
         if (had) {
@@ -1874,57 +1875,49 @@ fn replayTurnStart(e: export_mod.Entry) bool {
     };
 }
 
-/// Prints a dim notice line directly above the prompt while replaying history.
+/// Prints a dim notice block while replaying history.
 fn replayNotice(tctx: *TuiCtx, text: []const u8) void {
     const ca = std.heap.c_allocator;
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(ca);
-    tui_render.appendGutter(ca, &buf, .notice, tctx.theme) catch return;
-    tui_render.appendStyled(ca, &buf, text, .{ .fg = .{ .role = .dim } }, tctx.theme) catch return;
-    tctx.emitCommitLine(true, "", buf.items);
-    tctx.printed = true;
+    const line = tui_render.renderNoticeLine(ca, text, tctx.theme) catch return;
+    defer ca.free(line);
+    const one = [_][]const u8{line};
+    tctx.emitBlockAnsi(true, &one);
 }
 
 fn replayToolEntry(tctx: *TuiCtx, e: export_mod.ToolEntry) void {
     const io = tctx.io;
     const a = tctx.a;
     const cols = @max(40, tctx.cols);
-    var label: []const u8 = e.kind;
-    if (std.mem.eql(u8, e.kind, "bash")) {
-        label = JS.string(e.args, "command") orelse JS.string(e.args, "_truncated") orelse e.kind;
-    } else if (JS.string(e.args, "description")) |d| {
-        if (d.len > 0) label = d;
-    } else if (JS.string(e.args, "path")) |p| {
-        if (p.len > 0) label = p;
-    }
-    const safe = tui_render.oneLine(a, label, cols -| 5) catch null;
-    defer if (safe) |s| a.free(s);
-    var head: std.ArrayList(u8) = .empty;
-    defer head.deinit(a);
-    tui_render.appendGutter(a, &head, .tool, tctx.theme) catch {};
-    tctx.emitCommitLine(true, head.items, safe orelse e.kind);
-    tctx.printed = true;
-    const result = e.result orelse return;
+    const disp_name = toolDisplayName(e.kind);
+    const arg = toolArgText(e.kind, e.args);
+    const is_bash = std.mem.eql(u8, e.kind, "bash");
     var body_text: []const u8 = "";
-    if (std.mem.eql(u8, e.kind, "bash")) {
+    var status: tui_render.ToolStatus = .ok;
+    var exit_code: ?i32 = null;
+    if (is_bash) {
         body_text = export_mod.bashOutput(io, a, &e);
-    } else if (JS.string(result, "output")) |o| {
-        body_text = o;
-    } else if (JS.string(result, "error")) |er| {
-        body_text = er;
-    } else if (result == .string) {
-        body_text = result.string;
+        if (e.result) |r| {
+            if (JS.get(r, "exit_code")) |v| {
+                if (v == .integer) {
+                    const code: i32 = @intCast(v.integer);
+                    exit_code = code;
+                    status = if (code == 0) .ok else .failed;
+                }
+            }
+            if (JS.truthy(JS.get(r, "killed") orelse .null)) status = .failed;
+        }
+    } else if (e.result) |result| {
+        if (JS.string(result, "output")) |o| {
+            body_text = o;
+        } else if (JS.string(result, "error")) |er| {
+            body_text = er;
+        } else if (result == .string) {
+            body_text = result.string;
+        }
     }
-    if (body_text.len == 0) return;
-    const preview = tui_render.foldToolPreview(a, body_text, cols -| 5) catch null;
-    defer if (preview) |p| a.free(p);
-    if (preview) |p| {
-        var body: std.ArrayList(u8) = .empty;
-        defer body.deinit(a);
-        body.appendSlice(a, tui_render.GUTTER_INDENT) catch {};
-        tui_render.appendStyled(a, &body, p, .{ .fg = .{ .role = .dim } }, tctx.theme) catch {};
-        tctx.emitCommitLine(true, "", body.items);
-    }
+    const block = tui_render.renderToolBlockLines(a, disp_name, arg, body_text, status, exit_code, cols, tctx.theme, MAX_TUI_BLOCK_BYTES) catch return;
+    defer tui_render.freeLines(a, block);
+    tctx.emitBlockAnsi(true, block);
 }
 
 fn replayEntry(tctx: *TuiCtx, e: export_mod.Entry) void {
@@ -2706,7 +2699,7 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
     const capture = @min(max_chars *| 4 +| 65536, 4_000_000);
     const shell_path: []const u8 = if (fsutil.exists(io, "/bin/bash")) "/bin/bash" else "/bin/sh";
 
-    writeOut(io, "\n▌ ! ");
+    writeOut(io, "\n> ! ");
     writeSanitizedLine(io, a, true, command, 4096);
     const res_opt = std.process.run(a, io, .{
         .argv = &.{ shell_path, "-lc", command },
@@ -2714,7 +2707,7 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
         .stdout_limit = .limited(capture),
         .stderr_limit = .limited(capture),
     }) catch |e| {
-        const msg = std.fmt.allocPrint(a, "    cannot run shell: {s}\n", .{@errorName(e)}) catch "    cannot run shell\n";
+        const msg = std.fmt.allocPrint(a, "  cannot run shell: {s}\n", .{@errorName(e)}) catch "  cannot run shell\n";
         writeSanitizedLine(io, a, true, msg, 2048);
         return;
     };
@@ -2754,13 +2747,13 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
     if (trimmed_out.len > 0) line_count += std.mem.count(u8, trimmed_out, "\n");
     if (line_count > keep) {
         const skipped = line_count - keep;
-        const msg = std.fmt.allocPrint(a, "    … {d} earlier lines\n", .{skipped}) catch "";
+        const msg = std.fmt.allocPrint(a, "  … {d} earlier lines\n", .{skipped}) catch "";
         writeOut(io, msg);
         var it = std.mem.splitScalar(u8, trimmed_out, '\n');
         var idx: usize = 0;
         while (it.next()) |line| {
             if (idx >= skipped) {
-                writeOut(io, "    ");
+                writeOut(io, tui_render.GUTTER_INDENT);
                 writeSanitizedLine(io, a, true, line, 8192);
             }
             idx += 1;
@@ -2768,12 +2761,12 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
     } else if (trimmed_out.len > 0) {
         var it = std.mem.splitScalar(u8, trimmed_out, '\n');
         while (it.next()) |line| {
-            writeOut(io, "    ");
+            writeOut(io, tui_render.GUTTER_INDENT);
             writeSanitizedLine(io, a, true, line, 8192);
         }
     }
     if (rc != 0) {
-        const msg = std.fmt.allocPrint(a, "    exit {d}\n", .{rc}) catch "";
+        const msg = std.fmt.allocPrint(a, "  exit {d}\n", .{rc}) catch "";
         writeOut(io, msg);
     }
     if (share) {
@@ -2844,7 +2837,10 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
     tctx.cwd = cwd;
     defer tctx.deinit();
     const tui_settings = settings.loadSettings(io, a);
-    tctx.theme = tui_render.detectTheme(if (JS.string(tui_settings, "theme")) |t| t else null);
+    const ascii_glyphs = JS.truthy(JS.get(tui_settings, "ascii_glyphs") orelse .null) or
+        JS.truthy(JS.get(tui_settings, "ascii") orelse .null) or
+        agent.cfg.flag("ascii_glyphs", false) or agent.cfg.flag("ascii", false);
+    tctx.theme = tui_render.detectThemeWith(if (JS.string(tui_settings, "theme")) |t| t else null, ascii_glyphs);
     if (JS.string(tui_settings, "show_thinking")) |s| {
         if (parseThinking(s)) |m| tctx.thinking_mode = m;
     }
@@ -3276,7 +3272,7 @@ test "reasoning blocks are collapsed dimmed headers by default and Ctrl-O toggle
         var joined: std.ArrayList(u8) = .empty;
         defer joined.deinit(testing.allocator);
         for (live) |line| try joined.appendSlice(testing.allocator, line);
-        try testing.expect(std.mem.indexOf(u8, joined.items, "◇ ") != null);
+        try testing.expect(std.mem.indexOf(u8, joined.items, "◇ Thinking") != null);
         try testing.expect(std.mem.indexOf(u8, joined.items, "ctrl+o to expand") != null);
         try testing.expect(std.mem.indexOf(u8, joined.items, "Checking the Markdown path.") == null);
     }
@@ -3286,7 +3282,7 @@ test "reasoning blocks are collapsed dimmed headers by default and Ctrl-O toggle
     {
         const plain = try tui_render.sanitize(testing.allocator, tctx.commit_lines.items[0], 4096);
         defer testing.allocator.free(plain);
-        try testing.expect(std.mem.startsWith(u8, plain, "▌ ◇ Inspected the layout (ctrl+o to expand)"));
+        try testing.expect(std.mem.startsWith(u8, plain, "◇ Thinking (ctrl+o to expand)"));
         try testing.expect(std.mem.indexOf(u8, plain, "Checking the Markdown path.") == null);
     }
     try testing.expect(tctx.last_reasoning != null);
@@ -3308,6 +3304,9 @@ test "reasoning blocks are collapsed dimmed headers by default and Ctrl-O toggle
         for (live) |line| try joined.appendSlice(testing.allocator, line);
         try testing.expect(std.mem.indexOf(u8, joined.items, "Checking the Markdown path.") != null);
         try testing.expect(std.mem.indexOf(u8, joined.items, "ctrl+o to collapse") != null);
+        const joined_plain = try tui_render.sanitize(testing.allocator, joined.items, 4096);
+        defer testing.allocator.free(joined_plain);
+        try testing.expect(std.mem.indexOf(u8, joined_plain, "  Checking the Markdown path.") != null);
         try testing.expect(std.mem.indexOf(u8, joined.items, "\x1b[3;") != null);
     }
     try testing.expect(tctx.toggleReasoning());
@@ -3342,14 +3341,13 @@ test "reasoning blocks are collapsed dimmed headers by default and Ctrl-O toggle
         defer testing.allocator.free(plain);
         try joined.appendSlice(testing.allocator, plain);
     }
-    try testing.expect(std.mem.indexOf(u8, joined.items, " ◇ ") != null);
-    try testing.expect(std.mem.indexOf(u8, joined.items, "Inspected the layout") != null);
-    try testing.expect(std.mem.indexOf(u8, joined.items, "Checking the Markdown path.") != null);
+    try testing.expect(std.mem.indexOf(u8, joined.items, "◇ Thinking") != null);
+    try testing.expect(std.mem.indexOf(u8, joined.items, "  Checking the Markdown path.") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "ctrl+o") == null);
     try testing.expect(!tctx.toggleReasoning());
 }
 
-test "transcript turns group blocks and separate with one blank line" {
+test "transcript blocks separate with exactly one blank line" {
     const io = testing.io;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -3362,48 +3360,63 @@ test "transcript turns group blocks and separate with one blank line" {
     tctx.live_active = true;
     tctx.cols = 80;
     tctx.theme = .{ .mode = .true_color, .dark = true };
-    // The submitted user prompt is already in scrollback, so a turn starts with `printed`.
+    // The submitted user prompt is already in scrollback, so the next block gets one gap.
     tctx.printed = true;
+    tctx.last_line_blank = false;
 
-    // The first assistant block of a turn follows the user prompt directly (no blank gap) and
-    // carries the assistant gutter; styled output stays themed.
     tctx.pushBlockLine("hello **world**");
     tctx.flushAssistantBlock();
-    try testing.expect(tctx.commit_lines.items.len >= 1);
-    const assistant_plain = try tui_render.sanitize(a, tctx.commit_lines.items[0], 4096);
-    try testing.expect(std.mem.startsWith(u8, assistant_plain, "▌ ● hello world"));
-    try testing.expect(std.mem.indexOf(u8, tctx.commit_lines.items[0], "\x1b[") != null);
+    try testing.expectEqual(@as(usize, 2), tctx.commit_lines.items.len);
+    try testing.expectEqualStrings("", tctx.commit_lines.items[0]);
+    const assistant_plain = try tui_render.sanitize(a, tctx.commit_lines.items[1], 4096);
+    try testing.expect(std.mem.startsWith(u8, assistant_plain, "● hello world"));
+    try testing.expect(std.mem.indexOf(u8, tctx.commit_lines.items[1], "\x1b[") != null);
 
-    // Paragraphs within the same reply keep a blank separator, and continuation lines align
-    // under the 4-cell gutter without repeating border characters.
-    tctx.pushBlockLine("second paragraph");
+    // A second paragraph is another block with one blank separator line; wrapped
+    // continuations indent to column 2.
+    const before_second = tctx.commit_lines.items.len;
+    tctx.pushBlockLine("second paragraph with enough words to wrap past the eighty column terminal width and demonstrate the hanging indentation");
     tctx.flushAssistantBlock();
-    try testing.expect(tctx.commit_lines.items.len >= 3);
-    try testing.expectEqualStrings("", tctx.commit_lines.items[tctx.commit_lines.items.len - 2]);
-    const continuation = tctx.commit_lines.items[tctx.commit_lines.items.len - 1];
-    try testing.expect(std.mem.startsWith(u8, continuation, tui_render.GUTTER_INDENT));
+    try testing.expectEqualStrings("", tctx.commit_lines.items[before_second]);
+    const second_first = try tui_render.sanitize(a, tctx.commit_lines.items[before_second + 1], 4096);
+    try testing.expect(std.mem.startsWith(u8, second_first, "● second paragraph"));
+    var saw_continuation = false;
+    for (tctx.commit_lines.items[before_second + 2 ..]) |line| {
+        const plain = try tui_render.sanitize(a, line, 4096);
+        if (std.mem.startsWith(u8, plain, "  ")) saw_continuation = true;
+    }
+    try testing.expect(saw_continuation);
 
-    // Tool/thinking/notice activity inside the turn is committed without extra blank gaps.
+    // Notices are blocks too, with the same single separator and column-2 text.
     tctx.commitNotice("context compacted (3 -> 2 items)");
     const notice = tctx.commit_lines.items[tctx.commit_lines.items.len - 1];
     const notice_plain = try tui_render.sanitize(a, notice, 4096);
-    try testing.expectEqualStrings("  · context compacted (3 -> 2 items)", notice_plain);
-    try testing.expect(!std.mem.eql(u8, tctx.commit_lines.items[tctx.commit_lines.items.len - 2], ""));
+    try testing.expectEqualStrings("· context compacted (3 -> 2 items)", notice_plain);
+    try testing.expectEqualStrings("", tctx.commit_lines.items[tctx.commit_lines.items.len - 2]);
 
-    // A delivered user message starts the next turn with exactly one blank separator; its
-    // assistant reply then follows directly under the prompt without a blank gap.
+    // A delivered user message is a `> text` block separated by exactly one blank line.
     const before_user = tctx.commit_lines.items.len;
     tctx.commitUserBlockLocked("next turn");
     try testing.expectEqual(before_user + 2, tctx.commit_lines.items.len);
     try testing.expectEqualStrings("", tctx.commit_lines.items[before_user]);
     const user_plain = try tui_render.sanitize(a, tctx.commit_lines.items[before_user + 1], 4096);
-    try testing.expect(std.mem.startsWith(u8, user_plain, "▌ › next turn"));
+    try testing.expect(std.mem.startsWith(u8, user_plain, "> next turn"));
 
     tctx.pushBlockLine("next reply");
     tctx.flushAssistantBlock();
-    try testing.expectEqual(before_user + 3, tctx.commit_lines.items.len);
-    const next_plain = try tui_render.sanitize(a, tctx.commit_lines.items[before_user + 2], 4096);
-    try testing.expect(std.mem.startsWith(u8, next_plain, "▌ ● next reply"));
+    try testing.expectEqual(before_user + 4, tctx.commit_lines.items.len);
+    try testing.expectEqualStrings("", tctx.commit_lines.items[before_user + 2]);
+    const next_plain = try tui_render.sanitize(a, tctx.commit_lines.items[before_user + 3], 4096);
+    try testing.expect(std.mem.startsWith(u8, next_plain, "● next reply"));
+
+    // No doubled or trailing blank lines in the committed stream (the first line is the
+    // separator after the prompt already on screen).
+    for (tctx.commit_lines.items, 0..) |line, i| {
+        if (i > 0 and line.len == 0) {
+            try testing.expect(tctx.commit_lines.items[i - 1].len != 0);
+        }
+    }
+    try testing.expect(tctx.commit_lines.items[tctx.commit_lines.items.len - 1].len != 0);
 }
 
 test "live composer border state follows running and queued messages" {
