@@ -48,6 +48,12 @@ fn thinkingName(mode: ThinkingMode) []const u8 {
     };
 }
 
+/// Whether the live activity glyph pulses (`status_pulse`, default on). Both the person's
+/// settings and the session config can turn it off; neither can force it on against the other.
+fn statusPulseEnabled(tui_settings: J, cfg: *const config.Config) bool {
+    return JS.flag(tui_settings, "status_pulse", true) and cfg.flag("status_pulse", true);
+}
+
 fn takeChars(a: Allocator, s: []const u8, limit: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
@@ -267,6 +273,8 @@ const TuiCtx = struct {
     io: Io,
     a: Allocator,
     theme: tui_render.Theme = .{},
+    /// Cycle the live activity glyph through `◇ ◈ ◆ ◈` every 250 ms; false keeps static `◇`.
+    status_pulse: bool = true,
     thinking_mode: ThinkingMode = .titles,
     /// Ctrl-O collapses/expands the latest reasoning block (collapsed by default).
     reasoning_expanded: bool = false,
@@ -866,7 +874,8 @@ const TuiCtx = struct {
         const allowed = @max(total -| tui_render.GUTTER_CELLS -| (if (tail_w > 0) tail_w + 2 else 0), 1);
         const doing = try tui_render.truncateCells(ar, doing_full, allowed, true);
         var out: std.ArrayList(u8) = .empty;
-        try tui_render.appendStyled(ar, &out, tui_render.glyph("✱", self.theme), tui_render.toolStatusStyle(.running), self.theme);
+        const mark = tui_render.statusGlyph(secs, self.status_pulse, self.theme);
+        try tui_render.appendStyled(ar, &out, mark, tui_render.toolStatusStyle(.running), self.theme);
         try tui_render.appendStyled(ar, &out, " ", .{}, self.theme);
         try tui_render.appendStyled(ar, &out, doing, .{}, self.theme);
         if (tail_w > 0) {
@@ -2841,6 +2850,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         JS.truthy(JS.get(tui_settings, "ascii") orelse .null) or
         agent.cfg.flag("ascii_glyphs", false) or agent.cfg.flag("ascii", false);
     tctx.theme = tui_render.detectThemeWith(if (JS.string(tui_settings, "theme")) |t| t else null, ascii_glyphs);
+    tctx.status_pulse = statusPulseEnabled(tui_settings, &agent.cfg);
     if (JS.string(tui_settings, "show_thinking")) |s| {
         if (parseThinking(s)) |m| tctx.thinking_mode = m;
     }
@@ -3345,6 +3355,70 @@ test "reasoning blocks are collapsed dimmed headers by default and Ctrl-O toggle
     try testing.expect(std.mem.indexOf(u8, joined.items, "  Checking the Markdown path.") != null);
     try testing.expect(std.mem.indexOf(u8, joined.items, "ctrl+o") == null);
     try testing.expect(!tctx.toggleReasoning());
+}
+
+test "live activity line pulses the thinking glyph and honors status_pulse and NO_COLOR" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var tctx = TuiCtx.init(io, testing.allocator);
+    defer tctx.deinit();
+    tctx.theme = .{ .mode = .true_color, .dark = true };
+    tctx.phase = .thinking;
+    try testing.expect(tctx.status_pulse);
+
+    const frames = [_][]const u8{ "◇", "◈", "◆", "◈" };
+    for (frames, 0..) |frame, i| {
+        tctx.turn_t0 = core.now() - (0.125 + 0.25 * @as(f64, @floatFromInt(i)));
+        const line = try tctx.buildActivity(a, 80);
+        try testing.expect(std.mem.indexOf(u8, line, "38;2;229;164;67") != null);
+        const plain = try tui_render.sanitize(a, line, 4096);
+        const expected = try std.fmt.allocPrint(a, "{s} Thinking…", .{frame});
+        try testing.expect(std.mem.startsWith(u8, plain, expected));
+        try testing.expect(std.mem.indexOf(u8, plain, " · ctrl-c interrupts") != null);
+    }
+
+    // status_pulse=false keeps a static ◇ even where the pulse would be on another frame.
+    tctx.status_pulse = false;
+    tctx.turn_t0 = core.now() - 0.625;
+    const static_line = try tctx.buildActivity(a, 80);
+    const static_plain = try tui_render.sanitize(a, static_line, 4096);
+    try testing.expect(std.mem.startsWith(u8, static_plain, "◇ Thinking…"));
+
+    // NO_COLOR drops the running colour but keeps the glyph-based pulse.
+    tctx.status_pulse = true;
+    tctx.theme = .{ .mode = .none, .dark = true };
+    tctx.turn_t0 = core.now() - 0.625;
+    const mono_line = try tctx.buildActivity(a, 80);
+    const mono_plain = try tui_render.sanitize(a, mono_line, 4096);
+    try testing.expect(std.mem.startsWith(u8, mono_plain, "◆ Thinking…"));
+    try testing.expect(std.mem.indexOf(u8, mono_line, "38;") == null);
+
+    // ASCII fallback maps the frames to o / O / @ / O and still pulses.
+    tctx.theme = .{ .mode = .none, .dark = true, .ascii_glyphs = true };
+    const ascii_frames = [_][]const u8{ "o", "O", "@", "O" };
+    for (ascii_frames, 0..) |frame, i| {
+        tctx.turn_t0 = core.now() - (0.125 + 0.25 * @as(f64, @floatFromInt(i)));
+        const line = try tctx.buildActivity(a, 80);
+        const plain = try tui_render.sanitize(a, line, 4096);
+        const expected = try std.fmt.allocPrint(a, "{s} Thinking…", .{frame});
+        try testing.expect(std.mem.startsWith(u8, plain, expected));
+    }
+}
+
+test "status_pulse config flag defaults on and either layer can turn it off" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var defaults = try config.Config.defaults(a);
+    try testing.expect(defaults.flag("status_pulse", false));
+    try testing.expect(statusPulseEnabled(JS.obj(), &defaults));
+    try testing.expect(!statusPulseEnabled(try JS.parse(a, "{\"status_pulse\":false}"), &defaults));
+    try defaults.set("status_pulse", JS.boolean(false));
+    try testing.expect(!statusPulseEnabled(JS.obj(), &defaults));
+    const session_off = try config.Config.fromJson(a, try JS.parse(a, "{\"status_pulse\":false}"));
+    try testing.expect(!statusPulseEnabled(JS.obj(), &session_off));
 }
 
 test "transcript blocks separate with exactly one blank line" {

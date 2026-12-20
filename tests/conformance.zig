@@ -1217,7 +1217,9 @@ test "interactive TUI shows reasoning as a collapsed dimmed block toggled by Ctr
     mark = buf.items.len;
     ptySend(pty.master, "off run\r");
     try ptyExpect(pty.master, &buf, a, "off answer", mark, 10000);
-    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "◇") == null);
+    // `off` hides the thinking block; the live activity line still uses the thinking diamond.
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "◇ Thinking (") == null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "ctrl+o to expand") == null);
     try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Secret off body.") == null);
 
     mark = buf.items.len;

@@ -104,6 +104,7 @@ pub fn defaultConfig(a: Allocator) !J {
     try JS.putInt(a, &c, "tool_output_max_chars", 40000);
     try JS.putInt(a, &c, "image_max_bytes", 4000000);
     try JS.putBool(a, &c, "status_line", true);
+    try JS.putBool(a, &c, "status_pulse", true);
     try JS.putInt(a, &c, "max_turns", 1000);
     try JS.putNull(a, &c, "max_cost_usd");
     try JS.putNull(a, &c, "pricing_per_token");
@@ -141,6 +142,7 @@ pub fn defaultConfig(a: Allocator) !J {
     try JS.putStr(a, &doc, "tool_output_max_chars", "a tool result longer than this is truncated in the middle in the transcript; the full text is saved under log/outputs/");
     try JS.putStr(a, &doc, "image_max_bytes", "largest image file attached from the person's message (pasted, dropped or named)");
     try JS.putStr(a, &doc, "status_line", "append a one-line status (turn, context size, tokens, cost, elapsed) after every turn");
+    try JS.putStr(a, &doc, "status_pulse", "cycle the live activity glyph through ◇ ◈ ◆ ◈ every 250 ms while a turn runs; false keeps a static ◇ (default true)");
     try JS.putStr(a, &doc, "max_turns", "the loop stops after this many turns");
     try JS.putStr(a, &doc, "max_cost_usd", "the loop stops when the accumulated cost exceeds this; null = unlimited");
     try JS.putStr(a, &doc, "pricing_per_token", "USD per token used for the cost shown to you: input, cached_input, output and optionally cache_write (default: the input rate); null = the built-in price of the model (a gateway prefix such as gw- is ignored), or no cost shown when the model is unknown");

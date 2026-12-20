@@ -13,12 +13,19 @@ fn inRanges(cp: u21, ranges: []const [2]u21) bool {
     return false;
 }
 
+/// Thinking/activity diamonds are East Asian Ambiguous; pin them to one cell so the transcript
+/// grid and status-line width budget stay aligned in CJK-locale terminals.
+const SINGLE_CELL_GLYPHS = [_][2]u21{
+    .{ 0x25c6, 0x25c8 }, // ◆ ◇ ◈
+};
+
 /// Approximate terminal cell width (wcwidth): combining/control marks are zero, East Asian and
 /// emoji ranges are two cells, everything else is one.
 pub fn cellWidth(cp_in: u21) usize {
     const cp: u21 = cp_in;
     if (cp == 0) return 0;
     if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return 0;
+    if (inRanges(cp, &SINGLE_CELL_GLYPHS)) return 1;
     const combining = [_][2]u21{
         .{ 0x0300, 0x036f },   .{ 0x0483, 0x0489 }, .{ 0x0591, 0x05bd }, .{ 0x05bf, 0x05bf },
         .{ 0x05c1, 0x05c2 },   .{ 0x05c4, 0x05c5 }, .{ 0x05c7, 0x05c7 }, .{ 0x0610, 0x061a },
@@ -291,7 +298,9 @@ pub const AsciiFallback = struct { glyph: []const u8, ascii: []const u8 };
 pub const ASCII_FALLBACK = [_]AsciiFallback{
     .{ .glyph = "⎿", .ascii = "|_" },
     .{ .glyph = "●", .ascii = "*" },
-    .{ .glyph = "✱", .ascii = "*" },
+    .{ .glyph = "◇", .ascii = "o" },
+    .{ .glyph = "◈", .ascii = "O" },
+    .{ .glyph = "◆", .ascii = "@" },
 };
 
 pub fn glyph(text: []const u8, theme: Theme) []const u8 {
@@ -300,6 +309,26 @@ pub fn glyph(text: []const u8, theme: Theme) []const u8 {
         if (std.mem.eql(u8, entry.glyph, text)) return entry.ascii;
     }
     return text;
+}
+
+/// Live activity pulse frames (`◇` is reserved for thinking); one frame every 250 ms.
+pub const STATUS_PULSE_FRAMES = [_][]const u8{ "◇", "◈", "◆", "◈" };
+pub const STATUS_PULSE_FRAME_S: f64 = 0.25;
+
+/// Frame index for the live activity glyph at `elapsed_s` since the turn began.
+pub fn statusPulseFrame(elapsed_s: f64) usize {
+    if (!(elapsed_s > 0) or !std.math.isFinite(elapsed_s)) return 0;
+    const cycle_s = STATUS_PULSE_FRAME_S * @as(f64, @floatFromInt(STATUS_PULSE_FRAMES.len));
+    const phase = @mod(elapsed_s, cycle_s);
+    const step: usize = @intFromFloat(@floor(phase / STATUS_PULSE_FRAME_S));
+    return step % STATUS_PULSE_FRAMES.len;
+}
+
+/// Glyph for the live activity line: static `◇` when `pulse` is off, otherwise the pulse frame
+/// for `elapsed_s`. Routes through `glyph()` so ASCII fallback maps `◇ ◈ ◆` to `o O @`.
+pub fn statusGlyph(elapsed_s: f64, pulse: bool, theme: Theme) []const u8 {
+    if (!pulse) return glyph(STATUS_PULSE_FRAMES[0], theme);
+    return glyph(STATUS_PULSE_FRAMES[statusPulseFrame(elapsed_s)], theme);
 }
 
 fn rolePair(role: Role) [2]Rgb {
@@ -2326,6 +2355,54 @@ test "cell widths distinguish CJK, combining marks and ASCII" {
     try testing.expectEqualStrings("汉字…", clipped);
 }
 
+test "thinking and status diamonds are single-width in all width calculations" {
+    try testing.expectEqual(@as(usize, 1), cellWidth(0x25c6));
+    try testing.expectEqual(@as(usize, 1), cellWidth(0x25c7));
+    try testing.expectEqual(@as(usize, 1), cellWidth(0x25c8));
+    try testing.expectEqual(@as(usize, 3), displayWidth("◆◇◈"));
+    try testing.expectEqual(@as(usize, 5), displayWidth("◇ ◈ ◆"));
+    try testing.expectEqual(GUTTER_CELLS, displayWidth("◇ "));
+    try testing.expectEqual(GUTTER_CELLS, displayWidth("◈ "));
+    try testing.expectEqual(GUTTER_CELLS, displayWidth("◆ "));
+    const wrapped = try wrapPlain(testing.allocator, "◇ ◈ ◆", 5);
+    defer freeLines(testing.allocator, wrapped);
+    try testing.expectEqual(@as(usize, 1), wrapped.len);
+    try testing.expectEqualStrings("◇ ◈ ◆", wrapped[0]);
+}
+
+test "status pulse glyph table covers Unicode, ASCII fallback and NO_COLOR" {
+    const unicode_frames = [_][]const u8{ "◇", "◈", "◆", "◈" };
+    const ascii_frames = [_][]const u8{ "o", "O", "@", "O" };
+    const unicode_theme = Theme{ .mode = .true_color, .dark = true };
+    const ascii_theme = Theme{ .mode = .none, .dark = true, .ascii_glyphs = true };
+    const no_color_theme = Theme{ .mode = .none, .dark = true };
+    try testing.expectEqual(unicode_frames.len, STATUS_PULSE_FRAMES.len);
+    for (0..STATUS_PULSE_FRAMES.len) |i| {
+        const elapsed = 0.125 + STATUS_PULSE_FRAME_S * @as(f64, @floatFromInt(i));
+        try testing.expectEqual(i, statusPulseFrame(elapsed));
+        try testing.expectEqualStrings(unicode_frames[i], STATUS_PULSE_FRAMES[i]);
+        try testing.expectEqualStrings(unicode_frames[i], glyph(STATUS_PULSE_FRAMES[i], unicode_theme));
+        try testing.expectEqualStrings(unicode_frames[i], statusGlyph(elapsed, true, unicode_theme));
+        // NO_COLOR removes colour but keeps the glyph pulse.
+        try testing.expectEqualStrings(unicode_frames[i], statusGlyph(elapsed, true, no_color_theme));
+        // ASCII fallback maps ◇ ◈ ◆ to o O @ and still pulses.
+        try testing.expectEqualStrings(ascii_frames[i], glyph(STATUS_PULSE_FRAMES[i], ascii_theme));
+        try testing.expectEqualStrings(ascii_frames[i], statusGlyph(elapsed, true, ascii_theme));
+    }
+    // Pulse disabled: static ◇, still ASCII-fallback aware.
+    try testing.expectEqualStrings("◇", statusGlyph(0.6, false, unicode_theme));
+    try testing.expectEqualStrings("◇", statusGlyph(0.6, false, no_color_theme));
+    try testing.expectEqualStrings("o", statusGlyph(0.6, false, ascii_theme));
+    // Frame timing: 250 ms per frame and wrap after four frames.
+    try testing.expectEqual(@as(usize, 0), statusPulseFrame(0));
+    try testing.expectEqual(@as(usize, 0), statusPulseFrame(0.249));
+    try testing.expectEqual(@as(usize, 1), statusPulseFrame(0.25));
+    try testing.expectEqual(@as(usize, 2), statusPulseFrame(0.5));
+    try testing.expectEqual(@as(usize, 3), statusPulseFrame(0.75));
+    try testing.expectEqual(@as(usize, 0), statusPulseFrame(1.0));
+    try testing.expectEqual(@as(usize, 0), statusPulseFrame(-1.0));
+}
+
 test "sanitize strips ANSI and controls from tool output" {
     const raw = "\x1b[31mred\x1b[0m \x1b]0;title\x07ok\x1b[2J\x07\tend\n";
     const clean = try sanitize(testing.allocator, raw, 1024);
@@ -2751,10 +2828,12 @@ test "tool headers and result connectors show status, glyph fallback and exit N"
     defer testing.allocator.free(run_mono_plain);
     try testing.expectEqualStrings("● Bash(Wait)", run_mono_plain);
 
-    // Single ASCII-fallback table covers connector, assistant bullet and running spark.
+    // Single ASCII-fallback table covers connector, assistant bullet and thinking/status diamonds.
     try testing.expectEqualStrings("|_", glyph("⎿", .{ .ascii_glyphs = true }));
     try testing.expectEqualStrings("*", glyph("●", .{ .ascii_glyphs = true }));
-    try testing.expectEqualStrings("*", glyph("✱", .{ .ascii_glyphs = true }));
+    try testing.expectEqualStrings("o", glyph("◇", .{ .ascii_glyphs = true }));
+    try testing.expectEqualStrings("O", glyph("◈", .{ .ascii_glyphs = true }));
+    try testing.expectEqualStrings("@", glyph("◆", .{ .ascii_glyphs = true }));
     const ascii = Theme{ .mode = .none, .dark = true, .ascii_glyphs = true };
     const ascii_head = try renderToolHeader(testing.allocator, "Bash", "Wait", .running, 80, ascii, "");
     defer testing.allocator.free(ascii_head);

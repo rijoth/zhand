@@ -126,11 +126,15 @@ Interfaces and tools:
   `  ⎿  ` and dim text, show the first line plus `… (+N lines, ctrl+o to expand)` when truncated, and prepend `exit N`
   in red on failure; while a bash command runs, the last four non-empty output lines stream live dimmed under the
   active tool line, refreshed every 80 ms and cleared when it finishes),
+  a live activity line for the running phase (Thinking… / Writing… / Running…) with the amber pulsing `◇ ◈ ◆ ◈`
+  glyph (250 ms per frame, `status_pulse` config on by default; `false` keeps a static `◇`) followed by the label and
+  the dim elapsed/token/interrupt group (the pulse stays glyph-based under NO_COLOR),
   strict message-stream grid (bullets/glyphs at column 0, all text at column 2, wrapped continuations at column 2,
   wrap width `terminal width - 2 - right margin`, and result continuations at column 5; `> ` user prompts, `● `
   assistant replies, `$ ` tool calls, `◇ ` reasoning and `· ` notices; exactly one blank line between blocks and none
   between a tool header and its result, never leading/trailing/doubled blanks; display-width aware for wide chars,
-  combining marks and emoji; `ascii_glyphs` config or `ZHAND_ASCII_GLYPHS` switches `⎿`→`|_`, `●`→`*`, `✱`→`*`; a
+  combining marks and emoji; `ascii_glyphs` config or `ZHAND_ASCII_GLYPHS` switches `⎿`→`|_`, `●`→`*`, `◇`→`o`,
+  `◈`→`O`, `◆`→`@`; a
   blank spacer row above the composer box remains, with no full-width borders or background tint so committed lines
   stay clean in native scrollback and copy-paste),
   an inline startup header printed once into scrollback above the conversation and composer: a compact five-line thin
