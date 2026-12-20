@@ -764,6 +764,9 @@ pub const Key = union(enum) {
     ctrl_u,
     ctrl_w,
     ctrl_z,
+    /// Terminal focus reporting (CSI ? 1004): the window gained/lost keyboard focus.
+    focus_in,
+    focus_out,
     alt: u21,
     paste: struct { text: []const u8, truncated: bool = false },
     unknown,
@@ -956,6 +959,8 @@ pub const KeyParser = struct {
                 'H' => keyParsed(.home, used),
                 'F' => keyParsed(.end, used),
                 'Z' => keyParsed(.backtab, used),
+                'I' => if (params.len == 0) keyParsed(.focus_in, used) else .{ .skip = used },
+                'O' => if (params.len == 0) keyParsed(.focus_out, used) else .{ .skip = used },
                 'u' => if (first == 13) keyParsed(.newline, used) else .{ .skip = used },
                 '~' => switch (first) {
                     1, 7 => keyParsed(.home, used),
@@ -1088,7 +1093,7 @@ pub fn renderFrame(a: Allocator, prompt: []const u8, editor: *const LineEditor, 
     const width = @max(width_in, 20);
     const w = @max(width - 1, 20);
     const theme = render.Theme{};
-    const box = try renderInputBoxPrompt(ar, w, prompt, editor.text.items, editor.cursor, "", theme);
+    const box = try renderInputBoxPrompt(ar, w, prompt, editor.text.items, editor.cursor, "", theme, .focused);
     var live: std.ArrayList([]const u8) = .empty;
     for (box.lines) |line| try live.append(ar, line);
     if (menu.visible()) {
@@ -1266,11 +1271,26 @@ fn appendRepeated(a: Allocator, out: *std.ArrayList(u8), unit: []const u8, n: us
     for (0..n) |_| try out.appendSlice(a, unit);
 }
 
+/// What the composer's border says at a glance: dim gray when the terminal is idle, accent
+/// while the prompt has focus, amber while the agent is running, and green once a message is
+/// queued for the next step.
+pub const ComposerState = enum { idle, focused, running, queued };
+
+pub fn composerBorderStyle(state: ComposerState) render.Style {
+    return .{ .fg = .{ .role = switch (state) {
+        .idle => .border,
+        .focused => .accent,
+        .running => .warn,
+        .queued => .ok,
+    } } };
+}
+
 /// Orig's `input_box`: a bordered single-row editor (`╭─╮ │ › text │ ╰─╯`) with a dim hint
-/// when empty. Returns owned lines and the cursor position in cells.
-pub fn renderInputBoxPrompt(a: Allocator, width_in: usize, prompt: []const u8, text: []const u8, cursor_byte: usize, hint: []const u8, theme: render.Theme) !InputFrame {
+/// when empty. The border color tracks `state`. Returns owned lines and the cursor position
+/// in cells.
+pub fn renderInputBoxPrompt(a: Allocator, width_in: usize, prompt: []const u8, text: []const u8, cursor_byte: usize, hint: []const u8, theme: render.Theme, state: ComposerState) !InputFrame {
     const w = @max(width_in, 20);
-    const border = render.Style{ .fg = .{ .role = .border } };
+    const border = composerBorderStyle(state);
     const dim = render.Style{ .fg = .{ .role = .dim } };
     const fitted_prompt = try render.truncateCells(a, prompt, @max(w -| 9, 1), true);
     defer a.free(fitted_prompt);
@@ -1282,11 +1302,14 @@ pub fn renderInputBoxPrompt(a: Allocator, width_in: usize, prompt: []const u8, t
         lines.deinit(a);
     }
 
+    var top_plain: std.ArrayList(u8) = .empty;
+    defer top_plain.deinit(a);
+    try top_plain.appendSlice(a, " ╭");
+    try appendRepeated(a, &top_plain, "─", w - 3);
+    try top_plain.appendSlice(a, "╮");
     var top: std.ArrayList(u8) = .empty;
     defer top.deinit(a);
-    try render.appendStyled(a, &top, " ╭", border, theme);
-    try appendRepeated(a, &top, "─", w - 3);
-    try render.appendStyled(a, &top, "╮", border, theme);
+    try render.appendStyled(a, &top, top_plain.items, border, theme);
     try lines.append(a, try top.toOwnedSlice(a));
 
     var ed = LineEditor{};
@@ -1329,19 +1352,22 @@ pub fn renderInputBoxPrompt(a: Allocator, width_in: usize, prompt: []const u8, t
         try lines.append(a, try row.toOwnedSlice(a));
     }
 
+    var bottom_plain: std.ArrayList(u8) = .empty;
+    defer bottom_plain.deinit(a);
+    try bottom_plain.appendSlice(a, " ╰");
+    try appendRepeated(a, &bottom_plain, "─", w - 3);
+    try bottom_plain.appendSlice(a, "╯");
     var bottom: std.ArrayList(u8) = .empty;
     defer bottom.deinit(a);
-    try render.appendStyled(a, &bottom, " ╰", border, theme);
-    try appendRepeated(a, &bottom, "─", w - 3);
-    try render.appendStyled(a, &bottom, "╯", border, theme);
+    try render.appendStyled(a, &bottom, bottom_plain.items, border, theme);
     try lines.append(a, try bottom.toOwnedSlice(a));
 
     const cursor_row = 1 + (layout.cursor_row - first_row);
     const cursor_col = 3 + prompt_w + layout.cursor_col;
     return .{ .lines = try lines.toOwnedSlice(a), .cursor_row = cursor_row, .cursor_col = cursor_col };
 }
-pub fn renderInputBox(a: Allocator, width_in: usize, text: []const u8, cursor_byte: usize, hint: []const u8, theme: render.Theme) !InputFrame {
-    return renderInputBoxPrompt(a, width_in, "› ", text, cursor_byte, hint, theme);
+pub fn renderInputBox(a: Allocator, width_in: usize, text: []const u8, cursor_byte: usize, hint: []const u8, theme: render.Theme, state: ComposerState) !InputFrame {
+    return renderInputBoxPrompt(a, width_in, "› ", text, cursor_byte, hint, theme, state);
 }
 
 /// One dim model · effort footer line, truncated to `width_in` cells.
@@ -1869,6 +1895,8 @@ const DrawState = struct {
     status: StatusInfo = .{},
     thought: ?ThoughtView = null,
     help: bool = false,
+    /// Terminal window focus, from CSI ? 1004 reports; the composer border dims when false.
+    focused: bool = true,
     flash: std.ArrayList(u8) = .empty,
     flash_until: f64 = 0,
     last_escape: f64 = 0,
@@ -2091,7 +2119,8 @@ fn redraw(io: Io, prompt_base: []const u8, history: *const History, editor: *con
         return;
     }
     const hint = "Ask anything · / commands · @ files";
-    const box = renderInputBoxPrompt(ar, w, prompt_base, editor.text.items, editor.cursor, hint, state.theme) catch return;
+    const border_state: ComposerState = if (state.focused) .focused else .idle;
+    const box = renderInputBoxPrompt(ar, w, prompt_base, editor.text.items, editor.cursor, hint, state.theme, border_state) catch return;
     var live: std.ArrayList([]const u8) = .empty;
     // The expanded reasoning viewer repaints above the composer, so Ctrl-O can collapse it
     // without touching committed scrollback.
@@ -2478,6 +2507,10 @@ const KeyStep = union(enum) {
 };
 
 fn processTuiKey(io: Io, a: Allocator, history: *History, editor: *LineEditor, menu: *Menu, picker: *HistoryPicker, state: *DrawState, nav_at: *usize, draft: *std.ArrayList(u8), key: Key, allow_esc_rewind: bool, cells: usize) KeyStep {
+    if (key == .focus_in or key == .focus_out) {
+        state.focused = key == .focus_in;
+        return .edit;
+    }
     if (picker.active) {
         handlePickerKey(a, history, editor, menu, picker, key);
         return .edit;
@@ -2731,6 +2764,8 @@ pub const InputStyle = struct {
     files: ?*FileIndex = null,
     /// Expanded reasoning viewer shown above the composer (Ctrl-O toggles it).
     thought: ?ThoughtView = null,
+    /// Initial terminal focus; focus reports arriving while reading update it live.
+    focused: bool = true,
 };
 
 fn styleStatus(style: InputStyle) StatusInfo {
@@ -2765,8 +2800,8 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
         return .{ .line = line };
     };
     defer raw.leave();
-    stdoutWrite(io, "\x1b[?2004h");
-    defer stdoutWrite(io, "\x1b[?2004l");
+    stdoutWrite(io, "\x1b[?2004h\x1b[?1004h");
+    defer stdoutWrite(io, "\x1b[?2004l\x1b[?1004l");
     var editor = LineEditor{};
     defer editor.deinit(a);
     if (initial.len > 0) editor.set(a, initial) catch {};
@@ -2794,7 +2829,7 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
     defer picker.deinit(a);
     var draft: std.ArrayList(u8) = .empty;
     defer draft.deinit(a);
-    var state = DrawState{ .theme = style.theme, .status = styleStatus(style), .thought = style.thought };
+    var state = DrawState{ .theme = style.theme, .status = styleStatus(style), .thought = style.thought, .focused = style.focused };
     defer state.deinit(a);
     var nav_at: usize = history.len();
     var chunk: [256]u8 = undefined;
@@ -2851,6 +2886,7 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
                     },
                     .edit_editor => {
                         state.screen.clear(io);
+                        stdoutWrite(io, "\x1b[?1004l");
                         raw.leave();
                         editInEditor(io, a, &editor, &menu, &state);
                         raw = RawMode.enter() catch {
@@ -2858,10 +2894,11 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
                             return .eof;
                         };
                         state.screen = .{};
-                        stdoutWrite(io, "\x1b[?2004h");
+                        stdoutWrite(io, "\x1b[?2004h\x1b[?1004h");
                     },
                     .suspend_process => {
                         state.screen.clear(io);
+                        stdoutWrite(io, "\x1b[?1004l");
                         raw.leave();
                         std.posix.raise(.TSTP) catch {};
                         raw = RawMode.enter() catch {
@@ -2869,7 +2906,7 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
                             return .eof;
                         };
                         state.screen = .{};
-                        stdoutWrite(io, "\x1b[?2004h");
+                        stdoutWrite(io, "\x1b[?2004h\x1b[?1004h");
                     },
                 }
             } else if (!flush and parser.pending() and !waitReadable(25)) {
@@ -3941,7 +3978,7 @@ test "screen painter redraws the live area in place and restores cursor" {
 
 test "input box renders Orig borders, prompt, hint and stays within width" {
     const theme = render.Theme{ .mode = .true_color, .dark = true };
-    const frame = try renderInputBox(testing.allocator, 40, "", 0, "Write to the model", theme);
+    const frame = try renderInputBox(testing.allocator, 40, "", 0, "Write to the model", theme, .focused);
     defer freeInputFrame(testing.allocator, frame);
     try testing.expectEqual(@as(usize, 3), frame.lines.len);
     try testing.expect(std.mem.indexOf(u8, frame.lines[0], "╭") != null);
@@ -3958,7 +3995,7 @@ test "input box renders Orig borders, prompt, hint and stays within width" {
     try testing.expectEqual(@as(usize, 5), frame.cursor_col);
 
     // Wide input scrolls horizontally and places the cursor at the end of the visible window.
-    const wide = try renderInputBox(testing.allocator, 20, "汉字汉字汉字", "汉字汉字汉字".len, "", theme);
+    const wide = try renderInputBox(testing.allocator, 20, "汉字汉字汉字", "汉字汉字汉字".len, "", theme, .focused);
     defer freeInputFrame(testing.allocator, wide);
     for (wide.lines) |line| {
         const clean = try render.sanitize(testing.allocator, line, 4096);
@@ -3968,9 +4005,46 @@ test "input box renders Orig borders, prompt, hint and stays within width" {
     try testing.expect(wide.cursor_col >= 5 and wide.cursor_col <= 20);
 }
 
+test "composer border colour tracks idle, focused, running and queued states" {
+    const ThemeCase = struct { mode: render.StyleMode, dark: bool, idle: []const u8, focused: []const u8, running: []const u8, queued: []const u8 };
+    const cases = [_]ThemeCase{
+        .{ .mode = .true_color, .dark = true, .idle = "\x1b[38;2;68;71;78m", .focused = "\x1b[38;2;110;139;255m", .running = "\x1b[38;2;229;164;67m", .queued = "\x1b[38;2;76;195;138m" },
+        .{ .mode = .basic, .dark = true, .idle = "\x1b[90m", .focused = "\x1b[94m", .running = "\x1b[33m", .queued = "\x1b[32m" },
+    };
+    const states = [_]ComposerState{ .idle, .focused, .running, .queued };
+    for (cases) |tc| {
+        const theme = render.Theme{ .mode = tc.mode, .dark = tc.dark };
+        const want = [_][]const u8{ tc.idle, tc.focused, tc.running, tc.queued };
+        for (states, want) |state, sgr| {
+            const frame = try renderInputBox(testing.allocator, 40, "", 0, "", theme, state);
+            defer freeInputFrame(testing.allocator, frame);
+            for (frame.lines) |line| try testing.expect(std.mem.indexOf(u8, line, sgr) != null);
+        }
+    }
+    // Focus reports flip the idle composer between dim gray and accent and are never typed.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var editor = LineEditor{};
+    var menu = Menu{};
+    var picker = HistoryPicker{};
+    var history = History.init(a);
+    defer history.deinit();
+    var state = DrawState{};
+    var nav_at: usize = 0;
+    var draft: std.ArrayList(u8) = .empty;
+    defer draft.deinit(a);
+    _ = processTuiKey(testing.io, a, &history, &editor, &menu, &picker, &state, &nav_at, &draft, .focus_out, false, 80);
+    try testing.expect(!state.focused);
+    try testing.expectEqual(@as(usize, 0), editor.text.items.len);
+    _ = processTuiKey(testing.io, a, &history, &editor, &menu, &picker, &state, &nav_at, &draft, .focus_in, false, 80);
+    try testing.expect(state.focused);
+    try testing.expectEqual(@as(usize, 0), editor.text.items.len);
+}
+
 test "idle live frame uses the boxed input prompt and model footer" {
     const theme = render.Theme{ .mode = .true_color, .dark = true };
-    const box = try renderInputBoxPrompt(testing.allocator, 60, "(reverse-i-search)`stat': ", "", 0, "", theme);
+    const box = try renderInputBoxPrompt(testing.allocator, 60, "(reverse-i-search)`stat': ", "", 0, "", theme, .focused);
     defer freeInputFrame(testing.allocator, box);
     const box_plain = try render.sanitize(testing.allocator, box.lines[1], 4096);
     defer testing.allocator.free(box_plain);
@@ -4459,6 +4533,13 @@ test "key parser matches Orig newline, word motion, alt and OSC sequences" {
     p.feed("\x1b\x1b");
     try testing.expectEqual(Key.escape, p.next(false).?);
     try testing.expectEqual(Key.escape, p.next(true).?);
+
+    // Terminal focus reports (CSI ? 1004) become focus keys; CSI Ps I tabulation is skipped.
+    p.feed("\x1b[I\x1b[Oa\x1b[3I");
+    try testing.expectEqual(Key.focus_in, p.next(false).?);
+    try testing.expectEqual(Key.focus_out, p.next(false).?);
+    try testing.expectEqual(Key{ .char = 'a' }, p.next(false).?);
+    try testing.expect(p.next(false) == null);
 }
 
 test "line editor matches Orig multiline layout, vertical motion, words and kills" {
@@ -4577,7 +4658,7 @@ test "multiline input box, shortcut help and hinted status bar render within wid
     const a = arena.allocator();
     const theme = render.Theme{ .mode = .true_color, .dark = true };
     const text = "first line\nsecond line";
-    const frame = try renderInputBoxPrompt(a, 40, "› ", text, text.len, "", theme);
+    const frame = try renderInputBoxPrompt(a, 40, "› ", text, text.len, "", theme, .focused);
     try testing.expectEqual(@as(usize, 4), frame.lines.len);
     try testing.expectEqual(@as(usize, 2), frame.cursor_row);
     const all = try std.mem.concat(a, u8, frame.lines);

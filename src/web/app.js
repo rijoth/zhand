@@ -3780,6 +3780,7 @@ function syncOutbox() {
   for (const node of [...box.children]) if (!view.waiting.includes(node)) node.remove();
   view.waiting.forEach((node, i) => { if (box.children[i] !== node) box.insertBefore(node, box.children[i] || null); });
   box.hidden = !view.waiting.length;
+  $("composer").classList.toggle("queued", view.waiting.length > 0);
 }
 
 function removeWaiting(ev) {

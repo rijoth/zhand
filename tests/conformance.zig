@@ -1738,6 +1738,119 @@ test "interactive TUI queues live keyboard messages during a running turn" {
     try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "tool-ran") != null);
 }
 
+test "interactive TUI composer border color tracks idle, focus, running and queued states" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-border-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-border-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    const focused_border = "\x1b[38;2;110;139;255m ╭"; // accent
+    const idle_border = "\x1b[38;2;68;71;78m ╭"; // dim gray
+    const running_border = "\x1b[38;2;229;164;67m ╭"; // amber
+    const queued_border = "\x1b[38;2;76;195;138m ╭"; // green, distinct from the other states
+
+    const first_chunk = try sseDeltaEvent(a, "working");
+    const tool_call = try callSse(a, "bash", "{\"command\":\"printf tool-ran\",\"description\":\"run border test tool\"}", "call_b");
+    const final_reply = try replySse(a, "border done");
+    const replies = [_]PacedReply{
+        .{ .chunks = &.{ first_chunk, tool_call } },
+        .{ .chunks = &.{final_reply} },
+    };
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var released = std.atomic.Value(bool).init(false);
+    var ctx = PacedServer{ .io = io, .a = std.testing.allocator, .replies = &replies, .release = &released, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, PacedServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTuiEnv(a, home, work, &.{}, &[_][2][]const u8{
+        .{ "COLORTERM", "truecolor" },
+        .{ "NO_COLOR", "" },
+        .{ "COLORFGBG", "15;0" },
+    });
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // The focused idle composer has the accent border and the prompt asks for focus reports.
+    try ptyExpect(pty.master, &buf, a, focused_border, mark, 5000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\x1b[?1004h") != null);
+
+    // Leaving the terminal dims the border to gray; returning restores the accent.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[O");
+    try ptyExpect(pty.master, &buf, a, idle_border, mark, 5000);
+    const dim_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, dim_frame, idle_border) != null);
+    try std.testing.expect(std.mem.indexOf(u8, dim_frame, focused_border) == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[I");
+    try ptyExpect(pty.master, &buf, a, focused_border, mark, 5000);
+
+    // A running turn paints the composer border amber.
+    mark = buf.items.len;
+    ptySend(pty.master, "start work\r");
+    try ptyExpect(pty.master, &buf, a, running_border, mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "Write to the model; it reads this before its next step", mark, 5000);
+
+    // Queueing a message turns the border to the distinct queued colour; taking it back
+    // returns the running amber.
+    mark = buf.items.len;
+    ptySend(pty.master, "queued note\r");
+    try ptyExpect(pty.master, &buf, a, "at the next step", mark, 5000);
+    const queued_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, queued_frame, queued_border) != null);
+    try std.testing.expect(std.mem.indexOf(u8, queued_frame, running_border) == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[A");
+    try ptyExpect(pty.master, &buf, a, "› queued note", mark, 5000);
+    const retrieved_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, retrieved_frame, running_border) != null);
+    try std.testing.expect(std.mem.indexOf(u8, retrieved_frame, queued_border) == null);
+    // Queue it again (clearing the composer for the eventual /quit) before letting the turn end.
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "at the next step", mark, 5000);
+
+    // Finishing the turn returns the focused idle composer to the accent border; exiting
+    // disables focus reporting.
+    mark = buf.items.len;
+    released.store(true, .release);
+    try ptyExpect(pty.master, &buf, a, "border done", mark, 10000);
+    const idle_mark = buf.items.len;
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", idle_mark, 5000);
+    try ptyExpect(pty.master, &buf, a, focused_border, idle_mark, 5000);
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items, "\x1b[?1004l") != null);
+    try group.await(io);
+    group_done = true;
+}
+
 test "interactive TUI footer keeps the workspace root across shell directory changes" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

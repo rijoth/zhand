@@ -162,10 +162,13 @@ dialog.settings .tabs nav button.on { background: var(--accent-soft); }
 
 /* ---- the composer: a large rounded field with a soft shadow, tools on the left, a round send on the right ---- */
 #dock { padding-bottom: 16px; }
-#composer { border-radius: 24px; padding: 14px 12px 10px 18px; border: 1px solid var(--hair);
-  box-shadow: var(--lift); }
-#composer:focus-within { border-color: color-mix(in srgb, var(--accent) 45%, var(--hair));
-  box-shadow: var(--lift); }
+#composer { border-radius: 24px; padding: 14px 12px 10px 18px;
+  border: 1px solid color-mix(in srgb, var(--faint) 45%, var(--hair)); box-shadow: var(--lift); }
+/* the border reports state: dim gray idle, accent focused, amber running, green with a queued message */
+#composer:focus-within { border-color: var(--accent); box-shadow: var(--lift); }
+#composer.busy { border-color: var(--amber); }
+#composer.queued { border-color: var(--ok); }
+#composer.drop, #composer.drop:focus-within, #composer.drop.busy, #composer.drop.queued { border-color: transparent; }
 #input { padding-bottom: 16px; }
 #composer .bar { align-items: center; }
 #composer .bar > .icon, #composer .bar > .chip { margin-bottom: 0; }

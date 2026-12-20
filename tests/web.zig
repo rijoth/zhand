@@ -118,6 +118,14 @@ test "web server auth matrix, static assets, sessions, workbench files, and path
     r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/app.js", .{base}), &.{.{ .name = "Cookie", .value = cookie }}, null);
     try std.testing.expectEqual(@as(u16, 200), r.status);
     try std.testing.expect(r.body.len > 1000);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "classList.toggle(\"queued\"") != null);
+    // The composer border carries state: idle gray, focus accent, running amber and queued green.
+    r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/zhand.css", .{base}), &.{.{ .name = "Cookie", .value = cookie }}, null);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "#composer:focus-within") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "#composer.busy { border-color: var(--amber); }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "#composer.queued { border-color: var(--ok); }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "color-mix(in srgb, var(--faint) 45%, var(--hair))") != null);
 
     // POST without JSON content type or with evil Origin → 403.
     const sess_url = try std.fmt.allocPrint(a, "{s}/api/sessions", .{base});

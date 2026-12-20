@@ -308,6 +308,8 @@ const TuiCtx = struct {
     /// Guards the live region and turn composer between the agent thread and the input thread.
     ui_mutex: Io.Mutex = .init,
     turn_input: ?*TurnInput = null,
+    /// Terminal window focus (CSI ? 1004); the idle composer dims while the window is unfocused.
+    terminal_focused: bool = true,
     /// Status snapshot used by the live painter; refreshed on the agent thread so the input
     /// thread never reads agent-owned config/meta concurrently.
     live_status: tui_input.StatusInfo = .{},
@@ -942,6 +944,15 @@ const TuiCtx = struct {
         }
     }
 
+    /// Border colour for the live composer: green once a message waits in the queue, else the
+    /// amber that marks the running agent.
+    fn composerState(self: *const TuiCtx) tui_input.ComposerState {
+        if (self.turn_input) |ti| {
+            if (ti.queued.items.len > 0) return .queued;
+        }
+        return .running;
+    }
+
     fn paintLiveArena(self: *TuiCtx, ar: Allocator) void {
         const size = tui_input.terminalSize();
         const width = @max(size.cols, 20);
@@ -957,7 +968,7 @@ const TuiCtx = struct {
             input_cursor = ti.editor.cursor;
             input_hint = "Write to the model; it reads this before its next step";
         }
-        const box = tui_input.renderInputBoxPrompt(ar, w, "› ", input_text, input_cursor, input_hint, self.theme) catch return;
+        const box = tui_input.renderInputBoxPrompt(ar, w, "› ", input_text, input_cursor, input_hint, self.theme, self.composerState()) catch return;
         var busy: std.ArrayList([]const u8) = .empty;
         if (self.buildActivity(ar, w)) |line| busy.append(ar, line) catch {} else |_| {}
         const tool_opt = self.buildToolLine(ar, w) catch null;
@@ -1081,8 +1092,8 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
     const io = tc.io;
     var raw = tui_input.RawMode.enter() catch return;
     defer raw.leave();
-    writeOut(io, "\x1b[?2004h");
-    defer writeOut(io, "\x1b[?2004l");
+    writeOut(io, "\x1b[?2004h\x1b[?1004h");
+    defer writeOut(io, "\x1b[?2004l\x1b[?1004l");
     tc.lockUi();
     tc.paintLiveLocked();
     tc.unlockUi();
@@ -1115,6 +1126,7 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
             if (next_key) |key_in| {
                 const cells = @max(tui_input.terminalWidth() -| 8, 10);
                 tc.lockUi();
+                if (key_in == .focus_in or key_in == .focus_out) tc.terminal_focused = key_in == .focus_in;
                 const action = tui_input.handleLiveKey(ti.alloc, &ti.editor, &ti.menu, ti.history, &ti.nav_at, &ti.draft, key_in, cells, ti.queued.items.len > 0);
                 switch (action) {
                     .submit => {
@@ -2685,6 +2697,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 .cwd = agent.cfg.text("workdir") orelse cwd,
                 .files = &file_index,
                 .thought = tctx.thoughtView(),
+                .focused = tctx.terminal_focused,
             })) {
                 .eof => {
                     writeOut(io, "\n");
@@ -3191,6 +3204,36 @@ test "transcript turns group blocks and separate with one blank line" {
     try testing.expectEqual(before_user + 3, tctx.commit_lines.items.len);
     const next_plain = try tui_render.sanitize(a, tctx.commit_lines.items[before_user + 2], 4096);
     try testing.expect(std.mem.startsWith(u8, next_plain, "▌ ● next reply"));
+}
+
+test "live composer border state follows running and queued messages" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-tui-border-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    defer fsutil.removeTree(io, root);
+    fsutil.makePath(io, root);
+
+    var tctx = TuiCtx.init(io, a);
+    defer {
+        tctx.live_active = false;
+        tctx.deinit();
+    }
+    try testing.expectEqual(tui_input.ComposerState.running, tctx.composerState());
+
+    var ag = try agent_mod.Agent.init(io, a, root);
+    var history = tui_input.History.init(a);
+    defer history.deinit();
+    var ti = TurnInput.init(&ag, &history);
+    defer ti.deinit();
+    tctx.turn_input = &ti;
+    try testing.expectEqual(tui_input.ComposerState.running, tctx.composerState());
+
+    try ti.queued.append(ti.alloc, try ti.alloc.dupe(u8, "next step"));
+    try testing.expectEqual(tui_input.ComposerState.queued, tctx.composerState());
+    ti.removeFirstQueuedLocked();
+    try testing.expectEqual(tui_input.ComposerState.running, tctx.composerState());
 }
 
 test "live tool tail reads output, hides the command header and paints dim" {

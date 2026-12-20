@@ -134,7 +134,10 @@ Interfaces and tools:
   truncated paths/metadata on narrow ones, with no tagline, outer border, or background fill),
   a full-screen in-place live region (synchronized repaint with finished lines committed above it; the Orig-style boxed
   input and status bar stay visible while idle, and during turns the in-progress reply is previewed as plain wrapped
-  text above the box with an activity/tool line; the status bar shows model · effort, a compact dim workspace-root
+  text above the box with an activity/tool line; the composer border reports state at a glance — dim gray when the
+  terminal is idle/unfocused, accent when focused, amber while the agent runs, and green once a message is queued —
+  using terminal focus reports (CSI ? 1004) and failing safe to focused when the terminal does not support them; the
+  status bar shows model · effort, a compact dim workspace-root
   path taken from the session config (abbreviated from the front like `…/repo` when narrow and unaffected by child
   shells changing directory), plus a gradient context-usage bar with percentage and session cost),
   session/effort pickers plus a filterable model picker (case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (path/data-URL paste or `/attach`, provider-specific image parts), a filtered `/` command drop-down with
@@ -156,7 +159,8 @@ Interfaces and tools:
   per-server health/backoff and disabled/failed reporting, HTTP session-expiry reconnect, plus a 0600 Unix-socket daemon
   (0700 dir, idle expiry, on-demand startup/reconnect) for `--persistent` stdio servers.
 - Local web server: loopback bind, per-process bearer token + HttpOnly SameSite=Strict cookie, Host/Origin/Content-Type
-  checks, constant-time secret compare, CSP, embedded original browser UI assets (`src/web/` with licenses), API routes
+  checks, constant-time secret compare, CSP, embedded original browser UI assets (`src/web/` with licenses), a composer
+  whose border reflects state (dim gray idle, accent focused, amber while the agent runs, green with queued messages), API routes
   for state/projects/sessions/history/titles/flags/delete/config/export/context/events (SSE hello + live turn events),
   trust/settings, workbench file listing/read/write/mkdir/rename/delete/search, Git status/diff/stage/unstage/discard/
   commit/push, health/state/skills, and integrated PTY terminals (openpty/fork/exec, scrollback, resize, input, cleanup).
