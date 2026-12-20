@@ -1138,6 +1138,25 @@ fn writeOut(io: Io, bytes: []const u8) void {
     Io.File.stdout().writeStreamingAll(io, bytes) catch {};
 }
 
+fn sessionSavedText(a: Allocator, session_dir: []const u8) ![]u8 {
+    return std.fmt.allocPrint(a, "Session saved · zhand -c resumes it here (or --resume {s})", .{std.fs.path.basename(session_dir)});
+}
+
+/// Prints Orig's exit summary with the active session's unique ID for `-c`/`--resume`.
+fn printSessionSaved(io: Io, a: Allocator, session_dir: []const u8, theme: tui_render.Theme) void {
+    const text = sessionSavedText(a, session_dir) catch return;
+    var out: std.ArrayList(u8) = .empty;
+    tui_render.appendStyled(a, &out, text, .{ .fg = .{ .role = .dim } }, theme) catch {
+        writeOut(io, "\n");
+        writeOut(io, text);
+        writeOut(io, "\n");
+        return;
+    };
+    writeOut(io, "\n");
+    writeOut(io, out.items);
+    writeOut(io, "\n");
+}
+
 fn writeErr(io: Io, bytes: []const u8) void {
     Io.File.stderr().writeStreamingAll(io, bytes) catch {};
 }
@@ -2579,6 +2598,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         .prefill = &prefill,
         .overrides = overrides,
     };
+    defer printSessionSaved(io, a, ui.session_dir, tctx.theme);
 
     var first_message: ?[]const u8 = args.first;
     while (true) {
@@ -3135,4 +3155,12 @@ test "resume picker details show id, age, calls and known cost" {
     try std.testing.expect(trustedProject(try JS.parse(a, "{\"project_instructions\": false}")) == false);
     try std.testing.expect(trustedProject(try JS.parse(a, "{\"project_instructions\": true}")) == true);
     try std.testing.expect(trustedProject(JS.obj()));
+}
+
+test "session saved summary names the active session id" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const line = try sessionSavedText(a, "/tmp/freehand/sessions/20261220-124957-a77cfb");
+    try std.testing.expectEqualStrings("Session saved · zhand -c resumes it here (or --resume 20261220-124957-a77cfb)", line);
 }

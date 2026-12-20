@@ -2086,7 +2086,10 @@ test "interactive TUI /new and /resume switch project sessions with keyboard pic
     try ptyExpect(pty.master, &buf, a, resumed_second, mark, 5000);
     try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
 
+    mark = buf.items.len;
     ptySend(pty.master, "/quit\r");
+    const saved_second = try std.fmt.allocPrint(a, "Session saved · zhand -c resumes it here (or --resume {s})", .{std.fs.path.basename(s_second)});
+    try ptyExpect(pty.master, &buf, a, saved_second, mark, 3000);
     const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
     pty.reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code);
@@ -2126,6 +2129,8 @@ test "interactive TUI --resume ID and -c open the selected project session" {
     try ptyExpect(pty.master, &buf, a, s_old, mark, 3000);
     mark = buf.items.len;
     ptySend(pty.master, "/quit\r");
+    const saved_old = try std.fmt.allocPrint(a, "Session saved · zhand -c resumes it here (or --resume {s})", .{std.fs.path.basename(s_old)});
+    try ptyExpect(pty.master, &buf, a, saved_old, mark, 3000);
     const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
     pty.reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code);
@@ -2139,6 +2144,8 @@ test "interactive TUI --resume ID and -c open the selected project session" {
     try ptyExpect(pty2.master, &buf, a, s_new, mark, 3000);
     mark = buf.items.len;
     ptySend(pty2.master, "/quit\r");
+    const saved_new = try std.fmt.allocPrint(a, "Session saved · zhand -c resumes it here (or --resume {s})", .{std.fs.path.basename(s_new)});
+    try ptyExpect(pty2.master, &buf, a, saved_new, mark, 3000);
     const code2 = try ptyWaitExit(pty2.pid, pty2.master, &buf, a, 5000);
     pty2.reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code2);

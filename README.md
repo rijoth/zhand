@@ -147,7 +147,8 @@ Interfaces and tools:
   typing stays in the boxed input with the `enter queues a message` footer, Enter queues text for the model's next
   step (`↳ … · at the next step`; `↑` on an empty input takes the newest unsent message back), `/thinking` and Ctrl-O
   work while busy, other slash commands run after the turn, Ctrl-C interrupts, Esc twice rewinds after the turn, and
-  an unqueued draft or unsent queued text returns to the idle input.
+  an unqueued draft or unsent queued text returns to the idle input. On exit (`/quit`, `/exit`, Ctrl-D or EOF) the TUI
+  prints a dim `Session saved · zhand -c resumes it here (or --resume <session_id>)` line naming the active session.
 - MCP: stdio JSON-RPC and streamable HTTP transports, handshake, server-request refusal (`-32601`), paginated tools,
   calls, bounded/sanitized descriptors and text/image/audio/resource results, CLI add/list/remove/status/tools/call,
   per-server health/backoff and disabled/failed reporting, HTTP session-expiry reconnect, plus a 0600 Unix-socket daemon
