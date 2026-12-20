@@ -2897,7 +2897,7 @@ test "tool headers and result connectors show status, glyph fallback and exit N"
 test "startup header renders split wordmark and metadata responsively" {
     const theme = Theme{ .mode = .true_color, .dark = true };
     const info = StartupHeaderInfo{
-        .version = "0.1.1",
+        .version = "0.2.0",
         .workspace = "/run/media/rijo/rijoSD/Projects/Active_Projects/goHand",
         .branch = "main",
         .dirty = true,
@@ -2923,7 +2923,7 @@ test "startup header renders split wordmark and metadata responsively" {
     const r2 = it.next().?;
     const r3 = it.next().?;
     const r4 = it.next().?;
-    const version_col = std.mem.indexOf(u8, r0, "v0.1.1") orelse return error.TestUnexpectedResult;
+    const version_col = std.mem.indexOf(u8, r0, "v0.2.0") orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(usize, 28), displayWidth(r0[0..version_col]));
     // The full path fits at 100 columns; 24 wordmark + 4 gap leaves 72 cells.
     try testing.expect(std.mem.indexOf(u8, r1, "/run/media/rijo/rijoSD/Projects/Active_Projects/goHand") != null);
@@ -2942,7 +2942,7 @@ test "startup header renders split wordmark and metadata responsively" {
     defer testing.allocator.free(stacked_plain);
     try testing.expect(std.mem.indexOf(u8, stacked_plain, "…/") != null);
     try testing.expect(std.mem.indexOf(u8, stacked_plain, "Active_Projects/goHand") != null);
-    try testing.expect(std.mem.indexOf(u8, stacked_plain, "v0.1.1") != null);
+    try testing.expect(std.mem.indexOf(u8, stacked_plain, "v0.2.0") != null);
     try testing.expect(std.mem.indexOf(u8, stacked_plain, "main · dirty") != null);
     try testing.expect(std.mem.indexOf(u8, stacked_plain, "max 100,000 tokens") != null);
     for (stacked) |line| {
@@ -2958,7 +2958,7 @@ test "startup header renders split wordmark and metadata responsively" {
     const tiny_plain = try plainJoined(testing.allocator, tiny);
     defer testing.allocator.free(tiny_plain);
     var tiny_it = std.mem.splitScalar(u8, tiny_plain, '\n');
-    try testing.expectEqualStrings("zhand v0.1.1", tiny_it.next().?);
+    try testing.expectEqualStrings("zhand v0.2.0", tiny_it.next().?);
     try testing.expect(std.mem.indexOf(u8, tiny_plain, "…/") != null);
     for (tiny) |line| {
         const clean = try stripEscapes(testing.allocator, line);
@@ -2970,7 +2970,7 @@ test "startup header renders split wordmark and metadata responsively" {
 test "startup header handles clean git, missing git and sanitized metadata" {
     const theme = Theme{ .mode = .true_color, .dark = true };
     const clean = StartupHeaderInfo{
-        .version = "0.1.1",
+        .version = "0.2.0",
         .workspace = "/work/project/",
         .branch = "feature",
         .dirty = false,
@@ -2988,7 +2988,7 @@ test "startup header handles clean git, missing git and sanitized metadata" {
     try testing.expect(std.mem.indexOf(u8, plain, "max 1,500,000 tokens") != null);
 
     const no_git = StartupHeaderInfo{
-        .version = "0.1.1",
+        .version = "0.2.0",
         .workspace = "/tmp/demo",
         .model = "m",
         .max_tokens = null,
@@ -3004,7 +3004,7 @@ test "startup header handles clean git, missing git and sanitized metadata" {
     try testing.expect(std.mem.indexOf(u8, bare_plain, "max tokens —") != null);
 
     const long = try renderStartupHeader(testing.allocator, 30, .{
-        .version = "0.1.1",
+        .version = "0.2.0",
         .workspace = "/a/very/long/path/that/does/not/fit/anywhere/project",
         .branch = "a-very-long-branch-name-that-needs-truncation",
         .dirty = true,

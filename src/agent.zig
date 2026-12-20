@@ -30,7 +30,7 @@ const sandbox = @import("sandbox.zig");
 const permissions = @import("permissions.zig");
 const scheduler = @import("scheduler.zig");
 
-pub const VERSION = "0.1.1";
+pub const VERSION = "0.2.0";
 const RETRY_DELAY_S: f64 = 0.2;
 const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 const LOCAL_REFUSED_TRIES: u32 = 3;

@@ -57,7 +57,7 @@ pub const a2a = @import("a2a.zig");
 pub const adapters = @import("adapters.zig");
 pub const cmd_ext = @import("cmd_ext.zig");
 
-pub const VERSION = "0.1.1";
+pub const VERSION = "0.2.0";
 
 test {
     _ = @import("tests.zig");
