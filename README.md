@@ -38,8 +38,8 @@ zhand                         # interactive session (starts with MESSAGE if give
 zhand -p "fix the tests"      # headless: final reply on stdout, activity on stderr
 zhand -p "task" --json        # NDJSON schema 1 event stream
 zhand -p - < task.txt         # read the task from stdin
-zhand -c                      # continue the most recent session in this directory
-zhand --resume [ID] [--fork]  # resume/fork a session by ID prefix
+zhand -c                      # continue the most recently active session in this folder
+zhand --resume [ID] [--fork]  # resume/fork a session by unique ID (a unique prefix works too)
 zhand --provider anthropic --model claude-opus-5-5 -p "..."
 ```
 
@@ -51,6 +51,10 @@ Sessions live in `$FREEHAND_HOME` (default `~/.freehand`), in the FreeHand-compa
 `prompt.md`, `config.json`, `session.json`, `transcript.json`, `task.md`, `messages.json`, `snapshots.json`,
 `log/{journal.jsonl,harness.log,outputs/,result.md}`, `.state/{meta.json,transcript.last_good.json,session.lock}`,
 and the call trace beside the session in `trace/<id>/` (`blobs.jsonl`, `requests.jsonl`).
+Each session directory is named by its unique ID (`YYYYMMDD-HHMMSS-<6 hex>`, also stored in `session.json`):
+`/new` prints the ID it created, `zhand sessions list` shows IDs in the first column, `/session` prints the active
+session path, `zhand --resume <session_id>` jumps directly to a session (a unique prefix also works), and
+`zhand -c` resumes the most recently active session in the current folder.
 
 Subcommands:
 
@@ -133,7 +137,10 @@ Interfaces and tools:
   shells changing directory), plus a gradient context-usage bar with percentage and session cost),
   session/effort pickers plus a filterable model picker (case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (path/data-URL paste or `/attach`, provider-specific image parts), a filtered `/` command drop-down with
   Tab completion and an `@` file/folder completion drop-down (project scan, path ranking, folder drill-down, Tab/Enter insert),
-  snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/branch`, in-session `/login`/`/logout`, gated `/race`
+  snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/new` (also `/clear`) starts a fresh session in the current
+  folder and prints its unique ID, `/resume` opens a filterable keyboard picker (↑↓/Ctrl-P/Ctrl-N/Tab/Enter/Esc, type
+  to narrow) of earlier sessions in this folder excluding the current one (title with ID, age, call count and known
+  cost detail), `/sessions` switches including the current session, `/branch`, in-session `/login`/`/logout`, gated `/race`
   picker/review with explicit apply, permissions/status/session/compact/quit commands, `!`/`!!` shell commands,
   `?` shortcut help, filterable Alt-P model picker, Ctrl-O expand/collapse thinking (falling back to full tool output), Ctrl-G `$EDITOR`, Ctrl-L redraw, Ctrl-Z suspend,
   Ctrl-C double-press quit/clear, Ctrl-D delete/quit, and a live turn composer: while a turn is running, raw-mode

@@ -28,6 +28,8 @@ pub const COMMANDS = [_]Command{
     .{ .name = "/model", .description = "switch the model", .takes_arg = true },
     .{ .name = "/effort", .description = "reasoning effort: low, medium, high, xhigh or max", .takes_arg = true },
     .{ .name = "/permissions", .description = "effective permission policy and confinement" },
+    .{ .name = "/new", .description = "start a new session in this directory (also /clear)" },
+    .{ .name = "/resume", .description = "switch to an earlier session in this directory" },
     .{ .name = "/session", .description = "show this session's directory" },
     .{ .name = "/sessions", .description = "switch to another session in this folder" },
     .{ .name = "/compact", .description = "compact the context now" },
@@ -3631,9 +3633,15 @@ test "rendered frame shows dropdown, selection, filtering and cleanup" {
     const frame = try renderFrame(a, "› ", &editor, &menu, 80);
     try testing.expect(std.mem.indexOf(u8, frame, "/help") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "/status") != null);
-    try testing.expect(std.mem.indexOf(u8, frame, "/compact") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "/new") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "/resume") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "❯") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "↑↓ for more") != null);
+
+    try editor.set(a, "/co");
+    menu.textChanged(editor.beforeCursor());
+    const compact_frame = try renderFrame(a, "› ", &editor, &menu, 80);
+    try testing.expect(std.mem.indexOf(u8, compact_frame, "/compact") != null);
 
     menu.close();
     try editor.set(a, "/q");

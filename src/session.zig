@@ -37,12 +37,19 @@ pub fn sessionsDir(a: Allocator) ![]u8 {
 pub const CreateResult = union(enum) { ok: []const u8, err: []const u8 };
 
 pub fn create(io: Io, a: Allocator, cwd: []const u8, interactive: bool, overrides: J, project: bool) !CreateResult {
-    const uuid = try core.uuid4Hex(io, a);
     const lt = core.localTime(core.now());
     const stamp = try lt.compact(a);
-    const sid = try std.fmt.allocPrint(a, "{s}-{s}", .{ stamp, uuid[0..6] });
     const base = try sessionsDir(a);
-    const d = try std.fs.path.join(a, &.{ base, sid });
+    var sid: []const u8 = "";
+    var d: []const u8 = "";
+    var attempt: usize = 0;
+    while (attempt < 16) : (attempt += 1) {
+        const uuid = try core.uuid4Hex(io, a);
+        sid = try std.fmt.allocPrint(a, "{s}-{s}", .{ stamp, uuid[0..6] });
+        d = try std.fs.path.join(a, &.{ base, sid });
+        if (!fsutil.exists(io, d)) break;
+    }
+    if (fsutil.exists(io, d)) return .{ .err = try std.fmt.allocPrint(a, "cannot create a unique session id in {s}", .{base}) };
     Io.Dir.cwd().createDirPath(io, d) catch |e| return .{ .err = try std.fmt.allocPrint(a, "cannot create {s}: {s}", .{ d, @errorName(e) }) };
     const prompt = try std.fmt.allocPrint(a, "{s}{s}", .{ PROMPT, if (interactive) INTERACTIVE_NOTE else "" });
     fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ d, "prompt.md" }), prompt, null) catch |e| return .{ .err = try std.fmt.allocPrint(a, "{s}", .{@errorName(e)}) };

@@ -32,7 +32,7 @@ session. Dedicated build steps: `test-pty`, `test-security`, `test-stress`, `tes
 
 | Area | Status | Evidence / notes |
 |---|---|---|
-| Session layout/create/list/find/fork/delete/title | Done | Unit create/fork/context test; web title/delete smoke; CLI sessions list/export |
+| Session layout/create/list/find/fork/delete/title | Done | Unit create/fork/context + unique-ID/prefix-lookup/newest-first ordering test; web title/delete smoke; CLI sessions list/export |
 | Config/prompt/session/task compatibility & JSON formatting | Done | Byte-style JSON conformance tests; prompt placeholder substitution implemented |
 | `meta.json` counters/hashes/last-good/lock/crash record | Done | Integration run assertions; unit transcript edit; crash/interrupted methods implemented |
 | Transcript edit estimates/viewed images/edit journal+events | Done | Unit viewed-images/estimate tests; agent adoption test |
@@ -51,6 +51,7 @@ session. Dedicated build steps: `test-pty`, `test-security`, `test-stress`, `tes
 
 | Area | Status | Evidence / notes |
 |---|---|---|
+| Session resume (`/new`, `/resume`, `--resume <id>`, `-c`) | Done | `src/session.zig` allocates collision-free unique IDs (`YYYYMMDD-HHMMSS-<6 hex>`) and resolves unique prefixes; TUI `/new` (`/clear`) creates and opens a fresh session in the launch folder carrying project-instruction trust plus current model/effort, `/resume` lists only earlier sessions for that folder newest-first (title label; `id · age · calls · known cost` detail) in a filterable ↑↓/Ctrl-P/Ctrl-N/Tab/BackTab/Home/End/type/Enter/Esc picker, excludes the active session and reopens the choice with fresh-session detection for empty transcripts; CLI `--resume <session_id>` and `-c` open/continue sessions directly (`-c` = most recent project session). Tests: unit ID/prefix/order test in `src/tests.zig`; resume detail/trust test in `src/tui.zig`; PTY `/new`/`/clear`/`/resume` picker, PTY `--resume`/`-c` target, and fake-server headless `-c`/`--resume` continuation tests in `tests/conformance.zig`. |
 | Headless `-p` text/stdin/resume/fork/overrides | Done | Conformance text test; integration resume/fork tested; manual run |
 | Headless `--json` schema 1 | Done | Conformance JSON schema/event/result assertions |
 | Runtime container mode | Done | Implemented with crash recording; not separately automated |

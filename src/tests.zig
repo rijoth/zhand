@@ -518,6 +518,56 @@ test "session create, list, fork, and context block" {
     env.test_home_override = null;
 }
 
+test "session ids are unique and resume lookup orders project sessions newest first" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = try tmpPath(a, "sid-home");
+    defer fsutil.removeTree(io, home);
+    const work = try tmpPath(a, "sid-work");
+    defer fsutil.removeTree(io, work);
+    const other = try tmpPath(a, "sid-other");
+    defer fsutil.removeTree(io, other);
+    fsutil.makePath(io, work);
+    fsutil.makePath(io, other);
+    env.test_home_override = home;
+    defer env.test_home_override = null;
+
+    var dirs: [4][]const u8 = undefined;
+    const cwds = [_][]const u8{ work, work, work, other };
+    for (&dirs, cwds) |*slot, cwd| {
+        switch (try session.create(io, a, cwd, true, JS.obj(), true)) {
+            .ok => |p| slot.* = p,
+            .err => return error.TestUnexpectedResult,
+        }
+    }
+    var ids: [4][]const u8 = undefined;
+    for (dirs, 0..) |d, i| {
+        const base = std.fs.path.basename(d);
+        const data = fsutil.readJson(io, a, try std.fs.path.join(a, &.{ d, "session.json" })) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(base, JS.string(data, "id") orelse "");
+        for (ids[0..i]) |prev| try std.testing.expect(!std.mem.eql(u8, prev, base));
+        ids[i] = base;
+        fsutil.makePath(io, try std.fs.path.join(a, &.{ d, ".state" }));
+        try fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ d, ".state", "meta.json" }), try std.fmt.allocPrint(a, "{{\"turn\": {d}}}\n", .{i + 1}), null);
+    }
+    // Give the three work sessions distinct last-message times; the fourth is in another folder.
+    const asked = [_]i64{ 100, 300, 200, 900 };
+    for (dirs, asked) |d, t| {
+        try fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ d, "messages.json" }), try std.fmt.allocPrint(a, "[{{\"time\": {d}}}]\n", .{t}), null);
+    }
+    const found = try session.forCwd(io, a, work, false);
+    try std.testing.expectEqual(@as(usize, 3), found.len);
+    try std.testing.expectEqualStrings(ids[1], found[0].id);
+    try std.testing.expectEqualStrings(ids[2], found[1].id);
+    try std.testing.expectEqualStrings(ids[0], found[2].id);
+    try std.testing.expectEqualStrings(dirs[1], (try session.find(io, a, ids[1])).?);
+    try std.testing.expectEqualStrings(dirs[1], (try session.find(io, a, ids[1][0 .. ids[1].len - 1])).?);
+    // A prefix shared by every session is ambiguous and must not select one.
+    try std.testing.expect((try session.find(io, a, ids[0][0..4])) == null);
+    try std.testing.expect((try session.find(io, a, "missing-session-id")) == null);
+}
+
 test "export timeline reconstructs user, tool, assistant, and edits" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

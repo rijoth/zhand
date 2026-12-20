@@ -490,6 +490,37 @@ fn spawnPtyTuiEnv(a: std.mem.Allocator, home: []const u8, work: []const u8, extr
     return .{ .master = master, .pid = pid };
 }
 
+fn listSessionNames(a: std.mem.Allocator, io: Io, home: []const u8, out: *std.ArrayList([]const u8)) !void {
+    out.clearRetainingCapacity();
+    const base = try std.fs.path.join(a, &.{ home, "sessions" });
+    var dir = Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        try out.append(a, try a.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, out.items, {}, struct {
+        fn less(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.lessThan(u8, x, y);
+        }
+    }.less);
+}
+
+fn makeSession(io: Io, a: std.mem.Allocator, work: []const u8, title: []const u8, asked: i64, turns: i64) ![]const u8 {
+    const tk = @import("zhand");
+    const created = try tk.session.create(io, a, work, true, JS.obj(), true);
+    const dir = switch (created) {
+        .ok => |p| p,
+        .err => return error.TestUnexpectedResult,
+    };
+    try tk.session.setTitle(io, a, dir, title);
+    tk.fsutil.makePath(io, try std.fs.path.join(a, &.{ dir, ".state" }));
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, ".state", "meta.json" }), try std.fmt.allocPrint(a, "{{\"turn\": {d}}}\n", .{turns}), null);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, "messages.json" }), try std.fmt.allocPrint(a, "[{{\"time\": {d}}}]\n", .{asked}), null);
+    return dir;
+}
+
 const RunOut = struct { rc: u8, stdout: []const u8, stderr: []const u8 };
 
 fn runCli(a: std.mem.Allocator, io: Io, home: []const u8, work: []const u8, args: []const []const u8) !RunOut {
@@ -1944,4 +1975,234 @@ test "interactive TUI keyboard shortcuts match Orig" {
     const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
     pty.reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "interactive TUI /new and /resume switch project sessions with keyboard picker" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-newres-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = null;
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-newres-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    const other = try std.fmt.allocPrint(a, "/tmp/zhand-conf-newres-other-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, other);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.fsutil.makePath(io, other);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(a);
+    var before: std.ArrayList([]const u8) = .empty;
+    defer before.deinit(a);
+    var before2: std.ArrayList([]const u8) = .empty;
+    defer before2.deinit(a);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // No earlier sessions in this folder yet.
+    mark = buf.items.len;
+    ptySend(pty.master, "/resume\r");
+    try ptyExpect(pty.master, &buf, a, "No earlier sessions in this folder", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+
+    // /new creates a fresh session with a unique ID and prints it.
+    mark = buf.items.len;
+    ptySend(pty.master, "/new\r");
+    try ptyExpect(pty.master, &buf, a, "New session ", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    try listSessionNames(a, io, home, &names);
+    try std.testing.expectEqual(@as(usize, 2), names.items.len);
+    var new_id: []const u8 = "";
+    for (names.items) |n| {
+        const b = tk.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ home, "sessions", n, "session.json" })) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(n, JS.string(b, "id") orelse "");
+        if (std.mem.indexOf(u8, buf.items[mark..], n) != null) new_id = n;
+    }
+    try std.testing.expect(new_id.len > 0);
+
+    // /clear is the Orig alias for /new.
+    try before.appendSlice(a, names.items);
+    mark = buf.items.len;
+    ptySend(pty.master, "/clear\r");
+    try ptyExpect(pty.master, &buf, a, "New session ", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    try listSessionNames(a, io, home, &names);
+    try std.testing.expectEqual(@as(usize, 3), names.items.len);
+    for (names.items) |n| {
+        if (std.mem.indexOf(u8, buf.items[mark..], n) != null) try std.testing.expect(!std.mem.eql(u8, n, new_id));
+    }
+
+    // Seed two earlier sessions in this folder (newest second) and one in another folder.
+    const s_first = try makeSession(io, a, work, "First session", 100, 1);
+    const s_second = try makeSession(io, a, work, "Second session", 200, 704);
+    _ = try makeSession(io, a, other, "Other project", 900, 3);
+
+    // /resume lists only this folder's earlier sessions, newest first, with ID/age/calls details.
+    mark = buf.items.len;
+    ptySend(pty.master, "/resume\r");
+    try ptyExpect(pty.master, &buf, a, "Resume a session", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "Second session", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "First session", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, std.fs.path.basename(s_second), mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "704 calls", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, std.fs.path.basename(s_first), mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Other project") == null);
+    // Keyboard navigation: Down selects the second row, Enter switches to it.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[B\r");
+    try ptyExpect(pty.master, &buf, a, "Resumed ", mark, 5000);
+    const resumed_first = try std.fmt.allocPrint(a, "Resumed {s}", .{std.fs.path.basename(s_first)});
+    try ptyExpect(pty.master, &buf, a, resumed_first, mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/session\r");
+    try ptyExpect(pty.master, &buf, a, s_first, mark, 3000);
+
+    // The current session is excluded; Esc cancels, Enter resumes the remaining session.
+    mark = buf.items.len;
+    ptySend(pty.master, "/resume\r");
+    try ptyExpect(pty.master, &buf, a, "Resume a session", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "Second session", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "First session") == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/resume\r");
+    try ptyExpect(pty.master, &buf, a, "Resume a session", mark, 3000);
+    ptySend(pty.master, "\r");
+    const resumed_second = try std.fmt.allocPrint(a, "Resumed {s}", .{std.fs.path.basename(s_second)});
+    try ptyExpect(pty.master, &buf, a, resumed_second, mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "interactive TUI --resume ID and -c open the selected project session" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clires-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = null;
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clires-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    const other = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clires-other-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, other);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.fsutil.makePath(io, other);
+    const s_old = try makeSession(io, a, work, "Old session", 100, 1);
+    const s_new = try makeSession(io, a, work, "New session", 200, 2);
+    _ = try makeSession(io, a, other, "Other project", 900, 3);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+
+    // --resume <session_id> opens that exact session even though another one is newer.
+    var pty = try spawnPtyTui(a, home, work, &.{ "--resume", std.fs.path.basename(s_old) });
+    defer pty.cleanup();
+    try ptyExpect(pty.master, &buf, a, "› ", 0, 5000);
+    var mark: usize = buf.items.len;
+    ptySend(pty.master, "/session\r");
+    try ptyExpect(pty.master, &buf, a, s_old, mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    // -c opens the most recently active session in this folder (Other project is elsewhere).
+    var pty2 = try spawnPtyTui(a, home, work, &.{"-c"});
+    defer pty2.cleanup();
+    try ptyExpect(pty2.master, &buf, a, "› ", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty2.master, "/session\r");
+    try ptyExpect(pty2.master, &buf, a, s_new, mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty2.master, "/quit\r");
+    const code2 = try ptyWaitExit(pty2.pid, pty2.master, &buf, a, 5000);
+    pty2.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code2);
+}
+
+test "headless -c and --resume continue the selected session and invalid IDs fail" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-headres-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = null;
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-headres-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    const sse1 = try replySse(a, "hello there");
+    const sse2 = try replySse(a, "second reply");
+    const sse3 = try replySse(a, "third reply");
+    const responses = [_][]const u8{ sse1, sse2, sse3 };
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &responses, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+
+    // First turn creates a session in work and configures its endpoint/model.
+    const first = try runCli(a, io, home, work, &.{ "-p", "say hi", "--api-base", api, "--model", "fake-model" });
+    try std.testing.expectEqual(@as(u8, 0), first.rc);
+    try std.testing.expectEqualStrings("hello there\n", first.stdout);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(a);
+    try listSessionNames(a, io, home, &names);
+    try std.testing.expectEqual(@as(usize, 1), names.items.len);
+    const sid = names.items[0];
+
+    // -c continues the most recent session in this directory with its prior transcript.
+    const second = try runCli(a, io, home, work, &.{ "-c", "-p", "again" });
+    try std.testing.expectEqual(@as(u8, 0), second.rc);
+    try std.testing.expectEqualStrings("second reply\n", second.stdout);
+
+    // --resume <session_id> selects the session directly.
+    const third = try runCli(a, io, home, work, &.{ "--resume", sid, "-p", "third" });
+    try std.testing.expectEqual(@as(u8, 0), third.rc);
+    try std.testing.expectEqualStrings("third reply\n", third.stdout);
+    try group.await(io);
+    try std.testing.expectEqual(@as(usize, 3), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "say hi") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "hello there") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "again") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[2], "second reply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[2], "third") != null);
+
+    const bad = try runCli(a, io, home, work, &.{ "--resume", "no-such-session", "-p", "hi" });
+    try std.testing.expectEqual(@as(u8, 2), bad.rc);
+    try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "No single session matches 'no-such-session'") != null);
 }

@@ -1349,6 +1349,7 @@ const UiCtx = struct {
     history: *tui_input.History,
     fresh: *bool,
     prefill: *?[]const u8,
+    overrides: J,
 
     fn workdir(self: *const UiCtx) []const u8 {
         return self.agent.cfg.text("workdir") orelse self.cwd;
@@ -1365,12 +1366,20 @@ const UiCtx = struct {
         self.tctx.agent = self.agent;
         self.files.setRoot(self.agent.cfg.text("workdir") orelse self.cwd);
         self.session_dir = new_dir;
-        self.fresh.* = false;
+        self.fresh.* = isFreshAgent(self.agent);
         self.attachments.clearRetainingCapacity();
         self.prefill.* = null;
+        self.tctx.reasoning_expanded = false;
+        self.tctx.clearLastReasoning();
+        self.tctx.clearTool();
         return true;
     }
 };
+
+fn isFreshAgent(ag: *const agent_mod.Agent) bool {
+    if (ag.items != .array) return false;
+    return ag.items.array.items.len == 0;
+}
 
 fn initAgent(io: Io, a: Allocator, dir: []const u8, cwd: []const u8) !agent_mod.Agent {
     var ag = try agent_mod.Agent.init(io, a, dir);
@@ -1682,6 +1691,32 @@ fn pickThinking(ui: *UiCtx) void {
     applyThinking(ui, modes[idx]);
 }
 
+fn trustedProject(cfg: J) bool {
+    if (JS.get(cfg, "project_instructions")) |v| {
+        if (v == .bool and !v.bool) return false;
+    }
+    return true;
+}
+
+fn agoText(a: Allocator, ts: f64) []const u8 {
+    const dt = core.now() - ts;
+    const s: i64 = if (dt <= 0) 0 else if (dt >= 1e15) 1_000_000_000_000_000 else @intFromFloat(dt);
+    if (s < 60) return "just now";
+    if (s < 3600) return std.fmt.allocPrint(a, "{d}m ago", .{@divTrunc(s, 60)}) catch "";
+    if (s < 86400) return std.fmt.allocPrint(a, "{d}h ago", .{@divTrunc(s, 3600)}) catch "";
+    if (s < 2 * 86400) return "yesterday";
+    if (s < 30 * 86400) return std.fmt.allocPrint(a, "{d}d ago", .{@divTrunc(s, 86400)}) catch "";
+    return core.localTime(ts).date(a) catch "";
+}
+
+fn resumeDetail(a: Allocator, si: session.SessionInfo) []const u8 {
+    const cost_known = if (JS.get(si.meta, "cost_known")) |v| JS.truthy(v) else true;
+    const cost = JS.numberField(si.meta, "cost_usd") orelse 0.0;
+    const cost_s = if (cost_known and cost >= 0.01) std.fmt.allocPrint(a, " · ${d:.2}", .{cost}) catch "" else "";
+    const calls: []const u8 = if (si.turns == 1) "call" else "calls";
+    return std.fmt.allocPrint(a, "{s} · {s} · {d} {s}{s}", .{ si.id, agoText(a, si.updated), si.turns, calls, cost_s }) catch "";
+}
+
 fn sessionItem(a: Allocator, si: session.SessionInfo, current_path: []const u8, out_items: *std.ArrayList(tui_input.PickerItem), out_paths: *std.ArrayList([]const u8)) void {
     if (out_items.items.len >= 50) return;
     const title = if (si.title.len == 0) "(untitled)" else si.title;
@@ -1689,6 +1724,60 @@ fn sessionItem(a: Allocator, si: session.SessionInfo, current_path: []const u8, 
     const detail = std.fmt.allocPrint(a, "{s} · {d} turns", .{ si.id, si.turns }) catch "";
     out_items.append(a, .{ .label = label, .detail = detail }) catch return;
     out_paths.append(a, si.path) catch return;
+}
+
+fn newSession(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    var ov = JS.clone(a, ui.overrides) catch JS.obj();
+    if (ov != .object) ov = JS.obj();
+    if (JS.string(ui.agent.cfg.v, "model")) |m| if (m.len != 0) JS.putStr(a, &ov, "model", m) catch {};
+    if (JS.string(ui.agent.cfg.v, "reasoning_effort")) |e| if (e.len != 0) JS.putStr(a, &ov, "reasoning_effort", e) catch {};
+    JS.putBool(a, &ov, "project_instructions", trustedProject(ui.agent.cfg.v)) catch {};
+    const created = session.create(io, a, ui.cwd, true, ov, true) catch |e| session.CreateResult{ .err = @errorName(e) };
+    switch (created) {
+        .ok => |new_dir| {
+            if (!ui.reopen(new_dir)) return;
+            const msg = std.fmt.allocPrint(a, "New session {s}\n", .{std.fs.path.basename(new_dir)}) catch return;
+            writeOut(io, msg);
+        },
+        .err => |m| {
+            const msg = std.fmt.allocPrint(a, "cannot create a session: {s}\n", .{m}) catch return;
+            writeSanitized(io, a, false, msg, 2048);
+        },
+    }
+}
+
+fn resumeSession(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    var items: std.ArrayList(tui_input.PickerItem) = .empty;
+    defer items.deinit(a);
+    var paths: std.ArrayList([]const u8) = .empty;
+    defer paths.deinit(a);
+    const infos = session.forCwd(io, a, ui.cwd, false) catch &.{};
+    for (infos) |si| {
+        if (std.mem.eql(u8, si.path, ui.session_dir)) continue;
+        if (items.items.len >= 50) break;
+        const title = if (si.title.len == 0) "(no title)" else si.title;
+        const detail = resumeDetail(a, si);
+        items.append(a, .{ .label = title, .detail = detail }) catch return;
+        paths.append(a, si.path) catch return;
+    }
+    if (items.items.len == 0) {
+        writeOut(io, "No earlier sessions in this folder (`zhand sessions list --all` lists every folder's).\n");
+        return;
+    }
+    const picked = tui_input.pickFiltered(io, a, "Resume a session", "", items.items, 0, null) orelse return;
+    const idx = switch (picked) {
+        .row => |i| i,
+        .typed => return,
+    };
+    if (idx >= paths.items.len) return;
+    const target = paths.items[idx];
+    if (!ui.reopen(target)) return;
+    const msg = std.fmt.allocPrint(a, "Resumed {s}\n", .{std.fs.path.basename(target)}) catch return;
+    writeOut(io, msg);
 }
 
 fn pickSession(ui: *UiCtx) void {
@@ -2142,6 +2231,14 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
         writeSanitizedLine(io, a, true, txt, 65536);
         return .handled;
     }
+    if (std.mem.eql(u8, trimmed, "/new") or std.mem.eql(u8, trimmed, "/clear")) {
+        newSession(ui);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/resume")) {
+        resumeSession(ui);
+        return .handled;
+    }
     if (std.mem.eql(u8, trimmed, "/session")) {
         writeSanitizedLine(io, a, true, ui.session_dir, 2048);
         return .handled;
@@ -2417,11 +2514,11 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             }
         } else if (args.cont or args.resume_id != null) {
             const list = session.forCwd(io, a, cwd, false) catch &.{};
-            if (list.len > 0) dir = list[0].path;
+            if (list.len > 0) dir = list[0].path else Io.File.stderr().writeStreamingAll(io, "No earlier session in this directory; starting a new one.\n") catch {};
         }
     } else if (args.cont) {
         const list = session.forCwd(io, a, cwd, false) catch &.{};
-        if (list.len > 0) dir = list[0].path;
+        if (list.len > 0) dir = list[0].path else Io.File.stderr().writeStreamingAll(io, "No earlier session in this directory; starting a new one.\n") catch {};
     }
     if (dir) |d0| {
         if (args.fork) {
@@ -2434,7 +2531,6 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             }
         }
     }
-    var fresh = false;
     if (dir == null) {
         const created = session.create(io, a, cwd, true, overrides, true) catch |e| session.CreateResult{ .err = @errorName(e) };
         dir = switch (created) {
@@ -2444,13 +2540,13 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 return 2;
             },
         };
-        fresh = true;
     }
     const session_dir = dir.?;
     var agent = initAgent(io, a, session_dir, cwd) catch |e| {
         Io.File.stderr().writeStreamingAll(io, std.fmt.allocPrint(a, "cannot start the session {s}: {s}\n", .{ session_dir, @errorName(e) }) catch "") catch {};
         return 1;
     };
+    var fresh = isFreshAgent(&agent);
     var tctx = TuiCtx.init(io, a);
     tctx.cwd = cwd;
     defer tctx.deinit();
@@ -2481,6 +2577,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         .history = &history,
         .fresh = &fresh,
         .prefill = &prefill,
+        .overrides = overrides,
     };
 
     var first_message: ?[]const u8 = args.first;
@@ -3009,4 +3106,33 @@ test "transcript turns group blocks and separate with one blank line" {
     try testing.expectEqual(before_user + 3, tctx.commit_lines.items.len);
     const next_plain = try tui_render.sanitize(a, tctx.commit_lines.items[before_user + 2], 4096);
     try testing.expect(std.mem.startsWith(u8, next_plain, "▌ ● next reply"));
+}
+
+test "resume picker details show id, age, calls and known cost" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var meta = try JS.parse(a, "{\"cost_known\": true, \"cost_usd\": 0.42}");
+    var si = session.SessionInfo{
+        .id = "20261220-120000-abcdef",
+        .path = "/tmp/session",
+        .data = JS.obj(),
+        .meta = meta,
+        .turns = 2,
+        .updated = core.now() - 7300.0,
+        .asked = 0,
+        .has_messages = true,
+        .title = "Example",
+    };
+    const detail = resumeDetail(a, si);
+    try std.testing.expect(std.mem.startsWith(u8, detail, "20261220-120000-abcdef · 2h ago · 2 calls · $0.42"));
+    meta = try JS.parse(a, "{\"cost_known\": false, \"cost_usd\": 9.5}");
+    si.meta = meta;
+    si.turns = 1;
+    const hidden_cost = resumeDetail(a, si);
+    try std.testing.expect(std.mem.endsWith(u8, hidden_cost, " · 1 call"));
+    try std.testing.expect(std.mem.indexOf(u8, hidden_cost, "$") == null);
+    try std.testing.expect(trustedProject(try JS.parse(a, "{\"project_instructions\": false}")) == false);
+    try std.testing.expect(trustedProject(try JS.parse(a, "{\"project_instructions\": true}")) == true);
+    try std.testing.expect(trustedProject(JS.obj()));
 }
