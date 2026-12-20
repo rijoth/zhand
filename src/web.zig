@@ -1258,7 +1258,7 @@ fn handleConn(hub: *Hub, stream_in: Io.net.Stream) void {
                 const themed = std.mem.replaceOwned(u8, a, f.data, "<html lang=\"en\">", "<html lang=\"en\" data-theme=\"system\">") catch f.data;
                 body = themed;
             }
-            _ = writeResp(&stream, io, a, .{ .status = 200, .body = body, .content_type = f.mime, .csp = PAGE_CSP });
+            _ = writeResp(&stream, io, a, .{ .status = 200, .body = body, .content_type = f.mime, .csp = PAGE_CSP, .cache_control = "no-store" });
             return;
         }
         const parts = splitPath(a, path) catch &.{};

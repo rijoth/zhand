@@ -114,9 +114,13 @@ test "web server auth matrix, static assets, sessions, workbench files, and path
     r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/", .{base}), &.{.{ .name = "Cookie", .value = cookie }}, null);
     try std.testing.expectEqual(@as(u16, 200), r.status);
     try std.testing.expect(std.mem.indexOf(u8, r.body, "<html") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "<title>zhand</title>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.body, "TokenCode") == null);
     try std.testing.expect(std.mem.indexOf(u8, r.headers, "default-src 'self'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r.headers, "Cache-Control: no-store") != null);
     r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/app.js", .{base}), &.{.{ .name = "Cookie", .value = cookie }}, null);
     try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(std.mem.indexOf(u8, r.headers, "Cache-Control: no-store") != null);
     try std.testing.expect(r.body.len > 1000);
     try std.testing.expect(std.mem.indexOf(u8, r.body, "classList.toggle(\"queued\"") != null);
     // The composer border carries state: idle gray, focus accent, running amber and queued green.
