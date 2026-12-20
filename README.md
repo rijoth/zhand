@@ -156,6 +156,9 @@ Interfaces and tools:
   work while busy, other slash commands run after the turn, Ctrl-C interrupts, Esc twice rewinds after the turn, and
   an unqueued draft or unsent queued text returns to the idle input. On exit (`/quit`, `/exit`, Ctrl-D or EOF) the TUI
   prints a dim `Session saved · zhand -c resumes it here (or --resume <session_id>)` line naming the active session.
+  A turn lasting at least 30 seconds rings the terminal bell when it finishes (each submitted turn, including
+  queued follow-up turns), unless the shared `notify` setting is `off`; settings are re-read per turn, and
+  `system` still rings in the terminal while the web workbench owns OS notifications.
 - MCP: stdio JSON-RPC and streamable HTTP transports, handshake, server-request refusal (`-32601`), paginated tools,
   calls, bounded/sanitized descriptors and text/image/audio/resource results, CLI add/list/remove/status/tools/call,
   per-server health/backoff and disabled/failed reporting, HTTP session-expiry reconnect, plus a 0600 Unix-socket daemon
@@ -166,6 +169,9 @@ Interfaces and tools:
   for state/projects/sessions/history/titles/flags/delete/config/export/context/events (SSE hello + live turn events),
   trust/settings, workbench file listing/read/write/mkdir/rename/delete/search, Git status/diff/stage/unstage/discard/
   commit/push, health/state/skills, and integrated PTY terminals (openpty/fork/exec, scrollback, resize, input, cleanup).
+  Turn-end notifications follow the shared `notify` setting (`bell`/`system`/`off`): with `system`, a finished
+  reply raises a browser `Notification` while the page is hidden or unfocused, a toast when another session in view
+  is done, and the desktop bridge when present.
 - Git-backed snapshots outside the project repository: shared per-folder store with alternates, exclusions/large-file
   skipping, checkpoints, diffs, changes, undo, restore, restore-paths, rewind/restore-to; wired into web turns so changes
   are reported and undo/restore endpoints operate on real checkpoints.

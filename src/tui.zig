@@ -10,6 +10,8 @@ const fsutil = @import("fsutil.zig");
 const agent_mod = @import("agent.zig");
 const session = @import("session.zig");
 const settings = @import("settings.zig");
+const notify = @import("notify.zig");
+const env = @import("env.zig");
 const snapshots_mod = @import("snapshots.zig");
 const hooks = @import("hooks.zig");
 const config = @import("config.zig");
@@ -542,6 +544,19 @@ const TuiCtx = struct {
 
     fn refreshLiveStatus(self: *TuiCtx) void {
         if (self.agent) |ag| self.live_status = statusFromAgent(ag, self.cwd);
+    }
+
+    /// Orig's `turn_end` re-reads the `notify` setting each turn and rings the terminal bell
+    /// for a turn that took at least 30 seconds unless notifications are `off`.
+    fn turnEndBellBytes(self: *const TuiCtx) []const u8 {
+        const elapsed = @max(core.now() - self.turn_t0, 0.0);
+        const mode = notify.fromSettings(settings.loadSettings(self.io, self.a));
+        return notify.turnEndBellBytes(mode, elapsed);
+    }
+
+    fn ringTurnEndBell(self: *const TuiCtx) void {
+        const bell = self.turnEndBellBytes();
+        if (bell.len > 0) writeOut(self.io, bell);
     }
 
     /// Commits a muted system notice under the shared 4-cell gutter (`  · `). Safe from the
@@ -2970,6 +2985,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             tctx.commitUserBlockLocked(joined.items);
             tctx.unlockUi();
             tctx.paintLive();
+            tctx.ringTurnEndBell();
             tctx.beginTurn(model_name, effort_name);
             tctx.startTurnInput(&turn_input);
             res = agent.submitParts(joined.items, &.{});
@@ -3049,6 +3065,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             },
         }
         tctx.endLive();
+        tctx.ringTurnEndBell();
         if (rewind_after) {
             rewindLastTurn(&ui);
             continue;
@@ -3468,6 +3485,39 @@ test "live tool tail reads output, hides the command header and paints dim" {
     tctx.clearTool();
     try testing.expect(tctx.tool_output_path == null);
     try testing.expect(tctx.tool_output_prefix == null);
+}
+
+test "turn end rings the bell for long turns unless notify is off" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-tui-notify-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    defer fsutil.removeTree(io, home);
+    fsutil.makePath(io, home);
+    const old_home = env.test_home_override;
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+
+    var tctx = TuiCtx.init(io, a);
+    defer {
+        tctx.live_active = false;
+        tctx.deinit();
+    }
+
+    // Default bell: only a turn lasting at least 30 seconds rings.
+    tctx.turn_t0 = core.now() - 29.0;
+    try testing.expectEqualStrings("", tctx.turnEndBellBytes());
+    tctx.turn_t0 = core.now() - 31.0;
+    try testing.expectEqualStrings("\x07", tctx.turnEndBellBytes());
+
+    // `off` silences it; `system` still rings in the terminal (the web workbench handles the OS notification).
+    try testing.expect((try settings.saveSetting(io, a, "notify", JS.str("off"))) == null);
+    try testing.expectEqualStrings("", tctx.turnEndBellBytes());
+    try testing.expect((try settings.saveSetting(io, a, "notify", JS.str("system"))) == null);
+    try testing.expectEqualStrings("\x07", tctx.turnEndBellBytes());
+    try testing.expect((try settings.saveSetting(io, a, "notify", JS.str("bell"))) == null);
+    try testing.expectEqualStrings("\x07", tctx.turnEndBellBytes());
 }
 
 test "resume picker details show id, age, calls and known cost" {

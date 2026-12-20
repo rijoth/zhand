@@ -213,6 +213,23 @@ test "web server auth matrix, static assets, sessions, workbench files, and path
     r = try httpRequest(a, io, .POST, try std.fmt.allocPrint(a, "{s}/api/workbench/terminal", .{base}), &post_headers, try std.fmt.allocPrint(a, "{{\"session\":\"{s}\",\"action\":\"close\",\"id\":\"{s}\"}}", .{ sid, term_id }));
     try std.testing.expectEqual(@as(u16, 200), r.status);
 
+    // Turn-end notification setting: bell/system/off validate, persist and clear; the default is unset (bell).
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/settings", .{base}), cookie);
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    try std.testing.expect(JS.get(JS.get(JS.parseMaybe(a, r.body).?, "values").?, "notify").? == .null);
+    for ([_][]const u8{ "bell", "system", "off" }) |mode| {
+        r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/settings", .{base}), cookie, base, try std.fmt.allocPrint(a, "{{\"key\":\"notify\",\"value\":\"{s}\"}}", .{mode}));
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/settings", .{base}), cookie);
+        try std.testing.expectEqualStrings(mode, JS.string(JS.get(JS.parseMaybe(a, r.body).?, "values").?, "notify").?);
+    }
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/settings", .{base}), cookie, base, "{\"key\":\"notify\",\"value\":\"loud\"}");
+    try std.testing.expectEqual(@as(u16, 400), r.status);
+    r = try postReq(a, io, try std.fmt.allocPrint(a, "{s}/api/settings", .{base}), cookie, base, "{\"key\":\"notify\",\"value\":null}");
+    try std.testing.expectEqual(@as(u16, 200), r.status);
+    r = try getReq(a, io, try std.fmt.allocPrint(a, "{s}/api/settings", .{base}), cookie);
+    try std.testing.expect(JS.get(JS.get(JS.parseMaybe(a, r.body).?, "values").?, "notify").? == .null);
+
     // Unknown session and unknown paths are 404, POST with malformed JSON is 400.
     r = try httpRequest(a, io, .GET, try std.fmt.allocPrint(a, "{s}/api/sessions/nope", .{base}), &.{.{ .name = "Cookie", .value = cookie }}, null);
     try std.testing.expectEqual(@as(u16, 404), r.status);

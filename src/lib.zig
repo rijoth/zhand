@@ -16,6 +16,7 @@ pub const process = @import("process.zig");
 pub const shellenv = @import("shellenv.zig");
 pub const hooks = @import("hooks.zig");
 pub const settings = @import("settings.zig");
+pub const notify = @import("notify.zig");
 pub const auth = @import("auth.zig");
 pub const skills = @import("skills.zig");
 pub const trace = @import("trace.zig");
@@ -72,6 +73,7 @@ test {
     _ = progress;
     _ = shellenv;
     _ = settings;
+    _ = notify;
     _ = auth;
     _ = skills;
     _ = trace;
