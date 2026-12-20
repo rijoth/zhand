@@ -142,10 +142,12 @@ Interfaces and tools:
   shells changing directory), plus a gradient context-usage bar with percentage and session cost),
   session/effort pickers plus a filterable model picker (case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (path/data-URL paste or `/attach`, provider-specific image parts), a filtered `/` command drop-down with
   Tab completion and an `@` file/folder completion drop-down (project scan, path ranking, folder drill-down, Tab/Enter insert),
-  snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/new` (also `/clear`) starts a fresh session in the current
-  folder and prints its unique ID, `/resume` opens a filterable keyboard picker (↑↓/Ctrl-P/Ctrl-N/Tab/Enter/Esc, type
+  snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/new` (also `/clear`) clears the screen and starts a fresh session
+  in the current folder and prints its unique ID, `/resume` opens a filterable keyboard picker (↑↓/Ctrl-P/Ctrl-N/Tab/Enter/Esc, type
   to narrow) of earlier sessions in this folder excluding the current one (title with ID, age, call count and known
-  cost detail), `/sessions` switches including the current session, `/branch`, in-session `/login`/`/logout`, gated `/race`
+  cost detail), `/resume <session_id>` (unique prefix works) switches directly without the picker, and switching or
+  resuming with `-c`/`--resume` clears/replays the trailing session history (bounded to the last 40 steps) on screen;
+  `/sessions` switches including the current session, `/branch`, in-session `/login`/`/logout`, gated `/race`
   picker/review with explicit apply, permissions/status/session/compact/quit commands, `!`/`!!` shell commands,
   `?` shortcut help, filterable Alt-P model picker, Ctrl-O expand/collapse thinking (falling back to full tool output), Ctrl-G `$EDITOR`, Ctrl-L redraw, Ctrl-Z suspend,
   Ctrl-C double-press quit/clear, Ctrl-D delete/quit, and a live turn composer: while a turn is running, raw-mode

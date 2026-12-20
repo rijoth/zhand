@@ -521,6 +521,13 @@ fn makeSession(io: Io, a: std.mem.Allocator, work: []const u8, title: []const u8
     return dir;
 }
 
+fn writeJournal(io: Io, a: std.mem.Allocator, dir: []const u8, journal: []const u8) !void {
+    const tk = @import("zhand");
+    const log_dir = try std.fs.path.join(a, &.{ dir, "log" });
+    tk.fsutil.makePath(io, log_dir);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" }), journal, null);
+}
+
 const RunOut = struct { rc: u8, stdout: []const u8, stderr: []const u8 };
 
 fn runCli(a: std.mem.Allocator, io: Io, home: []const u8, work: []const u8, args: []const []const u8) !RunOut {
@@ -2208,11 +2215,12 @@ test "interactive TUI /new and /resume switch project sessions with keyboard pic
     try ptyExpect(pty.master, &buf, a, "No earlier sessions in this folder", mark, 3000);
     try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
 
-    // /new creates a fresh session with a unique ID and prints it.
+    // /new creates a fresh session with a unique ID, clears the terminal and prints it.
     mark = buf.items.len;
     ptySend(pty.master, "/new\r");
     try ptyExpect(pty.master, &buf, a, "New session ", mark, 5000);
     try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[2J\x1b[3J\x1b[H") != null);
     try listSessionNames(a, io, home, &names);
     try std.testing.expectEqual(@as(usize, 2), names.items.len);
     var new_id: []const u8 = "";
@@ -2239,6 +2247,8 @@ test "interactive TUI /new and /resume switch project sessions with keyboard pic
     const s_first = try makeSession(io, a, work, "First session", 100, 1);
     const s_second = try makeSession(io, a, work, "Second session", 200, 704);
     _ = try makeSession(io, a, other, "Other project", 900, 3);
+    try writeJournal(io, a, s_first, "{\"kind\":\"user\",\"text\":\"first restored prompt\"}\n{\"kind\":\"assistant\",\"text\":\"first restored reply\"}\n");
+    try writeJournal(io, a, s_second, "{\"kind\":\"user\",\"text\":\"second restored prompt\"}\n{\"kind\":\"assistant\",\"text\":\"second restored reply\"}\n");
 
     // /resume lists only this folder's earlier sessions, newest first, with ID/age/calls details.
     mark = buf.items.len;
@@ -2256,6 +2266,9 @@ test "interactive TUI /new and /resume switch project sessions with keyboard pic
     try ptyExpect(pty.master, &buf, a, "Resumed ", mark, 5000);
     const resumed_first = try std.fmt.allocPrint(a, "Resumed {s}", .{std.fs.path.basename(s_first)});
     try ptyExpect(pty.master, &buf, a, resumed_first, mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "first restored prompt", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "first restored reply", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[2J\x1b[3J\x1b[H") != null);
     try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
     mark = buf.items.len;
     ptySend(pty.master, "/session\r");
@@ -2276,6 +2289,8 @@ test "interactive TUI /new and /resume switch project sessions with keyboard pic
     ptySend(pty.master, "\r");
     const resumed_second = try std.fmt.allocPrint(a, "Resumed {s}", .{std.fs.path.basename(s_second)});
     try ptyExpect(pty.master, &buf, a, resumed_second, mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "second restored prompt", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "second restored reply", mark, 3000);
     try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
 
     mark = buf.items.len;
@@ -2308,14 +2323,19 @@ test "interactive TUI --resume ID and -c open the selected project session" {
     const s_old = try makeSession(io, a, work, "Old session", 100, 1);
     const s_new = try makeSession(io, a, work, "New session", 200, 2);
     _ = try makeSession(io, a, other, "Other project", 900, 3);
+    try writeJournal(io, a, s_old, "{\"kind\":\"user\",\"text\":\"old restored prompt\"}\n{\"kind\":\"assistant\",\"text\":\"old restored reply\"}\n");
+    try writeJournal(io, a, s_new, "{\"kind\":\"user\",\"text\":\"new restored prompt\"}\n{\"kind\":\"assistant\",\"text\":\"new restored reply\"}\n");
 
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(a);
 
-    // --resume <session_id> opens that exact session even though another one is newer.
+    // --resume <session_id> opens that exact session even though another one is newer,
+    // and replays its history above the prompt.
     var pty = try spawnPtyTui(a, home, work, &.{ "--resume", std.fs.path.basename(s_old) });
     defer pty.cleanup();
     try ptyExpect(pty.master, &buf, a, "› ", 0, 5000);
+    try ptyExpect(pty.master, &buf, a, "old restored prompt", 0, 3000);
+    try ptyExpect(pty.master, &buf, a, "old restored reply", 0, 3000);
     var mark: usize = buf.items.len;
     ptySend(pty.master, "/session\r");
     try ptyExpect(pty.master, &buf, a, s_old, mark, 3000);
@@ -2327,10 +2347,13 @@ test "interactive TUI --resume ID and -c open the selected project session" {
     pty.reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code);
 
-    // -c opens the most recently active session in this folder (Other project is elsewhere).
+    // -c opens the most recently active session in this folder (Other project is elsewhere),
+    // replaying that session's history.
     var pty2 = try spawnPtyTui(a, home, work, &.{"-c"});
     defer pty2.cleanup();
     try ptyExpect(pty2.master, &buf, a, "› ", mark, 5000);
+    try ptyExpect(pty2.master, &buf, a, "new restored prompt", mark, 3000);
+    try ptyExpect(pty2.master, &buf, a, "new restored reply", mark, 3000);
     mark = buf.items.len;
     ptySend(pty2.master, "/session\r");
     try ptyExpect(pty2.master, &buf, a, s_new, mark, 3000);
@@ -2341,6 +2364,64 @@ test "interactive TUI --resume ID and -c open the selected project session" {
     const code2 = try ptyWaitExit(pty2.pid, pty2.master, &buf, a, 5000);
     pty2.reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code2);
+}
+
+test "interactive TUI /resume ID restores history immediately and reports unknown IDs" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-resid-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = null;
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-resid-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    const s_first = try makeSession(io, a, work, "Alpha session", 100, 1);
+    _ = try makeSession(io, a, work, "Beta session", 200, 2);
+    try writeJournal(io, a, s_first, "{\"kind\":\"user\",\"text\":\"direct-resume-question\"}\n{\"kind\":\"assistant\",\"text\":\"direct-resume-answer\"}\n");
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    try ptyExpect(pty.master, &buf, a, "› ", 0, 5000);
+
+    // /resume <session_id> switches directly (no picker), clears the screen and replays history.
+    var mark = buf.items.len;
+    const cmd = try std.fmt.allocPrint(a, "/resume {s}\r", .{std.fs.path.basename(s_first)});
+    ptySend(pty.master, cmd);
+    const resumed = try std.fmt.allocPrint(a, "Resumed {s}", .{std.fs.path.basename(s_first)});
+    try ptyExpect(pty.master, &buf, a, resumed, mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "direct-resume-question", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "direct-resume-answer", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[2J\x1b[3J\x1b[H") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "Resume a session") == null);
+
+    // Unknown or ambiguous IDs report an error and keep the composer ready.
+    mark = buf.items.len;
+    ptySend(pty.master, "/resume no-such-session-id\r");
+    try ptyExpect(pty.master, &buf, a, "No single session matches", mark, 3000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+
+    // /new clears the screen and starts an empty session without replaying old history.
+    mark = buf.items.len;
+    ptySend(pty.master, "/new\r");
+    try ptyExpect(pty.master, &buf, a, "New session ", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "\x1b[2J\x1b[3J\x1b[H") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "direct-resume-question") == null);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
 }
 
 test "headless -c and --resume continue the selected session and invalid IDs fail" {

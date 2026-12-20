@@ -24,6 +24,7 @@ const commands = @import("commands.zig");
 const tui_input = @import("tui_input.zig");
 const tui_render = @import("tui_render.zig");
 const gitutil = @import("gitutil.zig");
+const export_mod = @import("export.zig");
 
 const MAX_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_FILE_BYTES: f64 = 20_000_000.0;
@@ -434,6 +435,34 @@ const TuiCtx = struct {
             self.a.free(prefix);
             self.tool_output_prefix = null;
         }
+    }
+
+    /// Clears the terminal (including scrollback) and resets transcript state so switching
+    /// sessions via `/new` or `/resume` starts from a clean screen before replaying history.
+    fn resetForSessionSwitch(self: *TuiCtx) void {
+        if (tui_input.isTty()) writeOut(self.io, "\x1b[2J\x1b[3J\x1b[H");
+        self.screen = .{};
+        self.live_active = false;
+        self.discardDrafts();
+        self.clearLastReasoning();
+        self.reasoning_expanded = false;
+        self.clearTool();
+        self.freeCommits();
+        if (self.last_output_head) |h| {
+            self.a.free(h);
+            self.last_output_head = null;
+        }
+        if (self.last_output_body) |b| {
+            self.a.free(b);
+            self.last_output_body = null;
+        }
+        self.in_reply = false;
+        self.printed = false;
+        self.streamed_any = false;
+        self.saw_text = false;
+        self.phase = .thinking;
+        self.stream_chars = 0;
+        self.summary_shown = 0;
     }
 
     fn freeCommits(self: *TuiCtx) void {
@@ -1465,9 +1494,8 @@ const UiCtx = struct {
         self.fresh.* = isFreshAgent(self.agent);
         self.attachments.clearRetainingCapacity();
         self.prefill.* = null;
-        self.tctx.reasoning_expanded = false;
-        self.tctx.clearLastReasoning();
-        self.tctx.clearTool();
+        self.tctx.resetForSessionSwitch();
+        replayHistory(self.tctx, new_dir);
         return true;
     }
 };
@@ -1822,6 +1850,134 @@ fn sessionItem(a: Allocator, si: session.SessionInfo, current_path: []const u8, 
     out_paths.append(a, si.path) catch return;
 }
 
+const REPLAY_STEPS: usize = 40;
+
+fn replayTurnStart(e: export_mod.Entry) bool {
+    return switch (e) {
+        .user => |u| !u.queued,
+        else => false,
+    };
+}
+
+/// Prints a dim notice line directly above the prompt while replaying history.
+fn replayNotice(tctx: *TuiCtx, text: []const u8) void {
+    const ca = std.heap.c_allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(ca);
+    tui_render.appendGutter(ca, &buf, .notice, tctx.theme) catch return;
+    tui_render.appendStyled(ca, &buf, text, .{ .fg = .{ .role = .dim } }, tctx.theme) catch return;
+    tctx.emitCommitLine(true, "", buf.items);
+    tctx.printed = true;
+}
+
+fn replayToolEntry(tctx: *TuiCtx, e: export_mod.ToolEntry) void {
+    const io = tctx.io;
+    const a = tctx.a;
+    const cols = @max(40, tctx.cols);
+    var label: []const u8 = e.kind;
+    if (std.mem.eql(u8, e.kind, "bash")) {
+        label = JS.string(e.args, "command") orelse JS.string(e.args, "_truncated") orelse e.kind;
+    } else if (JS.string(e.args, "description")) |d| {
+        if (d.len > 0) label = d;
+    } else if (JS.string(e.args, "path")) |p| {
+        if (p.len > 0) label = p;
+    }
+    const safe = tui_render.oneLine(a, label, cols -| 5) catch null;
+    defer if (safe) |s| a.free(s);
+    var head: std.ArrayList(u8) = .empty;
+    defer head.deinit(a);
+    tui_render.appendGutter(a, &head, .tool, tctx.theme) catch {};
+    tctx.emitCommitLine(true, head.items, safe orelse e.kind);
+    tctx.printed = true;
+    const result = e.result orelse return;
+    var body_text: []const u8 = "";
+    if (std.mem.eql(u8, e.kind, "bash")) {
+        body_text = export_mod.bashOutput(io, a, &e);
+    } else if (JS.string(result, "output")) |o| {
+        body_text = o;
+    } else if (JS.string(result, "error")) |er| {
+        body_text = er;
+    } else if (result == .string) {
+        body_text = result.string;
+    }
+    if (body_text.len == 0) return;
+    const preview = tui_render.foldToolPreview(a, body_text, cols -| 5) catch null;
+    defer if (preview) |p| a.free(p);
+    if (preview) |p| {
+        var body: std.ArrayList(u8) = .empty;
+        defer body.deinit(a);
+        body.appendSlice(a, tui_render.GUTTER_INDENT) catch {};
+        tui_render.appendStyled(a, &body, p, .{ .fg = .{ .role = .dim } }, tctx.theme) catch {};
+        tctx.emitCommitLine(true, "", body.items);
+    }
+}
+
+fn replayEntry(tctx: *TuiCtx, e: export_mod.Entry) void {
+    const a = tctx.a;
+    switch (e) {
+        .user => |u| {
+            tctx.commitUserBlockLocked(u.text);
+            if (u.images > 0) {
+                const line = std.fmt.allocPrint(a, "{d} image{s}", .{ u.images, if (u.images == 1) "" else "s" }) catch return;
+                defer a.free(line);
+                replayNotice(tctx, line);
+            }
+        },
+        .assistant => |text| {
+            tctx.in_reply = false;
+            tctx.writeAssistantDelta(text);
+            tctx.closeAssistantLine();
+        },
+        .finish => |f| {
+            if (std.mem.trim(u8, f.summary, " \t\r\n").len > 0) {
+                tctx.in_reply = false;
+                tctx.writeAssistantDelta(f.summary);
+                tctx.closeAssistantLine();
+            }
+        },
+        .tool => |t| replayToolEntry(tctx, t),
+        .edit => |d| {
+            const who = if (JS.truthy(JS.get(d, "you") orelse .null)) "You edited the context" else "The model edited its context";
+            const note = export_mod.editNote(a, d) catch "";
+            const line = std.fmt.allocPrint(a, "{s} · {s}", .{ who, note }) catch return;
+            defer a.free(line);
+            replayNotice(tctx, line);
+        },
+        .compaction => |d| {
+            const note = export_mod.compactionNote(a, d) catch return;
+            replayNotice(tctx, note);
+        },
+        .interrupt => replayNotice(tctx, "Interrupted"),
+        .shared, .refusal => {},
+    }
+}
+
+/// Replays the trailing conversation from the session journal onto the screen. Mirrors Orig's
+/// `start_screen`: at most `REPLAY_STEPS` entries, starting at an unqueued user turn and printing
+/// a dim notice when earlier steps were omitted.
+fn replayHistory(tctx: *TuiCtx, dir: []const u8) void {
+    var arena_state = std.heap.ArenaAllocator.init(tctx.a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    tctx.cols = @max(40, tui_input.terminalWidth());
+    const all = export_mod.timeline(tctx.io, ar, dir);
+    var entries: std.ArrayList(export_mod.Entry) = .empty;
+    defer entries.deinit(ar);
+    for (all) |e| switch (e) {
+        .shared, .refusal => {},
+        else => entries.append(ar, e) catch {},
+    };
+    if (entries.items.len == 0) return;
+    var start = entries.items.len -| REPLAY_STEPS;
+    while (start < entries.items.len and start > 0 and !replayTurnStart(entries.items[start])) start += 1;
+    if (start > 0) {
+        const note = std.fmt.allocPrint(ar, "… {d} earlier steps (/export saves the whole session)", .{start}) catch "";
+        if (note.len > 0) replayNotice(tctx, note);
+    }
+    tctx.in_reply = false;
+    for (entries.items[start..]) |e| replayEntry(tctx, e);
+}
+
 fn newSession(ui: *UiCtx) void {
     const io = ui.io;
     const a = ui.a;
@@ -1844,9 +2000,31 @@ fn newSession(ui: *UiCtx) void {
     }
 }
 
-fn resumeSession(ui: *UiCtx) void {
+fn resumeSession(ui: *UiCtx, target_arg: ?[]const u8) void {
     const io = ui.io;
     const a = ui.a;
+    if (target_arg) |raw| {
+        const id = std.mem.trim(u8, raw, " \t\r\n");
+        if (id.len == 0) {
+            writeOut(io, "usage: /resume [SESSION_ID]\n");
+            return;
+        }
+        const found = session.find(io, a, id) catch null;
+        const target = found orelse {
+            const msg = std.fmt.allocPrint(a, "No single session matches '{s}'.\n", .{id}) catch return;
+            writeSanitized(io, a, false, msg, 2048);
+            return;
+        };
+        if (std.mem.eql(u8, target, ui.session_dir)) {
+            const msg = std.fmt.allocPrint(a, "session: {s} (already active)\n", .{std.fs.path.basename(target)}) catch return;
+            writeOut(io, msg);
+            return;
+        }
+        if (!ui.reopen(target)) return;
+        const msg = std.fmt.allocPrint(a, "Resumed {s}\n", .{std.fs.path.basename(target)}) catch return;
+        writeOut(io, msg);
+        return;
+    }
     var items: std.ArrayList(tui_input.PickerItem) = .empty;
     defer items.deinit(a);
     var paths: std.ArrayList([]const u8) = .empty;
@@ -2332,7 +2510,11 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
         return .handled;
     }
     if (std.mem.eql(u8, trimmed, "/resume")) {
-        resumeSession(ui);
+        resumeSession(ui, null);
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/resume ")) {
+        resumeSession(ui, trimmed["/resume ".len..]);
         return .handled;
     }
     if (std.mem.eql(u8, trimmed, "/session")) {
@@ -2653,6 +2835,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
     }
     configureAgent(&agent, &tctx);
     printStartupHeader(io, a, &agent, cwd, tctx.theme);
+    replayHistory(&tctx, session_dir);
 
     var history = tui_input.History.init(a);
     defer history.deinit();

@@ -29,7 +29,7 @@ pub const COMMANDS = [_]Command{
     .{ .name = "/effort", .description = "reasoning effort: low, medium, high, xhigh or max", .takes_arg = true },
     .{ .name = "/permissions", .description = "effective permission policy and confinement" },
     .{ .name = "/new", .description = "start a new session in this directory (also /clear)" },
-    .{ .name = "/resume", .description = "switch to an earlier session in this directory" },
+    .{ .name = "/resume", .description = "switch to an earlier session in this directory (/resume ID for one)", .takes_arg = true },
     .{ .name = "/session", .description = "show this session's directory" },
     .{ .name = "/sessions", .description = "switch to another session in this folder" },
     .{ .name = "/compact", .description = "compact the context now" },
