@@ -28,7 +28,7 @@
   `allowed-tools`); with the opt-in `skill_tools` gate the agent exposes `invoke_skill`, renders the body with
   single-pass argument substitution, and intersects the skill's policy layer into the tool gate and parallel-read
   eligibility for the rest of that turn. Skill metadata can only restrict; malformed metadata fails closed.
-- **Phase 8-10 extensions (opt-in)**: `features.zig` gates (including `parallel_read`); `scheduler.zig` bounded task/allocator helpers; `tools.zig` typed built-ins/MCP registry;
+- **Phase 8-10 extensions (opt-in)**: `features.zig` gates (including `parallel_read`); `scheduler.zig` bounded task/allocator helpers; `tools.zig` typed built-ins/MCP registry; `network.zig` opt-in typed network tools (`webfetch`/`websearch`) with SSRF/address policy, pinned timed HTTP/TLS client, bounded decoding and search-provider clients;
   `sandbox.zig` Linux Landlock/seccomp wrapper; `gitutil.zig` hardened Git; `agents.zig` bounded logical agent manager,
   hierarchical budgets, mailboxes, managed worktree/copy bindings and leases, persisted definitions, explicit resume
   policy, orphan process/worktree cleanup audit, evidence-preserving GC; `race.zig` Git-worktree or bounded copy-fallback

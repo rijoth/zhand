@@ -15,7 +15,7 @@ const config_mod = @import("config.zig");
 const auth = @import("auth.zig");
 
 pub const DEFAULT_MODEL = "gpt-6.1-sol";
-const USER_SETTINGS = [_][]const u8{ "model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra", "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates", "next_question", "context_window", "max_output_tokens", "model_options", "extended_tools", "mcp_tools", "network_tools", "sandbox_profile", "approval_timeout_s", "image_max_bytes" };
+const USER_SETTINGS = [_][]const u8{ "model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra", "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries", "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates", "next_question", "context_window", "max_output_tokens", "model_options", "extended_tools", "mcp_tools", "network_tools", "network_timeout_s", "network_max_bytes", "websearch_provider", "websearch_endpoint", "websearch_api_key_env", "websearch_max_results", "sandbox_profile", "approval_timeout_s", "image_max_bytes" };
 pub const PROVIDER_SETTINGS = [_][]const u8{ "model", "api_base", "auth", "api_key_env", "request_extra", "context_window", "max_output_tokens", "model_options" };
 pub const CONNECTION_SETTINGS = [_][]const u8{ "provider", "gateway", "reasoning_effort", "model", "api_base", "auth", "api_key_env", "request_extra", "context_window", "max_output_tokens", "model_options" };
 const CONTEXT_WINDOWS = [_]struct { []const u8, i64 }{

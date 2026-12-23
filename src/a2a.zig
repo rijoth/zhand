@@ -81,7 +81,7 @@ pub fn agentCard(a: Allocator, base_url: []const u8) !J {
     try JS.putStr(a, &o, "description", "Local zhand coding agent exposed through the experimental A2A adapter.");
     try JS.putStr(a, &o, "url", try std.fmt.allocPrint(a, "{s}/a2a", .{base_url}));
     try JS.putStr(a, &o, "protocolVersion", A2A_PROTOCOL_VERSION);
-    try JS.putStr(a, &o, "version", "0.2.1");
+    try JS.putStr(a, &o, "version", "0.2.2");
     var provider = JS.obj();
     try JS.putStr(a, &provider, "organization", "zhand");
     try JS.putStr(a, &provider, "url", base_url);

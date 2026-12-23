@@ -2697,3 +2697,206 @@ test "skill permissions cannot loosen global denies and can require approval" {
         try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "Step 1") != null);
     }
 }
+
+const RawJsonServer = struct {
+    io: Io,
+    a: std.mem.Allocator,
+    srv: Io.net.Server,
+    response: []const u8,
+    requests: std.ArrayList([]const u8) = .empty,
+
+    fn run(self: *RawJsonServer) void {
+        const stream = self.srv.accept(self.io) catch return;
+        defer stream.close(self.io);
+        var rbuf: [4096]u8 = undefined;
+        var r = stream.reader(self.io, &rbuf);
+        var raw: std.ArrayList(u8) = .empty;
+        var head: [16384]u8 = undefined;
+        var n: usize = 0;
+        while (n < head.len) {
+            const b = r.interface.takeByte() catch break;
+            head[n] = b;
+            n += 1;
+            raw.append(self.a, b) catch {};
+            if (n >= 4 and std.mem.eql(u8, head[n - 4 .. n], "\r\n\r\n")) break;
+        }
+        var content_length: usize = 0;
+        var lines = std.mem.splitSequence(u8, head[0..n], "\r\n");
+        while (lines.next()) |line| {
+            if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10) catch 0;
+            }
+        }
+        var left = content_length;
+        var tmp: [4096]u8 = undefined;
+        while (left > 0) {
+            const want = @min(left, tmp.len);
+            const got = r.interface.readSliceShort(tmp[0..want]) catch break;
+            if (got == 0) break;
+            raw.appendSlice(self.a, tmp[0..got]) catch break;
+            left -= got;
+        }
+        self.requests.append(self.a, raw.toOwnedSlice(self.a) catch &.{}) catch {};
+        var wbuf: [4096]u8 = undefined;
+        var w = stream.writer(self.io, &wbuf);
+        w.interface.writeAll(self.response) catch {};
+        w.interface.flush() catch {};
+    }
+};
+
+fn jsonHttpResponse(a: std.mem.Allocator, body: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+}
+
+fn dirTreeContains(a: std.mem.Allocator, io: Io, dir_path: []const u8, needle: []const u8) bool {
+    var dir = Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return false;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        const full = std.fs.path.join(a, &.{ dir_path, entry.name }) catch continue;
+        switch (entry.kind) {
+            .directory => if (dirTreeContains(a, io, full, needle)) return true,
+            else => {
+                const raw = tk.fsutil.readFileNoLimit(io, a, full) orelse continue;
+                if (std.mem.indexOf(u8, raw, needle) != null) return true;
+            },
+        }
+    }
+    return false;
+}
+
+test "network tools stay gated off by default and expose opt-in schemas when enabled" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-net-off-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-net-off-work-{s}", .{rnd});
+    const old_home = tk.env.test_home_override;
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = old_home;
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    const resps = [_][]const u8{
+        try callSse(a, "webfetch", "{\"url\":\"http://127.0.0.1:9/\"}", "call_off"),
+        try replySse(a, "off done"),
+    };
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &resps, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
+    var cfg = JS.obj();
+    try JS.putStr(a, &cfg, "model", "fake-model");
+    try JS.putStr(a, &cfg, "api_base", api_base);
+    _ = try tk.fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg);
+    const env_extra = [_]EnvPair{
+        .{ .name = "OPENAI_API_KEY", .value = "test-key" },
+        .{ .name = "ZHAND_NETWORK_TOOLS", .value = "0" },
+    };
+    const out = try runCli(a, io, home, work, &env_extra, &.{ "-p", "check gating", "--model", "fake-model", "--api-base", api_base });
+    try group.await(io);
+    try std.testing.expectEqual(@as(i32, 0), out.rc);
+    try std.testing.expectEqualStrings("off done\n", out.stdout);
+    try std.testing.expectEqual(@as(usize, 2), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "\"webfetch\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "\"websearch\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "unknown tool webfetch") != null);
+}
+
+test "network_tools enables webfetch policy and websearch end-to-end without leaking the key" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-net-on-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-net-on-work-{s}", .{rnd});
+    const old_home = tk.env.test_home_override;
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = old_home;
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    const secret = "super-secret-search-token-123";
+    var model_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var model_srv = try model_addr.listen(io, .{});
+    defer model_srv.deinit(io);
+    const model_port = model_srv.socket.address.getPort();
+    const model_resps = [_][]const u8{
+        try callSse(a, "webfetch", "{\"url\":\"http://127.0.0.1:9/secret\"}", "call_fetch"),
+        try callSse(a, "websearch", "{\"query\":\"zig lang\",\"max_results\":2}", "call_search"),
+        try replySse(a, "network done"),
+    };
+    var model_ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &model_resps, .requests = .empty, .srv = model_srv };
+    defer {
+        for (model_ctx.requests.items) |r| std.testing.allocator.free(r);
+        model_ctx.requests.deinit(std.testing.allocator);
+    }
+
+    var search_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var search_srv = try search_addr.listen(io, .{});
+    const search_port = search_srv.socket.address.getPort();
+    const search_body = "{\"web\":{\"results\":[{\"title\":\"Zig Language\",\"url\":\"https://ziglang.org\",\"description\":\"systems language\"},{\"title\":\"Docs\",\"url\":\"https://ziglang.org/documentation\",\"description\":\"documentation\"}]}}";
+    var search_ctx = RawJsonServer{ .io = io, .a = a, .srv = search_srv, .response = try jsonHttpResponse(a, search_body) };
+
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&model_ctx});
+    try group.concurrent(io, RawJsonServer.run, .{&search_ctx});
+
+    const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{model_port});
+    var cfg = JS.obj();
+    try JS.putStr(a, &cfg, "model", "fake-model");
+    try JS.putStr(a, &cfg, "api_base", api_base);
+    try JS.putBool(a, &cfg, "network_tools", true);
+    try JS.putStr(a, &cfg, "websearch_provider", "brave");
+    try JS.putStr(a, &cfg, "websearch_endpoint", try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/search", .{search_port}));
+    try JS.putStr(a, &cfg, "websearch_api_key_env", "ZHAND_TEST_SEARCH_KEY");
+    try JS.putInt(a, &cfg, "websearch_max_results", 2);
+    _ = try tk.fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg);
+
+    const env_extra = [_]EnvPair{
+        .{ .name = "OPENAI_API_KEY", .value = "test-key" },
+        .{ .name = "ZHAND_NETWORK_TOOLS", .value = "1" },
+        .{ .name = "ZHAND_TEST_SEARCH_KEY", .value = secret },
+    };
+    const out = try runCli(a, io, home, work, &env_extra, &.{ "-p", "use network tools", "--model", "fake-model", "--api-base", api_base });
+    group.await(io) catch {};
+    try std.testing.expectEqual(@as(i32, 0), out.rc);
+    try std.testing.expectEqualStrings("network done\n", out.stdout);
+    try std.testing.expect(std.mem.indexOf(u8, out.stdout, secret) == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.stderr, secret) == null);
+
+    try std.testing.expectEqual(@as(usize, 3), model_ctx.requests.items.len);
+    const first_req = model_ctx.requests.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, first_req, "\"webfetch\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_req, "\"websearch\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_req, "Fetch one public HTTP(S) URL") != null);
+    const final_req = model_ctx.requests.items[2];
+    try std.testing.expect(std.mem.indexOf(u8, final_req, "non-public") != null);
+    try std.testing.expect(std.mem.indexOf(u8, final_req, "Zig Language") != null);
+    try std.testing.expect(std.mem.indexOf(u8, final_req, "UNTRUSTED WEB CONTENT") != null);
+
+    try std.testing.expectEqual(@as(usize, 1), search_ctx.requests.items.len);
+    const sreq = search_ctx.requests.items[0];
+    try std.testing.expect(std.mem.startsWith(u8, sreq, "GET /search?q=zig%20lang&count=2 HTTP/1.1\r\n"));
+    try std.testing.expect(std.mem.indexOf(u8, sreq, "X-Subscription-Token: super-secret-search-token-123\r\n") != null);
+
+    const sessions_dir = try tk.session.sessionsDir(a);
+    try std.testing.expect(dirTreeContains(a, io, sessions_dir, "Zig Language"));
+    try std.testing.expect(dirTreeContains(a, io, sessions_dir, "non-public"));
+    try std.testing.expect(!dirTreeContains(a, io, home, secret));
+}

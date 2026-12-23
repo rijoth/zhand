@@ -645,7 +645,7 @@ const HttpTransport = struct {
         defer headers_buf.deinit(self.a);
         headers_buf.append(self.a, .{ .name = "Content-Type", .value = "application/json" }) catch {};
         headers_buf.append(self.a, .{ .name = "Accept", .value = "application/json, text/event-stream" }) catch {};
-        headers_buf.append(self.a, .{ .name = "User-Agent", .value = "zhand/0.2.1" }) catch {};
+        headers_buf.append(self.a, .{ .name = "User-Agent", .value = "zhand/0.2.2" }) catch {};
         for (self.headers) |h| headers_buf.append(self.a, .{ .name = h.name, .value = h.value }) catch {};
         if (self.session) |s| headers_buf.append(self.a, .{ .name = "Mcp-Session-Id", .value = s }) catch {};
         if (self.version) |v| headers_buf.append(self.a, .{ .name = "MCP-Protocol-Version", .value = v }) catch {};
@@ -768,7 +768,7 @@ pub const Client = struct {
         JS.put(self.a, &params, "capabilities", JS.obj()) catch {};
         var ci = JS.obj();
         JS.putStr(self.a, &ci, "name", "zhand") catch {};
-        JS.putStr(self.a, &ci, "version", "0.2.1") catch {};
+        JS.putStr(self.a, &ci, "version", "0.2.2") catch {};
         JS.put(self.a, &params, "clientInfo", ci) catch {};
         const hello = switch (self.request("initialize", params)) {
             .ok => |v| v,

@@ -399,6 +399,24 @@ pub fn schemas(a: Allocator, user: []const u8, extended: bool, mcp_tools: []cons
     return specs;
 }
 
+/// Tool specs for the opt-in typed network tools (`network_tools` gate).
+pub fn networkSchemas(a: Allocator) !std.ArrayList(J) {
+    var specs: std.ArrayList(J) = .empty;
+    {
+        var props = JS.obj();
+        try prop(a, &props, "url", "string", "Public http:// or https:// URL to fetch.");
+        try prop(a, &props, "max_chars", "integer", "Optional output character cap (bounded by network_max_bytes).");
+        try specs.append(a, try specObject(a, "webfetch", "Fetch one public HTTP(S) URL as bounded plain text. Rejects localhost, private, link-local, and metadata addresses; revalidates every redirect; returns bounded content marked as untrusted external data.", try objSchema(a, props, &.{"url"})));
+    }
+    {
+        var props = JS.obj();
+        try prop(a, &props, "query", "string", "Search query text.");
+        try prop(a, &props, "max_results", "integer", "Maximum results to return (1-10; defaults to websearch_max_results).");
+        try specs.append(a, try specObject(a, "websearch", "Search the web through the configured provider and endpoint; credentials come from the auth store or environment. Returns bounded, untrusted result snippets.", try objSchema(a, props, &.{"query"})));
+    }
+    return specs;
+}
+
 fn providersTake(s: []const u8, n: usize) []const u8 {
     return compaction.utf8Take(s, n);
 }
@@ -1354,4 +1372,19 @@ test "disabled MCP server call returns a typed server error" {
     const res = execute(ctx, "mcp__off__echo", JS.obj());
     try std.testing.expect(res.is_error);
     try std.testing.expect(std.mem.indexOf(u8, res.text, "is disabled") != null);
+}
+
+test "network tool schemas are exposed only through the network schema builder" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var specs = try networkSchemas(a);
+    defer specs.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), specs.items.len);
+    try std.testing.expectEqualStrings("webfetch", JS.string(specs.items[0], "name").?);
+    try std.testing.expectEqualStrings("websearch", JS.string(specs.items[1], "name").?);
+    try std.testing.expect(std.mem.indexOf(u8, JS.string(specs.items[0], "description").?, "untrusted") != null);
+    try std.testing.expect(std.mem.indexOf(u8, JS.string(specs.items[1], "description").?, "auth store") != null);
+    const req0 = JS.get(JS.get(specs.items[0], "parameters").?, "required").?;
+    try std.testing.expectEqualStrings("url", JS.strOf(req0.array.items[0]).?);
 }

@@ -150,6 +150,12 @@ pub fn defaultConfig(a: Allocator) !J {
     try JS.putStr(a, &doc, "shell_environment_policy", "Subprocess env filter: inherit (all|core|none), ignore_default_excludes, exclude, include_only, set");
     try JS.putStr(a, &doc, "permissions", "Trusted permission policy (global settings and/or session config): {default: allow|ask|deny, tools: {name: allow|ask|deny}, mcp: {server: allow|ask|deny|{default,tools:{tool:...}}}, agents: {name:{...}}}; layers intersect, deny > ask > allow");
     try JS.putStr(a, &doc, "approval_timeout_s", "Seconds a pending ask approval stays valid before timing out (0.05-600, default 60)");
+    try JS.putStr(a, &doc, "network_timeout_s", "Seconds allowed for one typed network tool request/response (0.05-120, default 20)");
+    try JS.putStr(a, &doc, "network_max_bytes", "Maximum decoded bytes returned by webfetch/websearch (1024-4194304, default 1000000)");
+    try JS.putStr(a, &doc, "websearch_provider", "Search provider for the opt-in websearch tool: brave | tavily | serper | searxng (default brave)");
+    try JS.putStr(a, &doc, "websearch_endpoint", "Optional override URL for the search provider endpoint (required for searxng; trusted config, redirects refused)");
+    try JS.putStr(a, &doc, "websearch_api_key_env", "Optional env/auth-store key name overriding the provider default API key lookup for websearch");
+    try JS.putStr(a, &doc, "websearch_max_results", "Default number of websearch results (1-10, default 5)");
     try JS.putStr(a, &doc, "send_reasoning", "openai-chat: auto | true | false: send earlier reasoning back where the model expects it");
     try JS.putStr(a, &doc, "request_extra", "openai-chat: extra request fields for the service, e.g. {\"reasoning\": {\"effort\": \"high\"}}");
     try JS.putStr(a, &doc, "retry_budget_s", "optional cap on accumulated retry waits per model call, excluding request time; null = use retry counts and keep waiting for a lost network");

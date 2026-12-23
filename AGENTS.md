@@ -35,7 +35,7 @@ The build does not wire `--test-filter` args into the test steps; to focus, temp
 - `src/cli.zig`, `commands.zig`, `tui.zig`, `runargs.zig`, `cliargs.zig`, `suggestions.zig` — CLI parsing/dispatch, subcommands (sessions/trace/stats/skills/mcp), inline TUI.
 - `src/mcp.zig`, `trace.zig`, `export.zig`, `markdown.zig`, `stats.zig`, `skills.zig`, `hooks.zig`, `shellenv.zig`, `process.zig`, `sandbox.zig`, `gitutil.zig` — supporting subsystems.
 - `src/web.zig`, `workbench.zig`, `terminals.zig`, `snapshots.zig`, `web_assets.zig`, `src/web/*` — local browser workbench server, PTY, Git snapshots, embedded assets.
-- `src/features.zig`, `tools.zig`, `agents.zig`, `race.zig`, `workflow.zig`, `sdk.zig`, `a2a.zig`, `adapters.zig`, `cmd_ext.zig`, `c_api.zig` — opt-in Phase 8-10 extensions and C ABI.
+- `src/features.zig`, `tools.zig`, `network.zig`, `agents.zig`, `race.zig`, `workflow.zig`, `sdk.zig`, `a2a.zig`, `adapters.zig`, `cmd_ext.zig`, `c_api.zig` — opt-in Phase 8-10 extensions and C ABI (including typed `webfetch`/`websearch`).
 - `src/tests.zig` — unit/property tests; `tests/*.zig` — integration/conformance/web/extensions suites (import `zhand`, use `build_options.exe_path`).
 - `docs/ARCHITECTURE.md`, `docs/PARITY.md` — layering/lifetime notes and the capability/limitation matrix; `DESIGN_DOC.MD` and `IMPLEMENTATION_PLAN.MD` are the specs.
 

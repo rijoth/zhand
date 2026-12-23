@@ -47,6 +47,7 @@ pub const web_journal = @import("web_journal.zig");
 pub const cliargs = @import("cliargs.zig");
 pub const features = @import("features.zig");
 pub const tools = @import("tools.zig");
+pub const network = @import("network.zig");
 pub const sandbox = @import("sandbox.zig");
 pub const permissions = @import("permissions.zig");
 pub const gitutil = @import("gitutil.zig");
@@ -58,7 +59,7 @@ pub const a2a = @import("a2a.zig");
 pub const adapters = @import("adapters.zig");
 pub const cmd_ext = @import("cmd_ext.zig");
 
-pub const VERSION = "0.2.1";
+pub const VERSION = "0.2.2";
 
 test {
     _ = @import("tests.zig");
@@ -91,6 +92,7 @@ test {
     _ = tui_render;
     _ = features;
     _ = tools;
+    _ = network;
     _ = mcp;
     _ = sandbox;
     _ = permissions;

@@ -23,6 +23,7 @@ const fsutil = @import("fsutil.zig");
 const process = @import("process.zig");
 const session = @import("session.zig");
 const tools_mod = @import("tools.zig");
+const network_mod = @import("network.zig");
 const mcp_mod = @import("mcp.zig");
 const features = @import("features.zig");
 const settings_mod = @import("settings.zig");
@@ -31,7 +32,7 @@ const permissions = @import("permissions.zig");
 const scheduler = @import("scheduler.zig");
 const skills_mod = @import("skills.zig");
 
-pub const VERSION = "0.2.1";
+pub const VERSION = "0.2.2";
 const RETRY_DELAY_S: f64 = 0.2;
 const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 const LOCAL_REFUSED_TRIES: u32 = 3;
@@ -338,15 +339,21 @@ pub const Agent = struct {
     pub fn tools(self: *Agent) !J {
         const ext = features.enabledConfig(self.cfg, .extended_tools);
         const mcp_on = self.mcpEnabled();
+        const net_on = features.enabledConfig(self.cfg, .network_tools);
         const allowlist = self.allowlistConfigured();
         const can_spawn = self.delegate_fn != null and self.cfg.flag("allow_spawn_agent", false);
         const skill_on = self.skillToolsEnabled();
-        if (!ext and !mcp_on and !allowlist and !can_spawn and !skill_on) return transcript.toolSpecs(self.a, self.user);
+        if (!ext and !mcp_on and !net_on and !allowlist and !can_spawn and !skill_on) return transcript.toolSpecs(self.a, self.user);
         var specs = try transcript.toolSpecs(self.a, self.user);
         const root = self.cfg.textOr(self.a, "workdir", "/tmp") catch "/tmp";
         const mcp_list = self.refreshMcpTools();
         const extra = try tools_mod.schemas(self.a, self.user, ext, mcp_list, root);
         for (extra.array.items) |spec| try specs.array.append(spec);
+        if (net_on) {
+            var net_specs = try tools_mod.networkSchemas(self.a);
+            defer net_specs.deinit(self.a);
+            for (net_specs.items) |spec| try specs.array.append(spec);
+        }
         if (skill_on) {
             var sp = JS.obj();
             try JS.putStr(self.a, &sp, "type", "function");
@@ -2400,6 +2407,14 @@ pub const Agent = struct {
                         result_opt = std.fmt.allocPrint(self.a, "child agent finished: {s}", .{summary}) catch summary;
                     } else {
                         result_opt = "spawn_agent: delegation was refused or the child failed";
+                    }
+                } else if (result_opt == null and features.enabledConfig(self.cfg, .network_tools) and network_mod.isTool(name)) {
+                    if (network_mod.validateArgs(self.a, name, args) catch null) |vmsg| {
+                        result_opt = vmsg;
+                    } else {
+                        const settings_j = settings_mod.loadSettings(self.io, self.a);
+                        const nres = network_mod.executeTool(self.io, self.a, name, args, self.cfg.v, settings_j);
+                        result_opt = nres.text;
                     }
                 } else if (result_opt == null) {
                     if ((tools_mod.isBuiltin(name) and features.enabledConfig(self.cfg, .extended_tools)) or (tools_mod.isMcpName(name) and self.mcpEnabled())) {
