@@ -339,6 +339,99 @@ test "skills front matter folds and quotes" {
     try std.testing.expect((try skills.frontMatter(a, "no front matter\nname: x")).count() == 0);
 }
 
+test "skills load arguments, render templates once, and parse restrict-only permissions" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const dir = try tmpPath(a, "skillmeta");
+    defer fsutil.removeTree(io, dir);
+    fsutil.makePath(io, dir);
+    const path = try std.fs.path.join(a, &.{ dir, "SKILL.md" });
+    try fsutil.writeFile(io, a, path, "---\nname: deploy\ndescription: Deploy it\n" ++
+        "arguments: {\"target\":{\"required\":true,\"description\":\"Environment\"}, \"dry\":{\"default\":\"false\"}}\n" ++
+        "permissions: {\"tools\":{\"read\":\"ask\"}}\n" ++
+        "allowed-tools: [read, grep, invoke_skill]\n" ++
+        "---\nDeploy {{ target }} for $1 ($ARGUMENTS) dry=$2\n", null);
+    const sk = switch (skills.load(io, a, path)) {
+        .ok => |s| s,
+        .err => |m| {
+            std.debug.print("load: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expect(sk.invalid == null);
+    try std.testing.expectEqual(@as(usize, 2), sk.arguments.len);
+    try std.testing.expect(sk.arguments[0].required);
+    try std.testing.expectEqualStrings("false", sk.arguments[1].default);
+    try std.testing.expect(!sk.arguments[1].required);
+    // Skill policy can restrict: explicit ask, allowlisted tools, and default-deny for others.
+    try std.testing.expect(sk.policy.evaluate(a, "read") == .ask);
+    try std.testing.expect(sk.policy.evaluate(a, "grep") == .allow);
+    try std.testing.expect(sk.policy.evaluate(a, "bash") == .deny);
+    try std.testing.expect(sk.policy.evaluate(a, "write") == .deny);
+
+    var argo = JS.obj();
+    try JS.putStr(a, &argo, "target", "prod");
+    const rendered = switch (skills.render(a, &sk, argo)) {
+        .ok => |t| t,
+        .err => |m| {
+            std.debug.print("render: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqualStrings("Deploy prod for prod (prod false) dry=false\n", rendered);
+
+    // Substitution is single-pass: a value containing placeholders is not expanded again.
+    var sub = JS.obj();
+    try JS.putStr(a, &sub, "target", "$2 {{dry}}");
+    const once = switch (skills.render(a, &sk, sub)) {
+        .ok => |t| t,
+        .err => |m| {
+            std.debug.print("render once: {s}\n", .{m});
+            return error.TestUnexpectedResult;
+        },
+    };
+    try std.testing.expectEqualStrings("Deploy $2 {{dry}} for $2 {{dry}} ($2 {{dry}} false) dry=false\n", once);
+
+    // Missing required, unknown argument, and unknown placeholder fail with clear errors.
+    const empty = JS.obj();
+    try std.testing.expect(switch (skills.render(a, &sk, empty)) {
+        .ok => false,
+        .err => |m| std.mem.indexOf(u8, m, "missing required argument 'target'") != null,
+    });
+    var unknown = JS.obj();
+    try JS.putStr(a, &unknown, "target", "prod");
+    try JS.putStr(a, &unknown, "extra", "x");
+    try std.testing.expect(switch (skills.render(a, &sk, unknown)) {
+        .ok => false,
+        .err => |m| std.mem.indexOf(u8, m, "unknown argument 'extra'") != null,
+    });
+    const bad_path = try std.fs.path.join(a, &.{ dir, "BAD.md" });
+    try fsutil.writeFile(io, a, bad_path, "---\nname: bad\ndescription: Bad\narguments: [who]\n---\nHello {{nope}}\n", null);
+    const bad = switch (skills.load(io, a, bad_path)) {
+        .ok => |s| s,
+        .err => return error.TestUnexpectedResult,
+    };
+    var who = JS.obj();
+    try JS.putStr(a, &who, "who", "world");
+    try std.testing.expect(switch (skills.render(a, &bad, who)) {
+        .ok => false,
+        .err => |m| std.mem.indexOf(u8, m, "not declared") != null,
+    });
+    // Malformed permission metadata makes the skill invalid and refuses invocation/render.
+    const invalid_path = try std.fs.path.join(a, &.{ dir, "INVALID.md" });
+    try fsutil.writeFile(io, a, invalid_path, "---\nname: invalid\ndescription: Invalid\nallowed-tools: [\n---\nbody\n", null);
+    const invalid = switch (skills.load(io, a, invalid_path)) {
+        .ok => |s| s,
+        .err => return error.TestUnexpectedResult,
+    };
+    try std.testing.expect(invalid.invalid != null);
+    try std.testing.expect(switch (skills.render(a, &invalid, JS.obj())) {
+        .ok => false,
+        .err => |m| std.mem.indexOf(u8, m, "invalid") != null,
+    });
+}
+
 test "sse parser handles split reads, comments, multi-data, and EOF tails" {
     const sse = @import("providers/sse.zig");
     const Ctx = struct {

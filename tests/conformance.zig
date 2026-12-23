@@ -1971,13 +1971,13 @@ test "interactive TUI startup header shows wordmark, workspace, git state, model
     // The header is printed once into scrollback before the live composer box.
     const header = buf.items;
     try std.testing.expect(std.mem.indexOf(u8, header, "┌──┐ │  │ ┌──┐ │  │ ┌──┐") != null);
-    try std.testing.expect(std.mem.indexOf(u8, header, "v0.2.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, header, "v0.2.1") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, work) != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "main · dirty") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "header-model") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "max 100,000 tokens") != null);
     try std.testing.expect(std.mem.indexOf(u8, header, "╭") != null);
-    const version_at = std.mem.indexOf(u8, header, "v0.2.0") orelse return error.TestUnexpectedResult;
+    const version_at = std.mem.indexOf(u8, header, "v0.2.1") orelse return error.TestUnexpectedResult;
     const box_at = std.mem.indexOf(u8, header, "╭") orelse return error.TestUnexpectedResult;
     try std.testing.expect(version_at < box_at);
     // No heavy outer border wraps the header.
@@ -2528,4 +2528,266 @@ test "headless -c and --resume continue the selected session and invalid IDs fai
     const bad = try runCli(a, io, home, work, &.{ "--resume", "no-such-session", "-p", "hi" });
     try std.testing.expectEqual(@as(u8, 2), bad.rc);
     try std.testing.expect(std.mem.indexOf(u8, bad.stderr, "No single session matches 'no-such-session'") != null);
+}
+
+test "interactive TUI pastes clipboard images and copies replies and images" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clip-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clip-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    const bin = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clip-bin-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, bin);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.fsutil.makePath(io, bin);
+
+    const png = "\x89PNG\r\n\x1a\nclipboard-pty-image";
+    const img_path = try std.fs.path.join(a, &.{ work, "source.png" });
+    try tk.fsutil.writeFile(io, a, img_path, png, 0o600);
+    const other_png = "\x89PNG\r\n\x1a\nother-pty-image";
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ work, "other.png" }), other_png, 0o600);
+    const copyout = try std.fs.path.join(a, &.{ home, "clipboard.out" });
+
+    const paste_script = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\if [ "$1" = "--list-types" ]; then printf 'image/png\n'; exit 0; fi
+        \\if [ "$1" = "--type" ] && [ "$2" = "image/png" ]; then /bin/cat '{s}'; exit 0; fi
+        \\exit 1
+    , .{img_path});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ bin, "wl-paste" }), paste_script, 0o755);
+    const copy_script = try std.fmt.allocPrint(a, "#!/bin/sh\n/bin/cat > '{s}'\n", .{copyout});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ bin, "wl-copy" }), copy_script, 0o755);
+
+    const sse = try replySse(a, "clipboard reply");
+    const responses = [_][]const u8{sse};
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &responses, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTuiEnv(a, home, work, &.{}, &[_][2][]const u8{
+        .{ "PATH", bin },
+        .{ "WAYLAND_DISPLAY", "wayland-test" },
+        .{ "SSH_CONNECTION", "" },
+    });
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // Ctrl-V reads image/png from the clipboard and inserts an [Image #N] placeholder.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x16");
+    try ptyExpect(pty.master, &buf, a, "[Image #1]", mark, 5000);
+    ptySend(pty.master, "\x03");
+    try ptyExpect(pty.master, &buf, a, "Cleared", mark, 3000);
+
+    // /copy image copies the pending image through wl-copy.
+    tk.fsutil.removeFile(io, copyout);
+    mark = buf.items.len;
+    ptySend(pty.master, "/copy image\r");
+    try ptyExpect(pty.master, &buf, a, "Copied the image to the clipboard.", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "[1 image]", mark, 3000);
+    {
+        const copied = tk.fsutil.readFileNoLimit(io, a, copyout) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(png, copied);
+    }
+
+    // Sending the placeholder attaches the image part; the stored history drops the token.
+    mark = buf.items.len;
+    ptySend(pty.master, "[Image #1] look\r");
+    try ptyExpect(pty.master, &buf, a, "clipboard reply", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 10000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[A");
+    try ptyExpect(pty.master, &buf, a, "› look", mark, 3000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "[Image #1]") == null);
+    ptySend(pty.master, "\x03");
+    try ptyExpect(pty.master, &buf, a, "Cleared", mark, 3000);
+
+    // /copy copies the model's last reply text.
+    tk.fsutil.removeFile(io, copyout);
+    mark = buf.items.len;
+    ptySend(pty.master, "/copy\r");
+    try ptyExpect(pty.master, &buf, a, "Copied the model's last reply", mark, 5000);
+    {
+        const copied = tk.fsutil.readFileNoLimit(io, a, copyout) orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.indexOf(u8, copied, "clipboard reply") != null);
+    }
+
+    // With no pending attachment, /copy image takes the latest transcript image.
+    tk.fsutil.removeFile(io, copyout);
+    mark = buf.items.len;
+    ptySend(pty.master, "/copy image\r");
+    try ptyExpect(pty.master, &buf, a, "Copied the image to the clipboard.", mark, 5000);
+    {
+        const copied = tk.fsutil.readFileNoLimit(io, a, copyout) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(png, copied);
+    }
+
+    // /copy image PATH copies a named file.
+    tk.fsutil.removeFile(io, copyout);
+    mark = buf.items.len;
+    ptySend(pty.master, "/copy image other.png\r");
+    try ptyExpect(pty.master, &buf, a, "Copied the image to the clipboard.", mark, 5000);
+    {
+        const copied = tk.fsutil.readFileNoLimit(io, a, copyout) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(other_png, copied);
+    }
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 1), ctx.requests.items.len);
+    const req = ctx.requests.items[0];
+    try std.testing.expect(std.mem.indexOf(u8, req, "input_image") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "data:image/png;base64,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "look") != null);
+
+    // No image on the clipboard (only text) flashes a message and inserts nothing.
+    const bin2 = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clip-bin2-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, bin2);
+    tk.fsutil.makePath(io, bin2);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ bin2, "wl-paste" }), "#!/bin/sh\nif [ \"$1\" = \"--list-types\" ]; then printf 'text/plain\\n'; exit 0; fi\nexit 1\n", 0o755);
+    var pty2 = try spawnPtyTuiEnv(a, home, work, &.{}, &[_][2][]const u8{
+        .{ "PATH", bin2 },
+        .{ "WAYLAND_DISPLAY", "wayland-test" },
+    });
+    defer pty2.cleanup();
+    var buf2: std.ArrayList(u8) = .empty;
+    defer buf2.deinit(a);
+    var mark2: usize = 0;
+    try ptyExpect(pty2.master, &buf2, a, "› ", mark2, 5000);
+    mark2 = buf2.items.len;
+    ptySend(pty2.master, "\x16");
+    try ptyExpect(pty2.master, &buf2, a, "No image on the clipboard", mark2, 5000);
+    try std.testing.expect(std.mem.indexOf(u8, buf2.items[mark2..], "[Image #") == null);
+    ptySend(pty2.master, "/quit\r");
+    const code2 = try ptyWaitExit(pty2.pid, pty2.master, &buf2, a, 5000);
+    pty2.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code2);
+}
+
+test "interactive TUI holds clipboard images pasted while busy until the next message" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clipq-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clipq-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    const bin = try std.fmt.allocPrint(a, "/tmp/zhand-conf-clipq-bin-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, bin);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.fsutil.makePath(io, bin);
+
+    const png = "\x89PNG\r\n\x1a\nbusy-clip-image";
+    const img_path = try std.fs.path.join(a, &.{ work, "busy.png" });
+    try tk.fsutil.writeFile(io, a, img_path, png, 0o600);
+    const paste_script = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\if [ "$1" = "--list-types" ]; then printf 'image/png\n'; exit 0; fi
+        \\if [ "$1" = "--type" ] && [ "$2" = "image/png" ]; then /bin/cat '{s}'; exit 0; fi
+        \\exit 1
+    , .{img_path});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ bin, "wl-paste" }), paste_script, 0o755);
+
+    const first_chunk = try sseDeltaEvent(a, "working");
+    const first_reply = try replySse(a, "first done");
+    const second_reply = try replySse(a, "second done");
+    const replies = [_]PacedReply{
+        .{ .chunks = &.{ first_chunk, first_reply } },
+        .{ .chunks = &.{second_reply} },
+    };
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var released = std.atomic.Value(bool).init(false);
+    var ctx = PacedServer{ .io = io, .a = std.testing.allocator, .replies = &replies, .release = &released, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, PacedServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTuiEnv(a, home, work, &.{}, &[_][2][]const u8{
+        .{ "PATH", bin },
+        .{ "WAYLAND_DISPLAY", "wayland-test" },
+    });
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "start\r");
+    try ptyExpect(pty.master, &buf, a, "Write to the model; it reads this before its next step", mark, 5000);
+
+    // Ctrl-V works in the live composer; Enter refuses to queue an image message and keeps it.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x16");
+    try ptyExpect(pty.master, &buf, a, "[Image #1]", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "Images go with a new message", mark, 3000);
+    const held_frame = lastSyncFrame(buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, held_frame, "[Image #1]") != null);
+
+    // When the turn ends the draft (and its image) returns to the idle prompt.
+    mark = buf.items.len;
+    released.store(true, .release);
+    try ptyExpect(pty.master, &buf, a, "first done", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "[Image #1]", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
+
+    // Enter sends the held image with the next message.
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "second done", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 2), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "input_image") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "data:image/png;base64,") != null);
 }

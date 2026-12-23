@@ -18,6 +18,7 @@ pub const Feature = enum {
     workflows,
     webhooks,
     parallel_read,
+    skill_tools,
 
     pub fn envName(self: Feature) []const u8 {
         return switch (self) {
@@ -32,6 +33,7 @@ pub const Feature = enum {
             .workflows => "ZHAND_WORKFLOWS",
             .webhooks => "ZHAND_WEBHOOKS",
             .parallel_read => "ZHAND_PARALLEL_READ",
+            .skill_tools => "ZHAND_SKILL_TOOLS",
         };
     }
 
@@ -48,11 +50,12 @@ pub const Feature = enum {
             .workflows => "workflows_enabled",
             .webhooks => "webhooks_enabled",
             .parallel_read => "parallel_read",
+            .skill_tools => "skill_tools",
         };
     }
 };
 
-pub const ALL = [_]Feature{ .extended_tools, .mcp_tools, .network_tools, .agents, .race, .api_v1, .a2a, .sdk_rpc, .workflows, .webhooks, .parallel_read };
+pub const ALL = [_]Feature{ .extended_tools, .mcp_tools, .network_tools, .agents, .race, .api_v1, .a2a, .sdk_rpc, .workflows, .webhooks, .parallel_read, .skill_tools };
 
 fn envOn(name: []const u8) bool {
     const v = env.get(name) orelse return false;

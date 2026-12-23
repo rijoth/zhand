@@ -17,6 +17,7 @@ pub const shellenv = @import("shellenv.zig");
 pub const hooks = @import("hooks.zig");
 pub const settings = @import("settings.zig");
 pub const notify = @import("notify.zig");
+pub const clipboard = @import("clipboard.zig");
 pub const auth = @import("auth.zig");
 pub const skills = @import("skills.zig");
 pub const trace = @import("trace.zig");
@@ -57,7 +58,7 @@ pub const a2a = @import("a2a.zig");
 pub const adapters = @import("adapters.zig");
 pub const cmd_ext = @import("cmd_ext.zig");
 
-pub const VERSION = "0.2.0";
+pub const VERSION = "0.2.1";
 
 test {
     _ = @import("tests.zig");
@@ -74,6 +75,7 @@ test {
     _ = shellenv;
     _ = settings;
     _ = notify;
+    _ = clipboard;
     _ = auth;
     _ = skills;
     _ = trace;

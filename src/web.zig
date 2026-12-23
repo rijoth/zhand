@@ -35,7 +35,7 @@ const auth_mod = @import("auth.zig");
 const connections_mod = @import("connections.zig");
 const builtin = @import("builtin");
 
-pub const VERSION = "0.2.0";
+pub const VERSION = "0.2.1";
 const PAGE_CSP = "default-src 'self'; img-src 'self' data: blob: https://www.google.com https://*.gstatic.com; frame-src 'self' blob: http://localhost:* http://127.0.0.1:*; frame-ancestors 'none'";
 const DEFAULT_BODY_MAX: usize = 8 * 1024 * 1024;
 const MIN_BODY_MAX: usize = 64;

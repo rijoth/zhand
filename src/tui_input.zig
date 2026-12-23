@@ -10,6 +10,7 @@ const render = @import("tui_render.zig");
 const core = @import("core.zig");
 const gitutil = @import("gitutil.zig");
 const fsutil = @import("fsutil.zig");
+const clipboard = @import("clipboard.zig");
 
 pub const MAX_INPUT_BYTES: usize = 65536;
 pub const MAX_HISTORY: usize = 200;
@@ -37,6 +38,7 @@ pub const COMMANDS = [_]Command{
     .{ .name = "/diff", .description = "show files changed since your last message" },
     .{ .name = "/undo", .description = "put files back as they were before your last message" },
     .{ .name = "/branch", .description = "branch this conversation into a new session" },
+    .{ .name = "/copy", .description = "copy the model's last reply (/copy 2, /copy code) or an image (/copy image PATH)" },
     .{ .name = "/attach", .description = "attach an image file or data URL to the next message", .takes_arg = true },
     .{ .name = "/race", .description = "experimental race: pick, review, cancel or apply", .takes_arg = true },
     .{ .name = "/login", .description = "sign in, or save an API key for a provider/service", .takes_arg = true },
@@ -54,6 +56,7 @@ pub const SHORTCUTS = [_][2][]const u8{
     .{ "↑ ↓", "history" },
     .{ "ctrl+r", "search history" },
     .{ "ctrl+g", "edit in $EDITOR" },
+    .{ "ctrl+v", "paste an image" },
     .{ "alt+p", "switch model" },
     .{ "esc", "stop the model" },
     .{ "ctrl+o", "expand thinking" },
@@ -762,6 +765,7 @@ pub const Key = union(enum) {
     ctrl_p,
     ctrl_r,
     ctrl_u,
+    ctrl_v,
     ctrl_w,
     ctrl_z,
     /// Terminal focus reporting (CSI ? 1004): the window gained/lost keyboard focus.
@@ -1039,9 +1043,10 @@ pub const KeyParser = struct {
             0x10 => return keyParsed(.ctrl_p, 1),
             0x12 => return keyParsed(.ctrl_r, 1),
             0x15 => return keyParsed(.ctrl_u, 1),
+            0x16 => return keyParsed(.ctrl_v, 1),
             0x17 => return keyParsed(.ctrl_w, 1),
             0x1a => return keyParsed(.ctrl_z, 1),
-            0x00, 0x11, 0x13, 0x14, 0x16, 0x18, 0x19, 0x1c...0x1f => return .{ .skip = 1 },
+            0x00, 0x11, 0x13, 0x14, 0x18, 0x19, 0x1c...0x1f => return .{ .skip = 1 },
             0x20...0x7e => return keyParsed(.{ .char = b[0] }, 1),
             else => {
                 const n = std.unicode.utf8ByteSequenceLength(b[0]) catch return .{ .skip = 1 };
@@ -1511,7 +1516,6 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
     const ws_gap = "  ";
     const ws_gap_w = render.displayWidth(ws_gap);
     const left_plain_w = render.displayWidth(base);
-    const left_hint_w = if (with_hint) |h| render.displayWidth(h) else left_plain_w;
     const hint_w = render.displayWidth(hint_clean);
     const hint_style = if (status.hint_accent) render.Style{ .fg = .{ .role = .accent } } else render.Style{ .fg = .{ .role = .dim } };
     const dim_style = render.Style{ .fg = .{ .role = .dim } };
@@ -1564,27 +1568,50 @@ pub fn renderStatusBar(a: Allocator, width_in: usize, status: StatusInfo, theme:
             const ws_w = render.displayWidth(ws_path);
             if (ws_w == 0) continue;
             const base_left_w = left_plain_w + ws_gap_w + ws_w;
-            const show_hint = show_hint_choice and base_left_w + 3 + hint_w <= available_left;
-            left_w = if (show_hint) base_left_w + 3 + hint_w else base_left_w;
+            const hint_room = available_left -| base_left_w -| 3;
+            var shown_hint: ?[]const u8 = null;
+            var owned_hint: ?[]u8 = null;
+            defer if (owned_hint) |h| a.free(h);
+            if (show_hint_choice and hint_room > 0) {
+                if (hint_w <= hint_room) {
+                    shown_hint = hint_clean;
+                } else if (hint_room >= 2) {
+                    const fitted_hint = try render.truncateCells(a, hint_clean, hint_room, true);
+                    owned_hint = fitted_hint;
+                    shown_hint = fitted_hint;
+                }
+            }
+            left_w = if (shown_hint) |h| base_left_w + 3 + render.displayWidth(h) else base_left_w;
             if (left_w + right_w + 1 > w) continue;
             try render.appendStyled(a, &left_buf, base, dim_style, theme);
             try render.appendStyled(a, &left_buf, ws_gap, dim_style, theme);
             try render.appendStyled(a, &left_buf, ws_path, dim_style, theme);
-            if (show_hint) {
+            if (shown_hint) |hint| {
                 try render.appendStyled(a, &left_buf, "   ", dim_style, theme);
-                try render.appendStyled(a, &left_buf, hint_clean, hint_style, theme);
+                try render.appendStyled(a, &left_buf, hint, hint_style, theme);
             }
         } else {
-            const show_hint = show_hint_choice;
-            const left = if (show_hint) with_hint.? else base;
-            left_w = if (show_hint) left_hint_w else left_plain_w;
+            const hint_room = if (choice.with_hint and right_w < w) (w - right_w - 1) -| left_plain_w -| 3 else 0;
+            var shown_hint: ?[]const u8 = null;
+            var owned_hint: ?[]u8 = null;
+            defer if (owned_hint) |h| a.free(h);
+            if (show_hint_choice and hint_room > 0) {
+                if (hint_w <= hint_room) {
+                    shown_hint = hint_clean;
+                } else if (hint_room >= 2) {
+                    const fitted_hint = try render.truncateCells(a, hint_clean, hint_room, true);
+                    owned_hint = fitted_hint;
+                    shown_hint = fitted_hint;
+                }
+            }
+            left_w = if (shown_hint) |h| left_plain_w + 3 + render.displayWidth(h) else left_plain_w;
             if (left_w + right_w + 1 > w) continue;
-            if (show_hint) {
+            if (shown_hint) |hint| {
                 try render.appendStyled(a, &left_buf, base, dim_style, theme);
                 try render.appendStyled(a, &left_buf, "   ", dim_style, theme);
-                try render.appendStyled(a, &left_buf, hint_clean, hint_style, theme);
+                try render.appendStyled(a, &left_buf, hint, hint_style, theme);
             } else {
-                try render.appendStyled(a, &left_buf, left, dim_style, theme);
+                try render.appendStyled(a, &left_buf, base, dim_style, theme);
             }
         }
         const used = left_w + right_w;
@@ -2549,7 +2576,7 @@ const KeyStep = union(enum) {
     suspend_process,
 };
 
-fn processTuiKey(io: Io, a: Allocator, history: *History, editor: *LineEditor, menu: *Menu, picker: *HistoryPicker, state: *DrawState, nav_at: *usize, draft: *std.ArrayList(u8), key: Key, allow_esc_rewind: bool, cells: usize) KeyStep {
+fn processTuiKey(io: Io, a: Allocator, history: *History, editor: *LineEditor, menu: *Menu, picker: *HistoryPicker, state: *DrawState, nav_at: *usize, draft: *std.ArrayList(u8), key: Key, allow_esc_rewind: bool, cells: usize, paste_image: ?PasteImage) KeyStep {
     if (key == .focus_in or key == .focus_out) {
         state.focused = key == .focus_in;
         return .edit;
@@ -2561,6 +2588,18 @@ fn processTuiKey(io: Io, a: Allocator, history: *History, editor: *LineEditor, m
     const now = core.now();
     const editing = !(key == .escape or key == .ctrl_c or key == .ctrl_d);
     if (editing) state.last_escape = 0;
+    if (key == .ctrl_v) {
+        if (paste_image) |pi| {
+            switch (pi.paste(pi.ctx)) {
+                .token => |token| {
+                    editor.insert(a, token) catch {};
+                    menu.textChanged(editor.beforeCursor());
+                },
+                .message => |msg| state.setFlash(a, msg, 2.5),
+            }
+        }
+        return .edit;
+    }
 
     const question_mark = switch (key) {
         .char => |cp| cp == '?',
@@ -2794,6 +2833,18 @@ pub fn handleLiveKey(a: Allocator, editor: *LineEditor, menu: *Menu, history: *c
     return .edit;
 }
 
+pub const PasteImageResult = union(enum) {
+    token: []const u8,
+    message: []const u8,
+};
+
+/// Host callback for Ctrl-V: reads an image from the system clipboard and registers it,
+/// returning an `[Image #N] ` placeholder or a short flash message.
+pub const PasteImage = struct {
+    ctx: *anyopaque,
+    paste: *const fn (ctx: *anyopaque) PasteImageResult,
+};
+
 pub const InputStyle = struct {
     theme: render.Theme = .{},
     /// Legacy model/effort fields kept for callers that only set these.
@@ -2809,6 +2860,8 @@ pub const InputStyle = struct {
     thought: ?ThoughtView = null,
     /// Initial terminal focus; focus reports arriving while reading update it live.
     focused: bool = true,
+    /// System clipboard image paste (Ctrl-V) handler; absent in plain test callers.
+    paste_image: ?PasteImage = null,
 };
 
 fn styleStatus(style: InputStyle) StatusInfo {
@@ -2905,10 +2958,14 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
             if (next_key) |key_in| {
                 const key: Key = if (translate_cooked_newlines and key_in == .newline) .enter else key_in;
                 const cells = @max(terminalWidth() -| 8, 10);
-                switch (processTuiKey(io, a, history, &editor, &menu, &picker, &state, &nav_at, &draft, key, allow_esc_rewind, cells)) {
+                switch (processTuiKey(io, a, history, &editor, &menu, &picker, &state, &nav_at, &draft, key, allow_esc_rewind, cells, style.paste_image)) {
                     .edit => {},
                     .submit => |text| {
-                        history.add(text) catch {};
+                        if (clipboard.hasImageToken(text)) {
+                            const kept = clipboard.stripImageTokens(a, text) catch text;
+                            history.add(kept) catch {};
+                            if (kept.ptr != text.ptr) a.free(kept);
+                        } else history.add(text) catch {};
                         state.screen.clear(io);
                         return .{ .line = finishSubmit(io, a, prompt, text, state.theme) orelse return .eof };
                     },
@@ -4084,10 +4141,10 @@ test "composer border colour tracks idle, focused, running and queued states" {
     var nav_at: usize = 0;
     var draft: std.ArrayList(u8) = .empty;
     defer draft.deinit(a);
-    _ = processTuiKey(testing.io, a, &history, &editor, &menu, &picker, &state, &nav_at, &draft, .focus_out, false, 80);
+    _ = processTuiKey(testing.io, a, &history, &editor, &menu, &picker, &state, &nav_at, &draft, .focus_out, false, 80, null);
     try testing.expect(!state.focused);
     try testing.expectEqual(@as(usize, 0), editor.text.items.len);
-    _ = processTuiKey(testing.io, a, &history, &editor, &menu, &picker, &state, &nav_at, &draft, .focus_in, false, 80);
+    _ = processTuiKey(testing.io, a, &history, &editor, &menu, &picker, &state, &nav_at, &draft, .focus_in, false, 80, null);
     try testing.expect(state.focused);
     try testing.expectEqual(@as(usize, 0), editor.text.items.len);
 }
@@ -4811,4 +4868,61 @@ test "live turn composer edits, submits, unqueues, interrupts and expands" {
     try testing.expectEqual(LiveKeyAction.edit, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .{ .char = '\\' }, cells, false));
     try testing.expectEqual(LiveKeyAction.edit, handleLiveKey(a, &editor, &menu, &history, &nav_at, &draft, .enter, cells, false));
     try testing.expectEqualStrings("a b\n", editor.text.items);
+}
+
+test "key parser and idle composer handle Ctrl-V clipboard image paste" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var parser = KeyParser{};
+    parser.feed("\x16");
+    const parsed = parser.next(false) orelse return error.TestUnexpectedResult;
+    try testing.expect(parsed == .ctrl_v);
+
+    var editor = LineEditor{};
+    defer editor.deinit(a);
+    try editor.set(a, "see ");
+    var menu = Menu{};
+    var history = History.init(a);
+    defer history.deinit();
+    var picker = HistoryPicker{};
+    defer picker.deinit(a);
+    var state = DrawState{};
+    defer state.deinit(a);
+    var nav_at: usize = 0;
+    var draft: std.ArrayList(u8) = .empty;
+    defer draft.deinit(a);
+    var dummy: u8 = 0;
+
+    const Host = struct {
+        var result: PasteImageResult = .{ .token = "[Image #1] " };
+        fn paste(_: *anyopaque) PasteImageResult {
+            return result;
+        }
+    };
+    const host = PasteImage{ .ctx = &dummy, .paste = Host.paste };
+    _ = processTuiKey(testing.io, a, &history, &editor, &menu, &picker, &state, &nav_at, &draft, .ctrl_v, false, 80, host);
+    try testing.expectEqualStrings("see [Image #1] ", editor.text.items);
+
+    Host.result = .{ .message = "No image on the clipboard (Ctrl-V pastes an image)" };
+    _ = processTuiKey(testing.io, a, &history, &editor, &menu, &picker, &state, &nav_at, &draft, .ctrl_v, false, 80, host);
+    try testing.expect(std.mem.indexOf(u8, state.activeFlash().?, "No image on the clipboard") != null);
+}
+
+test "status bar keeps long flashes visible by truncating the hint" {
+    const theme = render.Theme{ .mode = .true_color, .dark = true };
+    const status = StatusInfo{
+        .model = "fake-model",
+        .effort = "high",
+        .workspace = "/tmp/zhand-conf-clip-work-4cb775e1ed11",
+        .hint = "No image on the clipboard (Ctrl-V pastes an image)",
+        .hint_accent = true,
+    };
+    const line = try renderStatusBar(testing.allocator, 100, status, theme);
+    defer testing.allocator.free(line);
+    const plain = try render.sanitize(testing.allocator, line, 8192);
+    defer testing.allocator.free(plain);
+    try testing.expectEqual(@as(usize, 100), render.displayWidth(plain));
+    try testing.expect(std.mem.indexOf(u8, plain, "No image on the clipboard") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "…") != null);
 }

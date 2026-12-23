@@ -29,8 +29,9 @@ const settings_mod = @import("settings.zig");
 const sandbox = @import("sandbox.zig");
 const permissions = @import("permissions.zig");
 const scheduler = @import("scheduler.zig");
+const skills_mod = @import("skills.zig");
 
-pub const VERSION = "0.2.0";
+pub const VERSION = "0.2.1";
 const RETRY_DELAY_S: f64 = 0.2;
 const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
 const LOCAL_REFUSED_TRIES: u32 = 3;
@@ -219,6 +220,8 @@ pub const Agent = struct {
     tool_gate_ctx: ?*anyopaque = null,
     tool_gate_acquire: ?*const fn (ctx: *anyopaque) bool = null,
     tool_gate_release: ?*const fn (ctx: *anyopaque) void = null,
+    skill_policies: std.ArrayList(permissions.Policy) = .empty,
+    skill_names: std.ArrayList([]const u8) = .empty,
 
     pub fn init(io: Io, a: Allocator, root: []const u8) !Agent {
         const log_dir = try std.fs.path.join(a, &.{ root, "log" });
@@ -337,12 +340,37 @@ pub const Agent = struct {
         const mcp_on = self.mcpEnabled();
         const allowlist = self.allowlistConfigured();
         const can_spawn = self.delegate_fn != null and self.cfg.flag("allow_spawn_agent", false);
-        if (!ext and !mcp_on and !allowlist and !can_spawn) return transcript.toolSpecs(self.a, self.user);
+        const skill_on = self.skillToolsEnabled();
+        if (!ext and !mcp_on and !allowlist and !can_spawn and !skill_on) return transcript.toolSpecs(self.a, self.user);
         var specs = try transcript.toolSpecs(self.a, self.user);
         const root = self.cfg.textOr(self.a, "workdir", "/tmp") catch "/tmp";
         const mcp_list = self.refreshMcpTools();
         const extra = try tools_mod.schemas(self.a, self.user, ext, mcp_list, root);
         for (extra.array.items) |spec| try specs.array.append(spec);
+        if (skill_on) {
+            var sp = JS.obj();
+            try JS.putStr(self.a, &sp, "type", "function");
+            try JS.putStr(self.a, &sp, "name", "invoke_skill");
+            try JS.putStr(self.a, &sp, "description", "Load a named skill's instructions and activate its restrictions for the rest of this turn. Use when the task matches a skill listed in the context; pass the skill's declared arguments in args.");
+            var params = JS.obj();
+            try JS.putStr(self.a, &params, "type", "object");
+            var props = JS.obj();
+            var n = JS.obj();
+            try JS.putStr(self.a, &n, "type", "string");
+            try JS.putStr(self.a, &n, "description", "Skill name as listed in the skills context block.");
+            try JS.put(self.a, &props, "name", n);
+            var ar = JS.obj();
+            try JS.putStr(self.a, &ar, "type", "object");
+            try JS.putStr(self.a, &ar, "description", "Named arguments declared by the skill.");
+            try JS.put(self.a, &props, "args", ar);
+            try JS.put(self.a, &params, "properties", props);
+            var req = JS.arr(self.a);
+            try req.array.append(JS.str("name"));
+            try JS.put(self.a, &params, "required", req);
+            try JS.putBool(self.a, &params, "additionalProperties", false);
+            try JS.put(self.a, &sp, "parameters", params);
+            try specs.array.append(sp);
+        }
         if (can_spawn) {
             var sp = JS.obj();
             try JS.putStr(self.a, &sp, "type", "function");
@@ -488,15 +516,73 @@ pub const Agent = struct {
         return self.approvalVerdict(ap, state, opts);
     }
 
+    fn skillToolsEnabled(self: *Agent) bool {
+        return features.enabledConfig(self.cfg, .skill_tools);
+    }
+
+    fn activeSkillDecision(self: *Agent, tool: []const u8) permissions.Decision {
+        var d: permissions.Decision = .allow;
+        for (self.skill_policies.items) |p| d = permissions.Decision.restrict(d, p.evaluate(self.a, tool));
+        return d;
+    }
+
+    fn invokeSkillTool(self: *Agent, args: J) []const u8 {
+        const name = JS.string(args, "name") orelse return "invoke_skill: missing or invalid argument(s) name; nothing was run";
+        if (std.mem.trim(u8, name, " \t\r\n").len == 0) return "invoke_skill: missing skill name";
+        var sk_args: J = .null;
+        if (JS.get(args, "args")) |av| {
+            if (av != .null) {
+                if (av != .object) return "invoke_skill: args must be a JSON object";
+                sk_args = av;
+            }
+        }
+        const workdir = self.cfg.textOr(self.a, "workdir", "/tmp") catch "/tmp";
+        const trusted = (settings_mod.trust(self.io, self.a, workdir) orelse false) == true;
+        const res = skills_mod.invoke(self.io, self.a, workdir, trusted, name, sk_args);
+        const ok = switch (res) {
+            .ok => |o| o,
+            .err => |m| return std.fmt.allocPrint(self.a, "invoke_skill: {s}", .{m}) catch "invoke_skill failed",
+        };
+        self.skill_policies.append(self.a, ok.policy) catch {};
+        self.skill_names.append(self.a, ok.name) catch {};
+        var jf = JS.obj();
+        JS.putStr(self.a, &jf, "name", ok.name) catch {};
+        JS.putStr(self.a, &jf, "path", ok.path) catch {};
+        var argnames = JS.arr(self.a);
+        if (sk_args == .object) {
+            var it = sk_args.object.iterator();
+            while (it.next()) |e| argnames.array.append(JS.str(e.key_ptr.*)) catch {};
+        }
+        JS.put(self.a, &jf, "args", argnames) catch {};
+        var allow: usize = 0;
+        var ask: usize = 0;
+        var deny: usize = 0;
+        ok.policy.diagnosticsCount(&allow, &ask, &deny);
+        var counts = JS.obj();
+        JS.putInt(self.a, &counts, "allow", @intCast(allow)) catch {};
+        JS.putInt(self.a, &counts, "ask", @intCast(ask)) catch {};
+        JS.putInt(self.a, &counts, "deny", @intCast(deny)) catch {};
+        JS.put(self.a, &jf, "rules", counts) catch {};
+        self.journal("skill_invoked", jf);
+        self.observe("skill_invoked", jf);
+        return std.fmt.allocPrint(self.a, "<skill>\nname: {s}\nThe skill instructions below are active for this task. Its permission restrictions apply to tool calls in this turn.\n\n{s}\n</skill>", .{ ok.name, ok.text }) catch ok.text;
+    }
+
     fn permissionGate(self: *Agent, name: []const u8, args: J) permissions.ApprovalVerdict {
         const eff = permissions.loadEffective(self.io, self.a, self.cfg.v, self.permission_agent_name, self.permission_extra);
-        const decision = eff.policy.evaluate(self.a, name);
+        var decision = eff.policy.evaluate(self.a, name);
+        decision = permissions.Decision.restrict(decision, self.activeSkillDecision(name));
         if (decision == .allow) return .allowed;
         var pf = JS.obj();
         JS.putStr(self.a, &pf, "tool", name) catch {};
         JS.putStr(self.a, &pf, "decision", decision.name()) catch {};
         JS.putStr(self.a, &pf, "policy_source", eff.source) catch {};
         JS.putStr(self.a, &pf, "profile", permissions.profileName(eff)) catch {};
+        if (self.skill_names.items.len != 0) {
+            var names = JS.arr(self.a);
+            for (self.skill_names.items) |sn| names.array.append(JS.str(sn)) catch {};
+            JS.put(self.a, &pf, "skills", names) catch {};
+        }
         self.journal("permission_decision", pf);
         if (decision == .deny) {
             const why: []const u8 = if (eff.invalid != null) "invalid permission policy (fail closed)" else eff.source;
@@ -2015,7 +2101,9 @@ pub const Agent = struct {
         // Only explicitly allowed private reads enter a parallel batch. `ask`/`deny` calls
         // stay in the serial path, preserving approvals as serialized barriers.
         const eff = permissions.loadEffective(self.io, self.a, self.cfg.v, self.permission_agent_name, self.permission_extra);
-        return eff.policy.evaluate(self.a, name) == .allow;
+        var d = eff.policy.evaluate(self.a, name);
+        d = permissions.Decision.restrict(d, self.activeSkillDecision(name));
+        return d == .allow;
     }
 
     const ParallelBatchResult = union(enum) { none, stop: Stop, next: usize };
@@ -2112,6 +2200,8 @@ pub const Agent = struct {
     }
 
     pub fn runTurn(self: *Agent, interactive: bool) TurnResult {
+        self.skill_policies.clearRetainingCapacity();
+        self.skill_names.clearRetainingCapacity();
         var empty_replies: u32 = 0;
         var reminder: ?progress.Reminder = if (JS.get(self.cfg.v, "progress_updates")) |v| (if (v == .bool and v.bool) progress.Reminder.init() else null) else null;
         var overflow_compacted = false;
@@ -2299,7 +2389,9 @@ pub const Agent = struct {
                         .cancelled => return .{ .stop = .cancelled },
                     }
                 }
-                if (result_opt == null and std.mem.eql(u8, name, "spawn_agent") and self.delegate_fn != null and self.cfg.flag("allow_spawn_agent", false)) {
+                if (result_opt == null and self.skillToolsEnabled() and std.mem.eql(u8, name, "invoke_skill")) {
+                    result_opt = self.invokeSkillTool(args);
+                } else if (result_opt == null and std.mem.eql(u8, name, "spawn_agent") and self.delegate_fn != null and self.cfg.flag("allow_spawn_agent", false)) {
                     const def_name = JS.string(args, "definition") orelse "default";
                     const task_s = JS.string(args, "task") orelse "";
                     if (std.mem.trim(u8, task_s, " \t\r\n").len == 0) {

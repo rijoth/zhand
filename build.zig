@@ -6,7 +6,7 @@ pub fn build(b: *std.Build) void {
     const reference_root = b.option([]const u8, "reference-root", "Path to a local Rust reference checkout for test-differential") orelse "";
 
     const options = b.addOptions();
-    options.addOption([]const u8, "version", "0.2.0");
+    options.addOption([]const u8, "version", "0.2.1");
 
     const lib_mod = b.addModule("zhand", .{
         .root_source_file = b.path("src/lib.zig"),

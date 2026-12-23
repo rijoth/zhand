@@ -65,7 +65,7 @@ Subcommands:
 | `trace [ID] [--request N] [--verify] [-o FILE]` | Rebuild and verify call-trace requests byte-exactly from hashes |
 | `stats [--days N] [--by-model]` | Token/cost rollups over FreeHand, Codex, and Claude Code logs |
 | `mcp [list\|add\|remove\|status\|tools\|call] ...` | MCP stdio/HTTP servers, tools, calls, bounded descriptors/results, health/backoff status, persistent Unix-socket daemon |
-| `skills` | Skills visible to a new session in this folder |
+| `skills [show NAME \| render NAME [key=value ...]]` | Skills visible to a new session in this folder; full metadata/body and rendered argument templates |
 | `web [--port PORT] [--no-open] [--json] [--api-v1] [--a2a] [--webhooks]` | Local-only browser workbench server (token/cookie auth, SSE, PTY terminals); optional gated API v1/resumable SSE, A2A, signed webhooks |
 | `race start|status|list|apply|cancel|cleanup|recover|gc` | Experimental Phase 9 race engine over Git worktrees or bounded non-Git copy workspaces (enable `race_enabled`/`ZHAND_RACE`) |
 | `workflow validate|run|status|list|cancel|resume|recover` | Experimental Phase 10 trusted JSON workflow engine (enable `workflows_enabled`/`ZHAND_WORKFLOWS`) |
@@ -102,7 +102,7 @@ Core runtime and persistence:
   Markdown/HTML export (Markdown byte-matches all reference legacy fixtures, including truncated legacy tool arguments,
   lossy UTF-8 and Python Unicode line breaks; HTML uses the safe CommonMark-subset renderer plus patch/view blocks),
   stats (reference-formatted FreeHand, Codex and Claude Code rollups including legacy fixture shapes),
-  skills front matter/discovery, MCP context note.
+  skills front matter/discovery/CLI (`show`/`render`), opt-in `invoke_skill` with argument templating and restrict-only skill permissions, MCP context note.
 - Auth store (`auth.json` 0600, host ID, API keys), OAuth PKCE loopback login with state/nonce/ID-token checks,
   token refresh rotation under a lock, logout revocation, model listing.
 
@@ -149,7 +149,7 @@ Interfaces and tools:
   status bar shows model · effort, a compact dim workspace-root
   path taken from the session config (abbreviated from the front like `…/repo` when narrow and unaffected by child
   shells changing directory), plus a gradient context-usage bar with percentage and session cost),
-  session/effort pickers plus a filterable model picker (case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (path/data-URL paste or `/attach`, provider-specific image parts), a filtered `/` command drop-down with
+  session/effort pickers plus a filterable model picker (case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (Ctrl-V reads a clipboard image into an `[Image #N]` placeholder, path/data-URL paste or `/attach`; provider-specific image parts, up to 8 per message), `/copy` for the last reply, nth reply, code block or an image (pending attachment, latest transcript image or `/copy image PATH`) through the system clipboard or OSC 52, a filtered `/` command drop-down with
   Tab completion and an `@` file/folder completion drop-down (project scan, path ranking, folder drill-down, Tab/Enter insert),
   snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/new` (also `/clear`) clears the screen and starts a fresh session
   in the current folder and prints its unique ID, `/resume` opens a filterable keyboard picker (↑↓/Ctrl-P/Ctrl-N/Tab/Enter/Esc, type
@@ -196,6 +196,7 @@ Enable with trusted config keys in `$FREEHAND_HOME/config.json` or environment v
 |---|---|---|
 | Permission policy + approvals | trusted `permissions` config (global settings and/or session config; `approval_timeout_s`, default 60s) | Layered policy (`default`, `tools`, `mcp.<server>/tools`, per-agent `agents.<name>` overrides) with monotone intersection and deny > ask > allow precedence; child/racer definitions intersect allowlists and read-only restrictions. `ask` creates a short-lived, SHA-256 call-bound approval record under `$FREEHAND_HOME/approvals`; resolved via TUI prompt, `zhand approvals`, legacy `/api/approvals`, API v1 `/api/v1/approvals`, web approval dialog, or SDK notifications. No rules = legacy allow compatibility. See schema/tests in `src/permissions.zig`, `tests/extensions.zig`. |
 | Typed tools (`read`, `write`, `edit`, `ls`, `glob`, `grep`, `git_status`, `git_diff`, `git_commit`) | `extended_tools` / `ZHAND_EXTENDED_TOOLS` | Normal model tool pipeline with workspace-root confinement, bounded reads/searches, SHA-256 preconditions, hardened Git. |
+| Skill invocation (`invoke_skill`) | `skill_tools` / `ZHAND_SKILL_TOOLS` | Explicitly load a named skill (`SKILL.md`) with declared argument templating (`$ARGUMENTS`, `$1..$N`, `{{name}}`) and activate its restrict-only `permissions`/`allowed-tools` layer for the rest of the turn; cannot loosen global/session/agent policy. Default off (discovery/listing unchanged). |
 | Opt-in parallel read tools | `parallel_read` / `ZHAND_PARALLEL_READ` (`parallel_read_limit`, `max_tools_per_turn`) | Consecutive allowed pure reads (`read`, `ls`, `glob`, `grep`, `git_status`, `git_diff`) execute with bounded concurrency and call-order result commit; writes, bash/processes, MCP calls and approvals remain serialized barriers. Default off. |
 | First-class MCP tools | `mcp_tools` / `ZHAND_MCP_TOOLS` | Configured MCP servers appear as `mcp__<server>__<tool>` schemas and run through the normal tool pipeline; revision-keyed cache with immediate config invalidation and request-fingerprint recording, bounded parallel discovery, schema/projection/result limits, disabled/failed/backoff reporting, and persistent-daemon sessions where configured. |
 | Bounded multi-agent runtime | `agents_enabled` / `ZHAND_AGENTS` | Trusted definitions (`agent_definitions` settings), isolated workspaces/write leases, managed Git worktrees, inherited depth/tool/permission caps, hierarchical budgets, bounded mailboxes, cancellation cascade, sidecar recovery with explicit `ResumePolicy` (interrupted children never auto-run), identity-checked orphan process/worktree cleanup with audit, and evidence-preserving GC (unknown directories never deleted); bounded concurrent worker slots (`max_active`, provider/tool limits, reserved interactive capacity, root fairness); optional nested `spawn_agent` model tool with real-turn budget rollup. |
@@ -222,7 +223,7 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
 - Full-screen TUI canvas/widget parity with the reference `src/tui`: the Phase 10D inline editor, reference keyboard shortcuts and
   app key handling (multiline editing, word/line motions, filterable Ctrl-R history, boxed input, `?` help, Alt-P,
   Ctrl-O/G/L/Z, Esc clear/rewind, double Ctrl-C, `!`/`!!` shell), CJK cell layout, bracketed paste, Markdown/tool
-  rendering, left-gutter transcript framing and composer spacing, pickers (including filterable `/model`/Alt-P search and typed custom models), image attachments, snapshot/rewind/branch/auth commands, `/race` review, `@` file/folder
+  rendering, left-gutter transcript framing and composer spacing, pickers (including filterable `/model`/Alt-P search and typed custom models), image attachments (including Ctrl-V clipboard images while idle or during a turn), `/copy` replies/code/images, snapshot/rewind/branch/auth commands, `/race` review, `@` file/folder
   completion, and the full-screen in-place live region (persistent boxed input/status bar plus the pending reply
   preview above the input during turns, including a live raw-mode composer and queued-message delivery/up-take at
   model-step boundaries) are implemented; other pickers and some lesser original visual panels remain simpler.
@@ -252,7 +253,7 @@ src/auth.zig, models.zig         credential store/OAuth/refresh, model catalog c
 src/mcp.zig                      MCP client/CLI, health/backoff, bounds, persistent daemon
 src/trace.zig, tracecmd.zig      call trace writer/reader/verify/CLI
 src/export.zig, markdown.zig     timeline export Markdown/HTML, renderer
-src/stats.zig, skills.zig        stats aggregation, skills discovery
+src/stats.zig, skills.zig        stats aggregation, skills discovery/invocation/templating
 src/connections.zig              service presets and connection profiles
 src/hooks.zig, shellenv.zig      lifecycle hooks, subprocess env policy
 src/process.zig                  polling wait/timeout/process-group cleanup

@@ -2480,3 +2480,220 @@ test "A2A tenant auth, incremental streaming/resubscribe, file limits, artifacts
     try std.testing.expect(std.mem.indexOf(u8, events_raw, wsrv.token) == null);
     _ = cookie;
 }
+
+fn writeSkill(io: Io, a: std.mem.Allocator, home: []const u8, name: []const u8, text: []const u8) !void {
+    const dir = try std.fs.path.join(a, &.{ home, "skills", name });
+    tk.fsutil.makePath(io, dir);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ dir, "SKILL.md" }), text, null);
+}
+
+fn hasToolSpec(specs: J, name: []const u8) bool {
+    if (specs != .array) return false;
+    for (specs.array.items) |spec| {
+        if (std.mem.eql(u8, JS.string(spec, "name") orelse "", name)) return true;
+    }
+    return false;
+}
+
+fn skillOverrides(a: std.mem.Allocator, api_base: []const u8, work: []const u8, perms: ?J) !J {
+    var ov = JS.obj();
+    try JS.putStr(a, &ov, "model", "fake-model");
+    try JS.putStr(a, &ov, "api_base", api_base);
+    try JS.putStr(a, &ov, "workdir", work);
+    try JS.putBool(a, &ov, "project_instructions", false);
+    try JS.putBool(a, &ov, "skill_tools", true);
+    if (perms) |p| try JS.put(a, &ov, "permissions", p);
+    return ov;
+}
+
+test "skill_tools invoke renders arguments, applies allowlist per turn, and defaults off" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-skills-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-skills-work-{s}", .{rnd});
+    defer tk.env.test_home_override = null;
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.env.test_home_override = home;
+    try writeSkill(io, a, home, "demo", "---\nname: demo\ndescription: Deploy a service\n" ++
+        "arguments: {\"target\":{\"required\":true}}\nallowed-tools: [read]\n---\nDeploy {{target}} with $ARGUMENTS.\n");
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    const port = srv.socket.address.getPort();
+    const resps = [_][]const u8{
+        try callSse(a, "invoke_skill", "{\"name\":\"demo\",\"args\":{\"target\":\"prod\"}}", "call_invoke"),
+        try callSse(a, "bash", "{\"command\":\"echo blocked > blocked.txt\",\"description\":\"Blocked\"}", "call_bash_blocked"),
+        try replySse(a, "skill done"),
+        try callSse(a, "bash", "{\"command\":\"echo allowed > allowed.txt\",\"description\":\"Allowed\"}", "call_bash_allowed"),
+        try replySse(a, "second done"),
+        try callSse(a, "invoke_skill", "{\"name\":\"demo\",\"args\":{}}", "call_invoke_bad"),
+        try callSse(a, "bash", "{\"command\":\"echo allowed2 > allowed2.txt\",\"description\":\"Allowed after bad invoke\"}", "call_bash_allowed2"),
+        try replySse(a, "third done"),
+    };
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &resps, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
+    const create_res = tk.session.create(io, a, work, false, try skillOverrides(a, api_base, work, null), false) catch |e| return e;
+    const dir = switch (create_res) {
+        .ok => |d| d,
+        .err => return error.TestUnexpectedResult,
+    };
+    var ag = try tk.agent.Agent.init(io, a, dir);
+    ag.log_to_stderr = false;
+    switch (ag.start()) {
+        .ok => {},
+        .err => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(hasToolSpec(try ag.tools(), "invoke_skill"));
+
+    const one = turnStatus(ag.submit("use the demo skill")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("skill done", one.summary);
+    try std.testing.expect(!tk.fsutil.exists(io, try std.fs.path.join(a, &.{ work, "blocked.txt" })));
+    const two = turnStatus(ag.submit("bash is allowed again")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("second done", two.summary);
+    try std.testing.expect(tk.fsutil.exists(io, try std.fs.path.join(a, &.{ work, "allowed.txt" })));
+    const three = turnStatus(ag.submit("bad skill args must not restrict")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("third done", three.summary);
+    try std.testing.expect(tk.fsutil.exists(io, try std.fs.path.join(a, &.{ work, "allowed2.txt" })));
+    try group.await(io);
+    try std.testing.expectEqual(@as(usize, 8), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "invoke_skill") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "Deploy prod with prod.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[2], "denied by permission policy") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[6], "missing required argument 'target'") != null);
+    const transcript = tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ dir, "transcript.json" })) orelse "";
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "Deploy prod with prod.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "missing required argument 'target'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, transcript, "skill_invoked") != null or std.mem.indexOf(u8, tk.fsutil.readFileNoLimit(io, a, try std.fs.path.join(a, &.{ dir, "log", "journal.jsonl" })) orelse "", "skill_invoked") != null);
+
+    // Feature off leaves the default tool surface unchanged.
+    try ag.cfg.set("skill_tools", JS.boolean(false));
+    try std.testing.expect(!hasToolSpec(try ag.tools(), "invoke_skill"));
+    try ag.cfg.set("skill_tools", JS.boolean(true));
+    try std.testing.expect(hasToolSpec(try ag.tools(), "invoke_skill"));
+
+    // CLI explicit invocation/templating and argument errors.
+    const cli_render = try runCli(a, io, home, work, &.{}, &.{ "skills", "render", "demo", "target=prod" });
+    try std.testing.expectEqual(@as(i32, 0), cli_render.rc);
+    try std.testing.expect(std.mem.indexOf(u8, cli_render.stdout, "Deploy prod with prod.") != null);
+    const cli_missing = try runCli(a, io, home, work, &.{}, &.{ "skills", "render", "demo" });
+    try std.testing.expectEqual(@as(i32, 2), cli_missing.rc);
+    try std.testing.expect(std.mem.indexOf(u8, cli_missing.stderr, "missing required argument 'target'") != null);
+    const cli_show = try runCli(a, io, home, work, &.{}, &.{ "skills", "show", "demo" });
+    try std.testing.expectEqual(@as(i32, 0), cli_show.rc);
+    try std.testing.expect(std.mem.indexOf(u8, cli_show.stdout, "arguments:") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cli_show.stdout, "Deploy {{target}}") != null);
+}
+
+test "skill permissions cannot loosen global denies and can require approval" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const rnd = tk.core.randomHex(io, a, 6) catch "000000";
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-skillperm-home-{s}", .{rnd});
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-skillperm-work-{s}", .{rnd});
+    defer tk.env.test_home_override = null;
+    defer tk.fsutil.removeTree(io, home);
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.env.test_home_override = home;
+    try writeSkill(io, a, home, "loose", "---\nname: loose\ndescription: Tries to grant bash\narguments: target\n" ++
+        "permissions: {\"tools\":{\"bash\":\"allow\"}}\n---\nRun $1\n");
+    try writeSkill(io, a, home, "asker", "---\nname: asker\ndescription: Asks before bash\narguments: step\n" ++
+        "permissions: {\"tools\":{\"bash\":\"ask\"}}\n---\nStep {{step}}\n");
+
+    // 1. Global deny stays denied even when the skill says allow.
+    {
+        var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{});
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        const resps = [_][]const u8{
+            try callSse(a, "invoke_skill", "{\"name\":\"loose\",\"args\":{\"target\":\"prod\"}}", "call_invoke_loose"),
+            try callSse(a, "bash", "{\"command\":\"echo ran > loose.txt\",\"description\":\"Should stay denied\"}", "call_bash_loose"),
+            try replySse(a, "deny kept"),
+        };
+        var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &resps, .requests = .empty, .srv = srv };
+        defer {
+            for (ctx.requests.items) |r| std.testing.allocator.free(r);
+            ctx.requests.deinit(std.testing.allocator);
+        }
+        var group: Io.Group = .init;
+        try group.concurrent(io, FakeServer.run, .{&ctx});
+        const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
+        var perms = JS.obj();
+        var tools = JS.obj();
+        try JS.putStr(a, &tools, "bash", "deny");
+        try JS.put(a, &perms, "tools", tools);
+        const create_res = tk.session.create(io, a, work, false, try skillOverrides(a, api_base, work, perms), false) catch |e| return e;
+        const dir = switch (create_res) {
+            .ok => |d| d,
+            .err => return error.TestUnexpectedResult,
+        };
+        var ag = try tk.agent.Agent.init(io, a, dir);
+        ag.log_to_stderr = false;
+        switch (ag.start()) {
+            .ok => {},
+            .err => return error.TestUnexpectedResult,
+        }
+        const outcome = turnStatus(ag.submit("try to loosen")) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("deny kept", outcome.summary);
+        try group.await(io);
+        try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[2], "denied by permission policy") != null);
+        try std.testing.expect(!tk.fsutil.exists(io, try std.fs.path.join(a, &.{ work, "loose.txt" })));
+    }
+
+    // 2. Skill-declared ask routes bash through the normal approval broker.
+    {
+        var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+        var srv = try addr.listen(io, .{});
+        defer srv.deinit(io);
+        const port = srv.socket.address.getPort();
+        const resps = [_][]const u8{
+            try callSse(a, "invoke_skill", "{\"name\":\"asker\",\"args\":{\"step\":\"1\"}}", "call_invoke_asker"),
+            try callSse(a, "bash", "{\"command\":\"echo ran > asked.txt\",\"description\":\"Approved by skill ask\"}", "call_bash_asker"),
+            try replySse(a, "ask done"),
+        };
+        var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &resps, .requests = .empty, .srv = srv };
+        defer {
+            for (ctx.requests.items) |r| std.testing.allocator.free(r);
+            ctx.requests.deinit(std.testing.allocator);
+        }
+        var group: Io.Group = .init;
+        try group.concurrent(io, FakeServer.run, .{&ctx});
+        const api_base = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{port});
+        const create_res = tk.session.create(io, a, work, false, try skillOverrides(a, api_base, work, null), false) catch |e| return e;
+        const dir = switch (create_res) {
+            .ok => |d| d,
+            .err => return error.TestUnexpectedResult,
+        };
+        var ag = try tk.agent.Agent.init(io, a, dir);
+        ag.log_to_stderr = false;
+        switch (ag.start()) {
+            .ok => {},
+            .err => return error.TestUnexpectedResult,
+        }
+        var probe = PromptProbe{ .calls = 0, .approve_first = 1 };
+        ag.approval_prompt = .{ .ctx = @ptrCast(&probe), .ask = promptProbeCallback };
+        const outcome = turnStatus(ag.submit("ask before bash")) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings("ask done", outcome.summary);
+        try group.await(io);
+        try std.testing.expectEqual(@as(usize, 1), probe.calls);
+        try std.testing.expect(tk.fsutil.exists(io, try std.fs.path.join(a, &.{ work, "asked.txt" })));
+        try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "Step 1") != null);
+    }
+}

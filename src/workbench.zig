@@ -1658,7 +1658,7 @@ fn health(io: Io, a: Allocator) Res {
         break :blk @intCast(st.size);
     };
     var out = JS.obj();
-    JS.putStr(a, &out, "version", "0.2.0") catch {};
+    JS.putStr(a, &out, "version", "0.2.1") catch {};
     JS.putInt(a, &out, "pid", @intCast(std.c.getpid())) catch {};
     JS.putFloat(a, &out, "started", started_at) catch {};
     JS.putBool(a, &out, "busy", false) catch {};

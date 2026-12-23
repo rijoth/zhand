@@ -27,6 +27,7 @@ const tui_input = @import("tui_input.zig");
 const tui_render = @import("tui_render.zig");
 const gitutil = @import("gitutil.zig");
 const export_mod = @import("export.zig");
+const clipboard = @import("clipboard.zig");
 
 const MAX_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_FILE_BYTES: f64 = 20_000_000.0;
@@ -188,6 +189,12 @@ fn printStartupHeader(io: Io, a: Allocator, ag: *const agent_mod.Agent, cwd: []c
 /// State for the composer while a turn runs. The input thread owns key handling under
 /// `TuiCtx.ui_mutex`; strings use `c_allocator` so nothing allocated cross-thread touches the
 /// agent/main arena except the agent's own thread-safe inbox transport.
+const TurnImage = struct {
+    id: usize,
+    mime: []const u8,
+    data: []u8,
+};
+
 const TurnInput = struct {
     alloc: Allocator = std.heap.c_allocator,
     agent: *agent_mod.Agent,
@@ -201,6 +208,9 @@ const TurnInput = struct {
     deferred: std.ArrayList([]u8) = .empty,
     flash: std.ArrayList(u8) = .empty,
     flash_until: f64 = 0,
+    clipboard_images: std.ArrayList(TurnImage) = .empty,
+    next_image_id: usize = 1,
+    image_max_bytes: usize = 0,
     esc_at: f64 = 0,
     rewind_requested: bool = false,
     stop: std.atomic.Value(bool) = .init(false),
@@ -213,6 +223,8 @@ const TurnInput = struct {
 
     fn deinit(self: *TurnInput) void {
         const ca = self.alloc;
+        for (self.clipboard_images.items) |img| ca.free(img.data);
+        self.clipboard_images.deinit(ca);
         for (self.queued.items) |q| ca.free(q);
         self.queued.deinit(ca);
         for (self.deferred.items) |q| ca.free(q);
@@ -226,6 +238,46 @@ const TurnInput = struct {
         self.flash.clearRetainingCapacity();
         self.flash.appendSlice(self.alloc, text[0..@min(text.len, 512)]) catch {};
         self.flash_until = core.now() + secs;
+    }
+
+    /// Ctrl-V in the live composer: read an image into this turn's c-allocator store and insert
+    /// its placeholder. Images cannot be queued into a running turn; the draft is handed back
+    /// to the idle composer when the turn ends.
+    fn clipboardPaste(self: *TurnInput, io: Io) void {
+        if (self.image_max_bytes == 0) {
+            self.setFlash("image attachments are disabled (image_max_bytes <= 0)", 2.5);
+            return;
+        }
+        if (self.clipboard_images.items.len >= MAX_ATTACHMENTS) {
+            self.setFlash("at most 8 images per message", 2.5);
+            return;
+        }
+        switch (clipboard.readImage(io, self.alloc, self.image_max_bytes)) {
+            .none => self.setFlash("No image on the clipboard", 2.5),
+            .too_large => {
+                var buf: [160]u8 = undefined;
+                const msg = std.fmt.bufPrint(&buf, "clipboard image is larger than the {d} byte limit", .{self.image_max_bytes}) catch "clipboard image is too large";
+                self.setFlash(msg, 2.5);
+            },
+            .ok => |bytes| {
+                const mime = detectImageMime(bytes) orelse {
+                    self.alloc.free(bytes);
+                    self.setFlash("clipboard does not hold a png, jpeg, gif or webp image", 2.5);
+                    return;
+                };
+                const id = self.next_image_id;
+                self.clipboard_images.append(self.alloc, .{ .id = id, .mime = mime, .data = bytes }) catch {
+                    self.alloc.free(bytes);
+                    self.setFlash("out of memory", 2.0);
+                    return;
+                };
+                self.next_image_id += 1;
+                const token = std.fmt.allocPrint(self.alloc, "[Image #{d}] ", .{id}) catch return;
+                defer self.alloc.free(token);
+                self.editor.insert(self.alloc, token) catch {};
+                self.menu.textChanged(self.editor.beforeCursor());
+            },
+        }
     }
 
     fn activeFlash(self: *const TurnInput) ?[]const u8 {
@@ -1154,6 +1206,12 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
                 const cells = @max(tui_input.terminalWidth() -| 8, 10);
                 tc.lockUi();
                 if (key_in == .focus_in or key_in == .focus_out) tc.terminal_focused = key_in == .focus_in;
+                if (key_in == .ctrl_v) {
+                    ti.clipboardPaste(io);
+                    tc.paintLiveLocked();
+                    tc.unlockUi();
+                    continue;
+                }
                 const action = tui_input.handleLiveKey(ti.alloc, &ti.editor, &ti.menu, ti.history, &ti.nav_at, &ti.draft, key_in, cells, ti.queued.items.len > 0);
                 switch (action) {
                     .submit => {
@@ -1173,6 +1231,10 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
                             ti.setFlash("command runs when the model is done", 2.0);
                         } else if (raw_text.len > 0 and !std.ascii.isWhitespace(raw_text[0]) and trimmed[0] == '!') {
                             const msg = "shell commands run once the model is done; it is back in the input (esc stops the model)";
+                            ti.setFlash(msg, 3.0);
+                            ti.menu.close();
+                        } else if (clipboard.hasImageToken(trimmed)) {
+                            const msg = "Images go with a new message once the model is done (esc stops the model)";
                             ti.setFlash(msg, 3.0);
                             ti.menu.close();
                         } else if (ti.appendQueuedLocked(trimmed)) {
@@ -1483,6 +1545,8 @@ const Attachment = struct {
     size: usize,
     data_url: []const u8,
     saved_path: []const u8,
+    /// Set for a Ctrl-V clipboard image: its placeholder is `[Image #<token_id>]`.
+    token_id: ?usize = null,
 };
 
 const AttachResult = union(enum) { ok: Attachment, err: []const u8 };
@@ -1500,6 +1564,69 @@ const UiCtx = struct {
     fresh: *bool,
     prefill: *?[]const u8,
     overrides: J,
+    next_image_id: usize = 1,
+
+    fn clearAttachments(self: *UiCtx) void {
+        self.attachments.clearRetainingCapacity();
+        self.next_image_id = 1;
+    }
+
+    /// Ctrl-V in the idle composer: attach a clipboard image behind an `[Image #N] ` token.
+    fn pasteClipboardImage(self: *UiCtx) tui_input.PasteImageResult {
+        const max = maxImageBytes(self.agent);
+        if (max == 0) return .{ .message = "image attachments are disabled (image_max_bytes <= 0)" };
+        if (self.attachments.items.len >= MAX_ATTACHMENTS) return .{ .message = "at most 8 images per message" };
+        switch (clipboard.readImage(self.io, self.a, max)) {
+            .none => return .{ .message = "No image on the clipboard" },
+            .too_large => {
+                const msg = std.fmt.allocPrint(self.a, "clipboard image is larger than the {d} byte limit", .{max}) catch "clipboard image is too large";
+                return .{ .message = msg };
+            },
+            .ok => |bytes| {
+                const mime = detectImageMime(bytes) orelse return .{ .message = "clipboard does not hold a png, jpeg, gif or webp image" };
+                const label = std.fmt.allocPrint(self.a, "clipboard.{s}", .{extForMime(mime)}) catch "clipboard.png";
+                switch (buildAttachment(self.io, self.a, max, self.session_dir, bytes, label)) {
+                    .err => |m| return .{ .message = m },
+                    .ok => |att_in| {
+                        var att = att_in;
+                        att.token_id = self.next_image_id;
+                        self.attachments.append(self.a, att) catch return .{ .message = "out of memory" };
+                        const token = std.fmt.allocPrint(self.a, "[Image #{d}] ", .{self.next_image_id}) catch return .{ .message = "out of memory" };
+                        self.next_image_id += 1;
+                        return .{ .token = token };
+                    },
+                }
+            },
+        }
+    }
+
+    /// Moves clipboard images kept in a finished turn's live composer into idle attachments when
+    /// the draft returns to the prompt (matched by `[Image #N]` in `draft`).
+    fn adoptTurnImages(self: *UiCtx, ti: *TurnInput, draft: []const u8) void {
+        const max = maxImageBytes(self.agent);
+        if (max == 0) return;
+        for (ti.clipboard_images.items) |img| {
+            if (!clipboard.hasImageTokenId(draft, img.id)) continue;
+            if (self.attachments.items.len >= MAX_ATTACHMENTS) break;
+            var duplicate = false;
+            for (self.attachments.items) |att| {
+                if (att.token_id) |id| {
+                    if (id == img.id) duplicate = true;
+                }
+            }
+            if (duplicate) continue;
+            const label = std.fmt.allocPrint(self.a, "clipboard.{s}", .{extForMime(img.mime)}) catch "clipboard.png";
+            switch (buildAttachment(self.io, self.a, max, self.session_dir, img.data, label)) {
+                .ok => |att_in| {
+                    var att = att_in;
+                    att.token_id = img.id;
+                    self.attachments.append(self.a, att) catch continue;
+                    if (img.id >= self.next_image_id) self.next_image_id = img.id + 1;
+                },
+                .err => {},
+            }
+        }
+    }
 
     fn workdir(self: *const UiCtx) []const u8 {
         return self.agent.cfg.text("workdir") orelse self.cwd;
@@ -1517,13 +1644,22 @@ const UiCtx = struct {
         self.files.setRoot(self.agent.cfg.text("workdir") orelse self.cwd);
         self.session_dir = new_dir;
         self.fresh.* = isFreshAgent(self.agent);
-        self.attachments.clearRetainingCapacity();
+        self.clearAttachments();
         self.prefill.* = null;
         self.tctx.resetForSessionSwitch();
         replayHistory(self.tctx, new_dir);
         return true;
     }
 };
+
+const PasteImageCtx = struct {
+    ui: *UiCtx,
+};
+
+fn pasteImageCallback(ctx: *anyopaque) tui_input.PasteImageResult {
+    const p: *PasteImageCtx = @ptrCast(@alignCast(ctx));
+    return p.ui.pasteClipboardImage();
+}
 
 fn isFreshAgent(ag: *const agent_mod.Agent) bool {
     if (ag.items != .array) return false;
@@ -1716,13 +1852,24 @@ fn maybeAutoAttach(ui: *UiCtx, text: []const u8) bool {
     return true;
 }
 
-fn attachmentParts(ui: *UiCtx, a: Allocator) ![]J {
-    const parts = try a.alloc(J, ui.attachments.items.len);
-    for (ui.attachments.items, 0..) |att, i| {
+fn attachmentParts(ui: *UiCtx, a: Allocator, text: []const u8) ![]J {
+    var count: usize = 0;
+    for (ui.attachments.items) |att| {
+        if (att.token_id) |id| {
+            if (clipboard.hasImageTokenId(text, id)) count += 1;
+        } else count += 1;
+    }
+    const parts = try a.alloc(J, count);
+    var i: usize = 0;
+    for (ui.attachments.items) |att| {
+        if (att.token_id) |id| {
+            if (!clipboard.hasImageTokenId(text, id)) continue;
+        }
         var p = JS.obj();
         try JS.putStr(a, &p, "type", "input_image");
         try JS.putStr(a, &p, "image_url", att.data_url);
         parts[i] = p;
+        i += 1;
     }
     return parts;
 }
@@ -2495,6 +2642,235 @@ fn handleRace(ui: *UiCtx, rest_in: []const u8) void {
     writeOut(io, "usage: /race [list|review ID|status ID|cancel ID|apply ID yes]\n");
 }
 
+fn copyTextToClipboard(ui: *UiCtx, text: []const u8, what: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const chars = std.unicode.utf8CountCodepoints(text) catch text.len;
+    switch (clipboard.copyText(io, a, text)) {
+        .system => {
+            const msg = std.fmt.allocPrint(a, "Copied the model's {s} ({d} characters).\n", .{ what, chars }) catch "Copied the reply.\n";
+            writeSanitized(io, a, true, msg, 512);
+        },
+        .osc52 => {
+            if (clipboard.osc52(a, text)) |seq| writeOut(io, seq) else |_| {}
+            const msg = std.fmt.allocPrint(a, "Copied the model's {s} ({d} characters; through the terminal's clipboard where it allows that).\n", .{ what, chars }) catch "Copied the reply through the terminal's clipboard.\n";
+            writeSanitized(io, a, true, msg, 512);
+        },
+    }
+}
+
+fn lastCodeBlock(text: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    var block_start: ?usize = null;
+    var last: ?[]const u8 = null;
+    while (i <= text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, i, '\n') orelse text.len;
+        const line = std.mem.trimStart(u8, text[i..nl], " \t");
+        if (std.mem.startsWith(u8, line, "```")) {
+            if (block_start) |bs| {
+                last = text[bs..i];
+                block_start = null;
+            } else if (nl < text.len) {
+                block_start = nl + 1;
+            }
+        }
+        if (nl >= text.len) break;
+        i = nl + 1;
+    }
+    if (block_start) |bs| last = text[bs..];
+    return last;
+}
+
+fn copyReplyCommand(ui: *UiCtx, arg: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    var code = false;
+    var nth: usize = 1;
+    if (std.mem.eql(u8, arg, "code")) {
+        code = true;
+    } else if (arg.len > 0) {
+        nth = std.fmt.parseInt(usize, arg, 10) catch {
+            writeOut(io, "Use /copy, /copy N (the Nth reply from the end) or /copy code.\n");
+            return;
+        };
+        if (nth == 0) {
+            writeOut(io, "Use /copy, /copy N (the Nth reply from the end) or /copy code.\n");
+            return;
+        }
+    }
+    var replies: std.ArrayList([]const u8) = .empty;
+    defer replies.deinit(a);
+    for (export_mod.timeline(io, a, ui.session_dir)) |e| {
+        const said: []const u8 = switch (e) {
+            .assistant => |text| text,
+            .finish => |f| f.summary,
+            else => continue,
+        };
+        if (std.mem.trim(u8, said, " \t\r\n").len > 0) replies.append(a, said) catch {};
+    }
+    if (replies.items.len == 0) {
+        writeOut(io, "No reply to copy yet.\n");
+        return;
+    }
+    if (nth > replies.items.len) {
+        const msg = std.fmt.allocPrint(a, "There {s} {d} repl{s} to copy from.\n", .{ if (replies.items.len == 1) "is" else "are", replies.items.len, if (replies.items.len == 1) "y" else "ies" }) catch "Nothing to copy.\n";
+        writeOut(io, msg);
+        return;
+    }
+    const reply = replies.items[replies.items.len - nth];
+    const which = if (nth == 1)
+        "last reply"
+    else
+        std.fmt.allocPrint(a, "reply {d} from the end", .{nth}) catch "reply";
+    if (code) {
+        const block = lastCodeBlock(reply) orelse {
+            writeOut(io, "No code block in the model's last reply.\n");
+            return;
+        };
+        const what = std.fmt.allocPrint(a, "code block from the {s}", .{which}) catch "code block";
+        copyTextToClipboard(ui, block, what);
+    } else {
+        copyTextToClipboard(ui, reply, which);
+    }
+}
+
+const FoundImage = union(enum) {
+    data_url: []const u8,
+    base64: struct { mime: []const u8, data: []const u8 },
+};
+
+fn lastImageIn(v: J) ?FoundImage {
+    switch (v) {
+        .array => |arr| {
+            var i = arr.items.len;
+            while (i > 0) {
+                i -= 1;
+                if (lastImageIn(arr.items[i])) |found| return found;
+            }
+        },
+        .object => |obj| {
+            const kind = JS.string(v, "type") orelse "";
+            if (std.mem.eql(u8, kind, "input_image") or std.mem.eql(u8, kind, "image_url")) {
+                if (JS.get(v, "image_url")) |iu| {
+                    if (iu == .string and std.mem.startsWith(u8, iu.string, "data:image/")) return .{ .data_url = iu.string };
+                    if (iu == .object) {
+                        if (JS.string(iu, "url")) |url| {
+                            if (std.mem.startsWith(u8, url, "data:image/")) return .{ .data_url = url };
+                        }
+                    }
+                }
+            }
+            if (std.mem.eql(u8, kind, "image")) {
+                if (JS.get(v, "source")) |src| {
+                    if (src == .object) {
+                        const media = JS.string(src, "media_type") orelse "";
+                        if (JS.string(src, "data")) |data| {
+                            if (std.mem.startsWith(u8, media, "image/")) return .{ .base64 = .{ .mime = media, .data = data } };
+                        }
+                    }
+                }
+            }
+            var it = obj.iterator();
+            while (it.next()) |entry| {
+                if (JS.string(v, "text") != null and std.mem.eql(u8, entry.key_ptr.*, "text")) continue;
+                if (lastImageIn(entry.value_ptr.*)) |found| return found;
+            }
+        },
+        else => {},
+    }
+    return null;
+}
+
+fn decodeFoundImage(ui: *UiCtx, found: FoundImage) ?struct { bytes: []u8, mime: []const u8 } {
+    const a = ui.a;
+    const max = maxImageBytes(ui.agent);
+    if (max == 0) return null;
+    switch (found) {
+        .data_url => |url| {
+            const du = providers.dataUrl(url) orelse return null;
+            if (!allowedImageMime(du.media)) return null;
+            const size = std.base64.standard.Decoder.calcSizeForSlice(du.data) catch return null;
+            if (size == 0 or size > max) return null;
+            const bytes = a.alloc(u8, size) catch return null;
+            std.base64.standard.Decoder.decode(bytes, du.data) catch return null;
+            const mime = detectImageMime(bytes) orelse return null;
+            return .{ .bytes = bytes, .mime = mime };
+        },
+        .base64 => |b| {
+            if (!allowedImageMime(b.mime)) return null;
+            const size = std.base64.standard.Decoder.calcSizeForSlice(b.data) catch return null;
+            if (size == 0 or size > max) return null;
+            const bytes = a.alloc(u8, size) catch return null;
+            std.base64.standard.Decoder.decode(bytes, b.data) catch return null;
+            const mime = detectImageMime(bytes) orelse return null;
+            return .{ .bytes = bytes, .mime = mime };
+        },
+    }
+}
+
+fn copyImageCommand(ui: *UiCtx, arg: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const max = maxImageBytes(ui.agent);
+    if (max == 0) {
+        writeOut(io, "Image attachments are disabled (image_max_bytes <= 0).\n");
+        return;
+    }
+    var bytes: []const u8 = "";
+    var mime: []const u8 = "";
+    if (arg.len > 0) {
+        const path = normalizeAttachPath(arg);
+        const full = if (std.fs.path.isAbsolute(path)) path else (std.fs.path.join(a, &.{ ui.workdir(), path }) catch {
+            writeOut(io, "Could not read that image path.\n");
+            return;
+        });
+        const st = Io.Dir.cwd().statFile(io, full, .{}) catch {
+            writeOut(io, "Could not open that image file.\n");
+            return;
+        };
+        if (st.kind != .file) {
+            writeOut(io, "That path is not a regular image file.\n");
+            return;
+        }
+        if (st.size > max) {
+            writeOut(io, "That image is above the image_max_bytes limit.\n");
+            return;
+        }
+        const data = fsutil.readFile(io, a, full, max) orelse {
+            writeOut(io, "Could not read that image file.\n");
+            return;
+        };
+        mime = detectImageMime(data) orelse {
+            writeOut(io, "That file is not a PNG, JPEG, GIF or WebP image.\n");
+            return;
+        };
+        bytes = data;
+    } else if (ui.attachments.items.len > 0) {
+        const att = ui.attachments.items[ui.attachments.items.len - 1];
+        if (fsutil.readFile(io, a, att.saved_path, max)) |data| {
+            bytes = data;
+            mime = detectImageMime(data) orelse att.mime;
+        } else if (decodeFoundImage(ui, .{ .data_url = att.data_url })) |decoded| {
+            bytes = decoded.bytes;
+            mime = decoded.mime;
+        }
+    } else if (lastImageIn(ui.agent.items)) |found| {
+        if (decodeFoundImage(ui, found)) |decoded| {
+            bytes = decoded.bytes;
+            mime = decoded.mime;
+        }
+    }
+    if (bytes.len == 0 or mime.len == 0) {
+        writeOut(io, "No image to copy: attach one first or use /copy image PATH.\n");
+        return;
+    }
+    if (clipboard.copyImage(io, a, bytes, mime)) {
+        writeOut(io, "Copied the image to the clipboard.\n");
+    } else {
+        writeOut(io, "Could not copy the image to the system clipboard (install wl-copy or xclip, or use an image clipboard tool on macOS).\n");
+    }
+}
+
 const SlashOutcome = enum { handled, quit, not_command };
 
 fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
@@ -2508,7 +2884,17 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
         }
         writeOut(io, "Type a message and press Enter. / opens commands (Tab completes, ↑↓ selects, Esc closes).\n");
         writeOut(io, "Keys: ↑/↓ history (or move between lines) · Alt/Ctrl/Shift-Enter or Ctrl-J new line · Ctrl-R search sent history · Alt-P model · Ctrl-G $EDITOR · Ctrl-O expand/collapse thinking (or full tool output) · Ctrl-L redraw · Ctrl-Z suspend · Ctrl-C clears/again quits · Ctrl-D quits · Esc again clears or rewinds.\n");
-        writeOut(io, "Images: paste a PNG/JPEG/GIF/WebP path or use /attach PATH (up to 8 per message).\n");
+        writeOut(io, "Images: Ctrl-V pastes the clipboard image; paste a PNG/JPEG/GIF/WebP path, use /attach PATH, or /copy image [PATH] (up to 8 per message).\n");
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/copy") or std.mem.startsWith(u8, trimmed, "/copy ")) {
+        const arg = if (trimmed.len > "/copy".len) std.mem.trim(u8, trimmed["/copy".len..], " \t") else "";
+        if (std.mem.eql(u8, arg, "image") or std.mem.startsWith(u8, arg, "image ")) {
+            const path_arg = if (arg.len > "image".len) std.mem.trim(u8, arg["image".len..], " \t") else "";
+            copyImageCommand(ui, path_arg);
+        } else {
+            copyReplyCommand(ui, arg);
+        }
         return .handled;
     }
     if (std.mem.eql(u8, trimmed, "/status")) {
@@ -2880,6 +3266,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         .overrides = overrides,
     };
     defer printSessionSaved(io, a, ui.session_dir, tctx.theme);
+    var paste_ctx = PasteImageCtx{ .ui = &ui };
 
     var first_message: ?[]const u8 = args.first;
     while (true) {
@@ -2902,6 +3289,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 .files = &file_index,
                 .thought = tctx.thoughtView(),
                 .focused = tctx.terminal_focused,
+                .paste_image = .{ .ctx = &paste_ctx, .paste = pasteImageCallback },
             })) {
                 .eof => {
                     writeOut(io, "\n");
@@ -2948,7 +3336,8 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             fresh = false;
         }
 
-        const parts = attachmentParts(&ui, a) catch &.{};
+        const parts = attachmentParts(&ui, a, trimmed) catch &.{};
+        ui.clearAttachments();
         var snaps = snapshotFor(&ui);
         const label = snapshotLabel(a, trimmed);
         const commit_id = snaps.checkpoint(label);
@@ -2956,6 +3345,8 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         const effort_name = agent.cfg.text("reasoning_effort") orelse "";
         tctx.beginTurn(model_name, effort_name);
         var turn_input = TurnInput.init(&agent, &history);
+        turn_input.image_max_bytes = maxImageBytes(&agent);
+        turn_input.next_image_id = ui.next_image_id;
         tctx.turn_input = &turn_input;
         tctx.startTurnInput(&turn_input);
         var res = agent.submitParts(final_message, parts);
@@ -3008,6 +3399,9 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         for (turn_input.deferred.items) |cmd| {
             if (a.dupe(u8, cmd)) |copy| deferred_cmds.append(a, copy) catch {} else |_| {}
         }
+        if (draft_copy) |draft| {
+            if (!rewind_after) ui.adoptTurnImages(&turn_input, draft);
+        }
         turn_input.deinit();
         tctx.flushAll();
         tctx.paintLive();
@@ -3037,7 +3431,6 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 .err => {},
             }
         }
-        attachments.clearRetainingCapacity();
         switch (res) {
             .ok => |o| {
                 const done = std.mem.eql(u8, o.status, "replied") or std.mem.eql(u8, o.status, "done");
@@ -3642,4 +4035,27 @@ test "session saved summary names the active session id" {
     const a = arena.allocator();
     const line = try sessionSavedText(a, "/tmp/freehand/sessions/20261220-124957-a77cfb");
     try std.testing.expectEqualStrings("Session saved · zhand -c resumes it here (or --resume 20261220-124957-a77cfb)", line);
+}
+
+test "copy helpers find the last code block and transcript image" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = "intro\n```zig\nconst first = 1;\n```\nmid\n```\nconst last = 2;\n```\n";
+    try std.testing.expectEqualStrings("const last = 2;\n", lastCodeBlock(text).?);
+    try std.testing.expect(lastCodeBlock("no fence here") == null);
+
+    var items = try JS.parse(a, "[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAAA\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"BBBB\"}}]}]");
+    switch (lastImageIn(items).?) {
+        .base64 => |b| {
+            try std.testing.expectEqualStrings("image/jpeg", b.mime);
+            try std.testing.expectEqualStrings("BBBB", b.data);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    items = try JS.parse(a, "[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AAAA\"}]}]");
+    switch (lastImageIn(items).?) {
+        .data_url => |url| try std.testing.expectEqualStrings("data:image/png;base64,AAAA", url),
+        else => return error.TestUnexpectedResult,
+    }
 }

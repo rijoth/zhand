@@ -24,7 +24,7 @@ const sandbox = @import("sandbox.zig");
 const permissions = @import("permissions.zig");
 const scheduler = @import("scheduler.zig");
 
-pub const VERSION = "0.2.0";
+pub const VERSION = "0.2.1";
 pub const PROTOCOL_VERSION = "1.0";
 pub const MAX_LINE: usize = 1024 * 1024;
 

@@ -9,7 +9,8 @@
   `transcript.zig`/`compaction.zig` over the dynamic JSON values (provider-native item shapes are preserved losslessly
   in transcripts), `pricing.zig`, `failures.zig`, `settings.zig`, `session.zig`.
 - **Ports/adapters**: `providers/*` (HTTP transport, SSE, Responses/Anthropic/Chat codecs, converters), `process.zig`
-  (child spawn/wait/timeout/process-group kill), `hooks.zig`, `shellenv.zig`, `mcp.zig` (stdio/HTTP/daemon), `auth.zig`
+  (child spawn/wait/timeout/process-group kill), `clipboard.zig` (bounded system clipboard image read and text/image copy
+  through `wl-paste`/`xclip`/macOS `osascript` or OSC 52 fallback), `hooks.zig`, `shellenv.zig`, `mcp.zig` (stdio/HTTP/daemon), `auth.zig`
   (credential store + OAuth), `models.zig` (catalog cache), `trace.zig` (content-addressed call trace), `snapshots.zig`
   (Git plumbing outside the project repo), `terminals.zig` (POSIX PTY).
 - **Application/runtime**: `agent.zig` (single-agent turn state machine, recovery, compaction orchestration, editable
@@ -23,6 +24,10 @@
   record bound by SHA-256 to session+agent+tool+canonical arguments. TUI prompts synchronously; headless/web/SDK wait
   on the broker while `approvals` CLI, legacy `/api/approvals`, API v1 `/api/v1/approvals`, or `/approval.js` resolve it.
   `agents.zig` intersects child/racer definition policies (declared tools/read-only/permissions) before workspace creation.
+  `skills.zig` parses skill front matter and optional invocation metadata (`arguments`, `permissions`,
+  `allowed-tools`); with the opt-in `skill_tools` gate the agent exposes `invoke_skill`, renders the body with
+  single-pass argument substitution, and intersects the skill's policy layer into the tool gate and parallel-read
+  eligibility for the rest of that turn. Skill metadata can only restrict; malformed metadata fails closed.
 - **Phase 8-10 extensions (opt-in)**: `features.zig` gates (including `parallel_read`); `scheduler.zig` bounded task/allocator helpers; `tools.zig` typed built-ins/MCP registry;
   `sandbox.zig` Linux Landlock/seccomp wrapper; `gitutil.zig` hardened Git; `agents.zig` bounded logical agent manager,
   hierarchical budgets, mailboxes, managed worktree/copy bindings and leases, persisted definitions, explicit resume
