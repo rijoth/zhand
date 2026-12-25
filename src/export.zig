@@ -632,7 +632,7 @@ pub fn exportHtml(io: Io, a: Allocator, dir: []const u8) ![]u8 {
         try body_joined.appendSlice(a, o);
     }
     const minutes = try core.localTime(core.now()).minutes(a);
-    return std.fmt.allocPrint(a, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{s} · Freehand</title><style>{s}</style></head><body><main>{s}{s}<footer>Exported from zhand 0.2.2 on {s} · session {s}</footer></main></body></html>\n", .{
+    return std.fmt.allocPrint(a, "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{s} · Freehand</title><style>{s}</style></head><body><main>{s}{s}<footer>Exported from zhand 0.2.3 on {s} · session {s}</footer></main></body></html>\n", .{
         try esc(a, title), CSS, head, body_joined.items, try esc(a, minutes), try esc(a, dir_name),
     });
 }

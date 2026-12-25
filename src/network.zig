@@ -14,7 +14,7 @@ const env = @import("env.zig");
 const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
 
-const VERSION = "0.2.2";
+const VERSION = "0.2.3";
 const HostName = Io.net.HostName;
 const IpAddress = Io.net.IpAddress;
 const Ip4Address = Io.net.Ip4Address;
@@ -2000,7 +2000,7 @@ test "webfetch sends a bounded request and marks, sanitizes and truncates untrus
     const req = h.ctx.requests.items[0];
     try std.testing.expect(std.mem.startsWith(u8, req, "GET /doc?x=1 HTTP/1.1\r\n"));
     try std.testing.expect(std.mem.indexOf(u8, req, "Host: public.test:8080\r\n") != null);
-    try std.testing.expect(std.mem.indexOf(u8, req, "User-Agent: zhand/0.2.2\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req, "User-Agent: zhand/0.2.3\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, req, "Accept-Encoding: gzip, deflate\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, req, "Connection: close\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, req, "Authorization:") == null);

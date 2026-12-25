@@ -4,7 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
-pub const version = "0.2.2";
+pub const version = "0.2.3";
 
 // ---- cancellation ------------------------------------------------------------------------------------------- //
 

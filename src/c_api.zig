@@ -9,7 +9,7 @@ pub export fn zhand_abi_version() callconv(.c) u32 {
 }
 
 pub export fn zhand_version() callconv(.c) [*:0]const u8 {
-    return "0.2.2";
+    return "0.2.3";
 }
 
 pub export fn zhand_call_json(method: [*:0]const u8, params_json: [*:0]const u8) callconv(.c) ?[*:0]u8 {
@@ -40,6 +40,6 @@ test "C ABI call_json ping and free" {
     defer zhand_free(@constCast(res));
     const text = std.mem.span(@as([*:0]const u8, res));
     try std.testing.expect(std.mem.indexOf(u8, text, "\"ok\":true") != null);
-    try std.testing.expectEqualStrings("0.2.2", std.mem.span(zhand_version()));
+    try std.testing.expectEqualStrings("0.2.3", std.mem.span(zhand_version()));
     try std.testing.expectEqual(@as(u32, 1), zhand_abi_version());
 }
