@@ -46,7 +46,7 @@ Model/profile flags: `--model`, `--effort low|medium|high|xhigh|max`, `--provide
 `openai-chat`, or a named preset: `openai`, `openrouter`, `gemini`, `deepseek`, `kimi`/`kimi-cn`, `qwen`/`qwen-cn`, `zai`,
 `zhipu`, `minimax`/`minimax-cn`, `xai`, `groq`, `mistral`, `opencode`, `opencode-go`, `chatgpt`, `ollama`, `lmstudio`, `vllm`, `custom`: presets fill the
 endpoint, key variable, default model and auth; see [`docs/PROVIDERS.md`](docs/PROVIDERS.md)), `--api-base`, `--api-key-env`.
-Sessions live in `$FREEHAND_HOME` (default `~/.freehand`), in the FreeHand-compatible layout:
+Sessions live in `$FREEHAND_HOME` (default `~/.config/zhand`, falling back to a pre-existing `~/.freehand` when `~/.config/zhand` is absent), in the FreeHand-compatible layout:
 `prompt.md`, `config.json`, `session.json`, `transcript.json`, `task.md`, `messages.json`, `snapshots.json`,
 `log/{journal.jsonl,harness.log,outputs/,result.md}`, `.state/{meta.json,transcript.last_good.json,session.lock}`,
 and the call trace beside the session in `trace/<id>/` (`blobs.jsonl`, `requests.jsonl`).

@@ -141,6 +141,29 @@ test "utf8 lossy decoding and json serialization survive invalid bytes" {
     try std.testing.expect(std.mem.indexOf(u8, std.fs.path.basename(sock), "srv_name-") != null);
 }
 
+test "home defaults to .config/zhand with .freehand fallback" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try tmpPath(a, "home");
+    defer fsutil.removeTree(io, base);
+    fsutil.makePath(io, base);
+
+    const zhand_path = try std.fs.path.join(a, &.{ base, ".config", "zhand" });
+    const legacy_path = try std.fs.path.join(a, &.{ base, ".freehand" });
+
+    // Neither directory exists: new default wins.
+    try std.testing.expectEqualStrings(zhand_path, try env.homeForBase(a, base));
+
+    // Only the legacy directory exists: fall back to it.
+    fsutil.makePath(io, legacy_path);
+    try std.testing.expectEqualStrings(legacy_path, try env.homeForBase(a, base));
+
+    // Both exist: .config/zhand takes precedence.
+    fsutil.makePath(io, zhand_path);
+    try std.testing.expectEqualStrings(zhand_path, try env.homeForBase(a, base));
+}
+
 test "config defaults and overlay preserve unknown keys" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

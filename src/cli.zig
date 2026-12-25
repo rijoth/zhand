@@ -26,7 +26,7 @@ pub const USAGE =
     \\usage: zhand [MESSAGE | -p TASK] [--json] [-c | --resume [SESSION]] [--fork] [--model MODEL] [--effort LEVEL]
     \\                 [--provider NAME] [--api-base URL] [--api-key-env NAME]
     \\
-    \\A coding agent harness: one loop, one bash tool. Sessions live in $FREEHAND_HOME (default ~/.freehand).
+    \\A coding agent harness: one loop, one bash tool. Sessions live in $FREEHAND_HOME (default ~/.config/zhand, or ~/.freehand when present).
     \\
     \\  MESSAGE                without -p: the interactive session, starting with MESSAGE
     \\  -p, --print TASK       run TASK headless; activity goes to stderr, the final reply to stdout (`-p -` reads stdin)
