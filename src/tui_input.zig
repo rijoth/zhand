@@ -3105,6 +3105,11 @@ pub const PickerItem = struct {
 pub const PICKER_ROWS: usize = 10;
 
 pub fn renderPicker(a: Allocator, title: []const u8, items: []const PickerItem, at: usize, width_in: usize) ![]u8 {
+    return renderPickerWithSubtitle(a, title, "", items, at, width_in);
+}
+
+/// Like `renderPicker`, with an optional dim subtitle under the title (one line per newline).
+pub fn renderPickerWithSubtitle(a: Allocator, title: []const u8, subtitle: []const u8, items: []const PickerItem, at: usize, width_in: usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     const width = @max(width_in, 24);
@@ -3113,6 +3118,16 @@ pub fn renderPicker(a: Allocator, title: []const u8, items: []const PickerItem, 
     try out.appendSlice(a, "\r\x1b[?25l\x1b[J\x1b[1m");
     try out.appendSlice(a, safe_title);
     try out.appendSlice(a, "\x1b[0m");
+    if (subtitle.len > 0) {
+        var lines = std.mem.splitScalar(u8, subtitle, '\n');
+        while (lines.next()) |raw_line| {
+            const safe_line = try render.oneLine(a, raw_line, width -| 4);
+            defer a.free(safe_line);
+            try out.appendSlice(a, "\n  \x1b[2m");
+            try out.appendSlice(a, safe_line);
+            try out.appendSlice(a, "\x1b[0m");
+        }
+    }
     if (items.len == 0) {
         try out.appendSlice(a, "\n  (no choices)\n\x1b[2m Esc cancel\x1b[0m");
         return out.toOwnedSlice(a);
@@ -3171,10 +3186,10 @@ fn pickerMoveUp(io: Io, lines: usize) void {
     stdoutWrite(io, seq);
 }
 
-fn drawPicker(io: Io, title: []const u8, items: []const PickerItem, at: usize, drawn_lines: *usize) void {
+fn drawPicker(io: Io, title: []const u8, subtitle: []const u8, items: []const PickerItem, at: usize, drawn_lines: *usize) void {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
-    const frame = renderPicker(arena.allocator(), title, items, at, terminalWidth()) catch return;
+    const frame = renderPickerWithSubtitle(arena.allocator(), title, subtitle, items, at, terminalWidth()) catch return;
     pickerMoveUp(io, drawn_lines.*);
     stdoutWrite(io, frame);
     drawn_lines.* = pickerLines(frame);
@@ -3209,6 +3224,11 @@ pub fn pick(io: Io, a: Allocator, title: []const u8, items: []const PickerItem) 
 
 /// Like `pick`, with the initial selection at `initial` (clamped to the list).
 pub fn pickAt(io: Io, a: Allocator, title: []const u8, items: []const PickerItem, initial: usize) ?usize {
+    return pickAtWithSubtitle(io, a, title, "", items, initial);
+}
+
+/// Like `pickAt`, with an optional dim subtitle printed under the title.
+pub fn pickAtWithSubtitle(io: Io, a: Allocator, title: []const u8, subtitle: []const u8, items: []const PickerItem, initial: usize) ?usize {
     if (items.len == 0) {
         stdoutWrite(io, "No choices.\n");
         return null;
@@ -3216,6 +3236,10 @@ pub fn pickAt(io: Io, a: Allocator, title: []const u8, items: []const PickerItem
     if (!isTty()) {
         stdoutWrite(io, title);
         stdoutWrite(io, "\n");
+        if (subtitle.len > 0) {
+            stdoutWrite(io, subtitle);
+            stdoutWrite(io, "\n");
+        }
         const shown = @min(items.len, 30);
         for (items[0..shown], 0..) |it, i| {
             const line = if (it.detail.len > 0)
@@ -3236,7 +3260,7 @@ pub fn pickAt(io: Io, a: Allocator, title: []const u8, items: []const PickerItem
     var at: usize = @min(initial, items.len - 1);
     var chunk: [128]u8 = undefined;
     var drawn_lines: usize = 0;
-    drawPicker(io, title, items, at, &drawn_lines);
+    drawPicker(io, title, subtitle, items, at, &drawn_lines);
     while (true) {
         const n = readBytes(&chunk) orelse {
             closePicker(io, drawn_lines);
@@ -3271,7 +3295,7 @@ pub fn pickAt(io: Io, a: Allocator, title: []const u8, items: []const PickerItem
                 },
             };
         }
-        drawPicker(io, title, items, at, &drawn_lines);
+        drawPicker(io, title, subtitle, items, at, &drawn_lines);
     }
 }
 
@@ -3940,6 +3964,23 @@ test "picker renders selection and scroll position" {
     try testing.expect(std.mem.indexOf(u8, frame, "item-12") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "13 of 15") != null);
     try testing.expect(std.mem.indexOf(u8, frame, "item-0") == null);
+}
+
+test "choice picker renders subtitle lines and the selected row" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const items = [_]PickerItem{
+        .{ .label = "Yes, I trust this folder", .detail = "its AGENTS.md and project skills are loaded" },
+        .{ .label = "No", .detail = "its AGENTS.md and project skills are left out" },
+    };
+    const frame = try renderPickerWithSubtitle(a, "Do you trust the files in this folder?", "/work/repo\nEither way, commands run with your permissions", &items, 1, 100);
+    try testing.expect(std.mem.indexOf(u8, frame, "Do you trust the files in this folder?") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "/work/repo") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "commands run with your permissions") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "❯ \x1b[1mNo") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "Yes, I trust this folder") != null);
+    try testing.expect(std.mem.indexOf(u8, frame, "its AGENTS.md and project skills are left out") != null);
 }
 
 test "filterable picker searches labels and details, navigates and accepts typed values" {

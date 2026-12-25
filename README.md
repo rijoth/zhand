@@ -112,7 +112,9 @@ Interfaces and tools:
 
 - CLI parser/dispatch, headless text and `--json` schema 1, resume/continue/fork/overrides, stdin task, runtime mode,
   account/sessions/trace/stats/skills commands, `_oneshot` worker for titles/suggestions.
-- Inline interactive terminal session (functional streaming loop with raw-mode input when on a TTY): bounded prompt
+- Inline interactive terminal session (functional streaming loop with raw-mode input when on a TTY): first-run
+  project trust yes/no prompt before a new session in an untrusted folder (saves the answer, Esc backs out without
+  creating a session, resumed sessions skip it), bounded prompt
   history and reference filterable Ctrl-R history picker, UTF-8/CJK cell-width wrapped multiline editing (Alt/Ctrl/Shift-Enter
   or Ctrl-J new lines, backslash-Enter continuation, word/line motions, Ctrl-A/E/B/F/H/K/U/W, Alt-Backspace, Home/End),
   bracketed paste, reference-style

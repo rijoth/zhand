@@ -446,7 +446,22 @@ fn spawnPtyTui(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_a
     return spawnPtyTuiEnv(a, home, work, extra_args, &.{});
 }
 
+/// Spawns with trust pre-seeded so legacy interaction tests bypass the first-run prompt.
 fn spawnPtyTuiEnv(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_args: []const []const u8, extra_env: []const [2][]const u8) !PtyProc {
+    const tk = @import("zhand");
+    const old = tk.env.test_home_override;
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = old;
+    try tk.settings.setTrust(std.testing.io, a, work, true);
+    return spawnPtyTuiRawEnv(a, home, work, extra_args, extra_env);
+}
+
+/// Spawns without pre-seeding trust (for first-run prompt tests).
+fn spawnPtyTuiUnseeded(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_args: []const []const u8) !PtyProc {
+    return spawnPtyTuiRawEnv(a, home, work, extra_args, &.{});
+}
+
+fn spawnPtyTuiRawEnv(a: std.mem.Allocator, home: []const u8, work: []const u8, extra_args: []const []const u8, extra_env: []const [2][]const u8) !PtyProc {
     var master: c_int = 0;
     var slave: c_int = 0;
     if (openpty(&master, &slave, null, null, null) != 0) return error.SkipZigTest;
@@ -505,6 +520,21 @@ fn listSessionNames(a: std.mem.Allocator, io: Io, home: []const u8, out: *std.Ar
             return std.mem.lessThan(u8, x, y);
         }
     }.less);
+}
+
+fn findSessionForCwd(a: std.mem.Allocator, io: Io, home: []const u8, cwd: []const u8) !?[]const u8 {
+    const tk = @import("zhand");
+    const base = try std.fs.path.join(a, &.{ home, "sessions" });
+    var dir = Io.Dir.cwd().openDir(io, base, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory) continue;
+        const path = try std.fs.path.join(a, &.{ base, entry.name });
+        const data = tk.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ path, "session.json" })) orelse continue;
+        if (std.mem.eql(u8, JS.string(data, "cwd") orelse "", cwd)) return path;
+    }
+    return null;
 }
 
 fn makeSession(io: Io, a: std.mem.Allocator, work: []const u8, title: []const u8, asked: i64, turns: i64) ![]const u8 {
@@ -794,6 +824,13 @@ test "interactive TUI shows, filters and completes the slash command menu" {
     defer @import("zhand").fsutil.removeTree(io, work);
     @import("zhand").fsutil.makePath(io, home);
     @import("zhand").fsutil.makePath(io, work);
+    {
+        const tk = @import("zhand");
+        const old = tk.env.test_home_override;
+        tk.env.test_home_override = home;
+        defer tk.env.test_home_override = old;
+        try tk.settings.setTrust(io, a, work, true);
+    }
 
     var master: c_int = 0;
     var slave: c_int = 0;
@@ -878,6 +915,129 @@ test "interactive TUI shows, filters and completes the slash command menu" {
     const code = try ptyWaitExit(pid, master, &buf, a, 5000);
     reaped = true;
     try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "interactive TUI first-run trust prompt saves choices and cancels cleanly" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-trust-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    tk.env.test_home_override = home;
+    defer tk.env.test_home_override = null;
+    const work_cancel = try std.fmt.allocPrint(a, "/tmp/zhand-conf-trust-cancel-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work_cancel);
+    const work_no = try std.fmt.allocPrint(a, "/tmp/zhand-conf-trust-no-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work_no);
+    const work_yes = try std.fmt.allocPrint(a, "/tmp/zhand-conf-trust-yes-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work_yes);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work_cancel);
+    tk.fsutil.makePath(io, work_no);
+    tk.fsutil.makePath(io, work_yes);
+
+    const prompt_title = "Do you trust the files in this folder?";
+    const project_note = "commands run with your permissions: zhand has no sandbox by default";
+
+    // Backing out with Esc exits cleanly without a session or a saved answer.
+    {
+        var pty = try spawnPtyTuiUnseeded(a, home, work_cancel, &.{});
+        defer pty.cleanup();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        const mark: usize = 0;
+        try ptyExpect(pty.master, &buf, a, prompt_title, mark, 5000);
+        try ptyExpect(pty.master, &buf, a, "Yes, I trust this folder", mark, 3000);
+        try ptyExpect(pty.master, &buf, a, "its AGENTS.md and project skills are loaded", mark, 3000);
+        try ptyExpect(pty.master, &buf, a, "its AGENTS.md and project skills are left out", mark, 3000);
+        try ptyExpect(pty.master, &buf, a, work_cancel, mark, 3000);
+        try ptyExpect(pty.master, &buf, a, project_note, mark, 3000);
+        ptySend(pty.master, "\x1b");
+        const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+        pty.reaped = true;
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expect(tk.settings.trust(io, a, work_cancel) == null);
+        try std.testing.expect((try findSessionForCwd(a, io, home, work_cancel)) == null);
+    }
+
+    // Choosing No saves untrusted, creates the session with project instructions off, and
+    // the stored answer suppresses the prompt on later runs.
+    {
+        var pty = try spawnPtyTuiUnseeded(a, home, work_no, &.{});
+        defer pty.cleanup();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        var mark: usize = 0;
+        try ptyExpect(pty.master, &buf, a, prompt_title, mark, 5000);
+        mark = buf.items.len;
+        ptySend(pty.master, "\x1b[B\r");
+        try ptyExpect(pty.master, &buf, a, "› ", mark, 10000);
+        ptySend(pty.master, "/quit\r");
+        const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+        pty.reaped = true;
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expectEqual(@as(?bool, false), tk.settings.trust(io, a, work_no));
+        const dir_no = (try findSessionForCwd(a, io, home, work_no)) orelse return error.TestUnexpectedResult;
+        const cfg_no = tk.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ dir_no, "config.json" })) orelse return error.TestUnexpectedResult;
+        const pi_no = JS.get(cfg_no, "project_instructions") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(pi_no == .bool and !pi_no.bool);
+
+        var pty2 = try spawnPtyTuiUnseeded(a, home, work_no, &.{});
+        defer pty2.cleanup();
+        var buf2: std.ArrayList(u8) = .empty;
+        defer buf2.deinit(a);
+        const mark2: usize = 0;
+        try ptyExpect(pty2.master, &buf2, a, "› ", mark2, 5000);
+        try std.testing.expect(std.mem.indexOf(u8, buf2.items, prompt_title) == null);
+        ptySend(pty2.master, "/quit\r");
+        const code2 = try ptyWaitExit(pty2.pid, pty2.master, &buf2, a, 5000);
+        pty2.reaped = true;
+        try std.testing.expectEqual(@as(u8, 0), code2);
+    }
+
+    // Choosing the default Yes saves trusted and creates the session with project instructions on.
+    {
+        var pty = try spawnPtyTuiUnseeded(a, home, work_yes, &.{});
+        defer pty.cleanup();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        var mark: usize = 0;
+        try ptyExpect(pty.master, &buf, a, prompt_title, mark, 5000);
+        mark = buf.items.len;
+        ptySend(pty.master, "\r");
+        try ptyExpect(pty.master, &buf, a, "› ", mark, 10000);
+        ptySend(pty.master, "/quit\r");
+        const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+        pty.reaped = true;
+        try std.testing.expectEqual(@as(u8, 0), code);
+        try std.testing.expectEqual(@as(?bool, true), tk.settings.trust(io, a, work_yes));
+        const dir_yes = (try findSessionForCwd(a, io, home, work_yes)) orelse return error.TestUnexpectedResult;
+        const cfg_yes = tk.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ dir_yes, "config.json" })) orelse return error.TestUnexpectedResult;
+        const pi_yes = JS.get(cfg_yes, "project_instructions") orelse return error.TestUnexpectedResult;
+        try std.testing.expect(pi_yes == .bool and pi_yes.bool);
+    }
+
+    // Resuming an existing session in an untrusted folder does not prompt.
+    {
+        const work_resume = try std.fmt.allocPrint(a, "/tmp/zhand-conf-trust-resume-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+        defer tk.fsutil.removeTree(io, work_resume);
+        tk.fsutil.makePath(io, work_resume);
+        _ = try makeSession(io, a, work_resume, "Resumable", 100, 1);
+        var pty = try spawnPtyTuiUnseeded(a, home, work_resume, &.{"-c"});
+        defer pty.cleanup();
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(a);
+        const mark: usize = 0;
+        try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+        try std.testing.expect(std.mem.indexOf(u8, buf.items, prompt_title) == null);
+        ptySend(pty.master, "/quit\r");
+        const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+        pty.reaped = true;
+        try std.testing.expectEqual(@as(u8, 0), code);
+    }
 }
 
 test "interactive TUI resizing the terminal resets the live region and redraws the composer" {

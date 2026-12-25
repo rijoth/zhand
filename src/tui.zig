@@ -2050,6 +2050,18 @@ fn pickThinking(ui: *UiCtx) void {
     applyThinking(ui, modes[idx]);
 }
 
+/// The first time in a folder: whether the person trusts what is in it (null when they back out).
+fn askTrust(io: Io, a: Allocator, cwd: []const u8) ?bool {
+    const key = settings.projectKey(io, a, cwd);
+    const subtitle = std.fmt.allocPrint(a, "{s}\nEither way, commands run with your permissions: zhand has no sandbox by default. Use a container for code you do not trust.", .{key}) catch "";
+    const items = [_]tui_input.PickerItem{
+        .{ .label = "Yes, I trust this folder", .detail = "its AGENTS.md and project skills are loaded" },
+        .{ .label = "No", .detail = "its AGENTS.md and project skills are left out" },
+    };
+    const picked = tui_input.pickAtWithSubtitle(io, a, "Do you trust the files in this folder?", subtitle, &items, 0) orelse return null;
+    return picked == 0;
+}
+
 fn trustedProject(cfg: J) bool {
     if (JS.get(cfg, "project_instructions")) |v| {
         if (v == .bool and !v.bool) return false;
@@ -3466,6 +3478,10 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         }
     }
     if (dir == null) {
+        if (settings.trust(io, a, cwd) == null) {
+            const trusted = askTrust(io, a, cwd) orelse return 0;
+            settings.setTrust(io, a, cwd, trusted) catch {};
+        }
         const created = session.create(io, a, cwd, true, overrides, true) catch |e| session.CreateResult{ .err = @errorName(e) };
         dir = switch (created) {
             .ok => |p| p,
