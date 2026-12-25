@@ -28,6 +28,8 @@ const tui_render = @import("tui_render.zig");
 const gitutil = @import("gitutil.zig");
 const export_mod = @import("export.zig");
 const clipboard = @import("clipboard.zig");
+const mcp_mod = @import("mcp.zig");
+const skills_mod = @import("skills.zig");
 
 const MAX_ATTACHMENTS: usize = 8;
 const MAX_ATTACHMENT_FILE_BYTES: f64 = 20_000_000.0;
@@ -53,6 +55,12 @@ fn thinkingName(mode: ThinkingMode) []const u8 {
 /// settings and the session config can turn it off; neither can force it on against the other.
 fn statusPulseEnabled(tui_settings: J, cfg: *const config.Config) bool {
     return JS.flag(tui_settings, "status_pulse", true) and cfg.flag("status_pulse", true);
+}
+
+fn asciiGlyphsEnabled(tui_settings: J, cfg: *const config.Config) bool {
+    return JS.truthy(JS.get(tui_settings, "ascii_glyphs") orelse .null) or
+        JS.truthy(JS.get(tui_settings, "ascii") orelse .null) or
+        cfg.flag("ascii_glyphs", false) or cfg.flag("ascii", false);
 }
 
 fn takeChars(a: Allocator, s: []const u8, limit: usize) ![]u8 {
@@ -141,6 +149,61 @@ fn statusFromAgent(ag: *const agent_mod.Agent, fallback_workspace: []const u8) t
     // cannot move the workspace scope shown in the persistent footer.
     st.workspace = if (ag.cfg.text("workdir")) |w| (if (w.len > 0) w else fallback_workspace) else fallback_workspace;
     return st;
+}
+
+/// `/usage` summary matching reference `usage()`: model calls, comma-grouped token counts,
+/// cache share and (when known and usage is positive) cost with ChatGPT's API-price marker.
+fn usageText(a: Allocator, meta: J) ![]u8 {
+    const calls = JS.intField(meta, "model_calls");
+    const input = JS.intField(meta, "input_tokens");
+    const cached = JS.intField(meta, "cached_tokens");
+    const output = JS.intField(meta, "output_tokens");
+    const in_s = try agent_mod.commas(a, input);
+    const out_s = try agent_mod.commas(a, output);
+    const cached_s = if (input > 0)
+        try std.fmt.allocPrint(a, " ({d:.0}% cached)", .{100.0 * @as(f64, @floatFromInt(cached)) / @as(f64, @floatFromInt(input))})
+    else
+        "";
+    const cost_known = if (JS.get(meta, "cost_known")) |v| JS.truthy(v) else true;
+    var cost_s: []const u8 = "";
+    if (cost_known and input > 0) {
+        const cost = JS.numberField(meta, "cost_usd") orelse 0.0;
+        cost_s = if (std.mem.eql(u8, JS.string(meta, "auth") orelse "", "chatgpt"))
+            try std.fmt.allocPrint(a, " · ≈${d:.2} at API prices", .{cost})
+        else
+            try std.fmt.allocPrint(a, " · ${d:.2}", .{cost});
+    }
+    return std.fmt.allocPrint(a, "This session: {d} model call{s} · in {s}{s} · out {s}{s}", .{
+        calls, if (calls == 1) "" else "s", in_s, cached_s, out_s, cost_s,
+    });
+}
+
+/// Default `/export` filename uses the active session id; explicit relative paths sit beside the
+/// launch folder and a leading `~` expands to the person's home.
+fn exportTargetPath(a: Allocator, cwd: []const u8, session_dir: []const u8, arg: []const u8, home: []const u8) ![]u8 {
+    if (arg.len == 0) {
+        const name = std.fs.path.basename(session_dir);
+        return std.fs.path.join(a, &.{ cwd, try std.fmt.allocPrint(a, "zhand-{s}.html", .{name}) });
+    }
+    var resolved: []const u8 = arg;
+    if (arg[0] == '~') resolved = if (arg.len == 1) home else try std.fmt.allocPrint(a, "{s}{s}", .{ home, arg[1..] });
+    if (std.fs.path.isAbsolute(resolved)) return a.dupe(u8, resolved);
+    return std.fs.path.join(a, &.{ cwd, resolved });
+}
+
+fn isMarkdownExportPath(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    return std.ascii.eqlIgnoreCase(ext, ".md") or std.ascii.eqlIgnoreCase(ext, ".markdown");
+}
+
+fn tildePath(a: Allocator, path: []const u8, home: []const u8) ![]u8 {
+    if (home.len > 0) {
+        if (std.mem.eql(u8, path, home)) return a.dupe(u8, "~");
+        if (std.mem.startsWith(u8, path, home) and path.len > home.len and path[home.len] == '/') {
+            return std.fmt.allocPrint(a, "~{s}", .{path[home.len..]});
+        }
+    }
+    return a.dupe(u8, path);
 }
 
 fn startupHeaderInfo(io: Io, a: Allocator, ag: *const agent_mod.Agent, cwd: []const u8) tui_render.StartupHeaderInfo {
@@ -2350,6 +2413,160 @@ fn branchSession(ui: *UiCtx) void {
     }
 }
 
+fn renameSession(ui: *UiCtx, arg_raw: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const arg = std.mem.trim(u8, arg_raw, " \t\r\n");
+    if (arg.len == 0) {
+        writeOut(io, "Usage: /rename <title>\n");
+        return;
+    }
+    session.setTitle(io, a, ui.session_dir, arg) catch |e| {
+        const msg = std.fmt.allocPrint(a, "cannot rename: {s}\n", .{@errorName(e)}) catch return;
+        writeSanitizedLine(io, a, false, msg, 2048);
+        return;
+    };
+    const msg = std.fmt.allocPrint(a, "Renamed: {s}\n", .{arg}) catch return;
+    writeSanitizedLine(io, a, true, msg, 4096);
+}
+
+fn openContextEditor(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    const path = std.fs.path.join(a, &.{ ui.session_dir, "transcript.json" }) catch return;
+    const before = fsutil.readFileNoLimit(io, a, path);
+    defer if (before) |bytes| a.free(bytes);
+    const editor_cmd = env.get("VISUAL") orelse env.get("EDITOR") orelse "vi";
+    const shell_cmd = std.fmt.allocPrint(a, "{s} \"$1\"", .{editor_cmd}) catch return;
+    defer a.free(shell_cmd);
+    var child = std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", "-c", shell_cmd, "sh", path },
+        .stdin = .inherit,
+        .stdout = .inherit,
+        .stderr = .inherit,
+    }) catch {
+        const msg = std.fmt.allocPrint(a, "/context failed: cannot run {s}\n", .{editor_cmd}) catch return;
+        writeSanitizedLine(io, a, false, msg, 2048);
+        return;
+    };
+    _ = child.wait(io) catch {
+        const msg = std.fmt.allocPrint(a, "/context failed: cannot run {s}\n", .{editor_cmd}) catch return;
+        writeSanitizedLine(io, a, false, msg, 2048);
+        return;
+    };
+    const after = fsutil.readFileNoLimit(io, a, path);
+    defer if (after) |bytes| a.free(bytes);
+    const unchanged = if (before) |b|
+        (if (after) |af| std.mem.eql(u8, b, af) else false)
+    else
+        after == null;
+    if (unchanged) {
+        writeOut(io, "The context is unchanged.\n");
+    } else {
+        writeOut(io, "Your edits are sent with the next message (an invalid edit is reported and ignored).\n");
+    }
+}
+
+fn exportSession(ui: *UiCtx, arg_raw: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const arg = std.mem.trim(u8, arg_raw, " \t\r\n");
+    const home = env.getOr("HOME", "/root");
+    const target = exportTargetPath(a, ui.cwd, ui.session_dir, arg, home) catch return;
+    const markdown = isMarkdownExportPath(target);
+    const text = (if (markdown) export_mod.exportMarkdown(io, a, ui.session_dir) else export_mod.exportHtml(io, a, ui.session_dir)) catch |e| {
+        const msg = std.fmt.allocPrint(a, "/export failed, {s}: {s}\n", .{ @errorName(e), target }) catch return;
+        writeSanitizedLine(io, a, false, msg, 4096);
+        return;
+    };
+    fsutil.writeFile(io, a, target, text, null) catch |e| {
+        const msg = std.fmt.allocPrint(a, "/export failed, {s}: {s}\n", .{ @errorName(e), target }) catch return;
+        writeSanitizedLine(io, a, false, msg, 4096);
+        return;
+    };
+    const shown = tildePath(a, target, home) catch target;
+    const msg = std.fmt.allocPrint(a, "Saved {s}\n", .{shown}) catch return;
+    writeSanitizedLine(io, a, true, msg, 4096);
+}
+
+fn showUsage(ui: *UiCtx) void {
+    const text = usageText(ui.a, ui.agent.meta) catch return;
+    writeSanitizedLine(ui.io, ui.a, true, text, 4096);
+}
+
+fn applyTheme(ui: *UiCtx, name: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const saved: ?[]const u8 = settings.saveSetting(io, a, "theme", JS.str(name)) catch null;
+    if (saved) |problem| {
+        const msg = std.fmt.allocPrint(a, "cannot save theme: {s}\n", .{problem}) catch return;
+        writeSanitizedLine(io, a, false, msg, 2048);
+    }
+    const loaded = settings.loadSettings(io, a);
+    ui.tctx.theme = tui_render.detectThemeWith(name, asciiGlyphsEnabled(loaded, &ui.agent.cfg));
+    const msg = std.fmt.allocPrint(a, "Theme: {s}\n", .{name}) catch return;
+    writeOut(io, msg);
+}
+
+fn themeCommand(ui: *UiCtx, arg_raw: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const arg = std.mem.trim(u8, arg_raw, " \t\r\n");
+    if (arg.len == 0) {
+        const st = settings.loadSettings(io, a);
+        const current = JS.string(st, "theme") orelse "auto";
+        const msg = std.fmt.allocPrint(a, "Theme: {s} · /theme light, /theme dark or /theme auto\n", .{current}) catch return;
+        writeSanitizedLine(io, a, true, msg, 1024);
+        return;
+    }
+    if (std.mem.eql(u8, arg, "light") or std.mem.eql(u8, arg, "dark") or std.mem.eql(u8, arg, "auto")) {
+        applyTheme(ui, arg);
+        return;
+    }
+    writeOut(io, "/theme takes one of: auto, dark, light\n");
+}
+
+fn listMcpServers(ui: *UiCtx, arg_raw: []const u8) void {
+    const io = ui.io;
+    const a = ui.a;
+    const st = settings.loadSettings(io, a);
+    const found = mcp_mod.servers(a, st) catch return;
+    if (found.len == 0) {
+        writeOut(io, "No MCP servers: `zhand mcp add NAME -- COMMAND` adds one.\n");
+    } else {
+        for (found) |srv| {
+            const desc = mcp_mod.describe(a, srv.spec) catch "";
+            const line = std.fmt.allocPrint(a, "   {s}  {s}\n", .{ srv.name, desc }) catch continue;
+            writeSanitized(io, a, true, line, 4096);
+        }
+    }
+    const arg = std.mem.trim(u8, arg_raw, " \t\r\n");
+    if (arg.len > 0) {
+        const note = std.fmt.allocPrint(a, "`zhand mcp tools {s}` lists a server's tools.\n", .{arg}) catch return;
+        writeSanitized(io, a, true, note, 2048);
+    }
+}
+
+fn listSkills(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    const found = skills_mod.skills(io, a, ui.cwd, trustedProject(ui.agent.cfg.v)) catch return;
+    if (found.len == 0) {
+        writeOut(io, "No skills: `zhand skills` says where they go.\n");
+        return;
+    }
+    var name_w: usize = 0;
+    for (found) |skill| name_w = @max(name_w, tui_render.displayWidth(skill.name) + 2);
+    for (found) |skill| {
+        const width = tui_render.displayWidth(skill.name);
+        const pad_len = name_w -| width;
+        const pad = a.alloc(u8, pad_len) catch continue;
+        @memset(pad, ' ');
+        const line = std.fmt.allocPrint(a, "   {s}{s}  {s}\n", .{ skill.name, pad, skill.description }) catch continue;
+        writeSanitized(io, a, true, line, 8192);
+    }
+}
+
 fn handleLogin(ui: *UiCtx, rest: []const u8) void {
     const io = ui.io;
     const a = ui.a;
@@ -2902,6 +3119,10 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
         writeOut(io, "\n");
         return .handled;
     }
+    if (std.mem.eql(u8, trimmed, "/usage") or std.mem.startsWith(u8, trimmed, "/usage ")) {
+        showUsage(ui);
+        return .handled;
+    }
     if (std.mem.eql(u8, trimmed, "/permissions")) {
         const diag = permissions.diagnosticsJ(io, a, ui.agent.cfg.v, ui.agent.permission_agent_name, ui.agent.permission_extra);
         const txt = JS.unicode(a, diag) catch "{}";
@@ -2926,6 +3147,29 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
     }
     if (std.mem.eql(u8, trimmed, "/sessions")) {
         pickSession(ui);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/rename") or std.mem.startsWith(u8, trimmed, "/rename ")) {
+        const arg = if (trimmed.len > "/rename".len) std.mem.trim(u8, trimmed["/rename".len..], " \t") else "";
+        renameSession(ui, arg);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/context") or std.mem.startsWith(u8, trimmed, "/context ")) {
+        openContextEditor(ui);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/export") or std.mem.startsWith(u8, trimmed, "/export ")) {
+        const arg = if (trimmed.len > "/export".len) std.mem.trim(u8, trimmed["/export".len..], " \t") else "";
+        exportSession(ui, arg);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/mcp") or std.mem.startsWith(u8, trimmed, "/mcp ")) {
+        const arg = if (trimmed.len > "/mcp".len) std.mem.trim(u8, trimmed["/mcp".len..], " \t") else "";
+        listMcpServers(ui, arg);
+        return .handled;
+    }
+    if (std.mem.eql(u8, trimmed, "/skills") or std.mem.startsWith(u8, trimmed, "/skills ")) {
+        listSkills(ui);
         return .handled;
     }
     if (std.mem.eql(u8, trimmed, "/model")) {
@@ -2973,6 +3217,11 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
         }
         return .handled;
     }
+    if (std.mem.eql(u8, trimmed, "/theme") or std.mem.startsWith(u8, trimmed, "/theme ")) {
+        const arg = if (trimmed.len > "/theme".len) std.mem.trim(u8, trimmed["/theme".len..], " \t") else "";
+        themeCommand(ui, arg);
+        return .handled;
+    }
     if (std.mem.eql(u8, trimmed, "/diff")) {
         showDiff(ui);
         return .handled;
@@ -2981,7 +3230,11 @@ fn handleSlash(ui: *UiCtx, trimmed: []const u8) SlashOutcome {
         undoFiles(ui);
         return .handled;
     }
-    if (std.mem.eql(u8, trimmed, "/branch")) {
+    if (std.mem.eql(u8, trimmed, "/branch") or std.mem.eql(u8, trimmed, "/fork")) {
+        branchSession(ui);
+        return .handled;
+    }
+    if (std.mem.startsWith(u8, trimmed, "/branch ") or std.mem.startsWith(u8, trimmed, "/fork ")) {
         branchSession(ui);
         return .handled;
     }
@@ -3176,7 +3429,7 @@ fn runUserShell(ui: *UiCtx, trimmed: []const u8) void {
 }
 
 pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
-    core.installSigint();
+    core.installSigint(io);
     const cwd = std.process.currentPathAlloc(io, a) catch ".";
     var overrides = JS.obj();
     const pairs = [_]struct { []const u8, ?[]const u8 }{
@@ -3232,9 +3485,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
     tctx.cwd = cwd;
     defer tctx.deinit();
     const tui_settings = settings.loadSettings(io, a);
-    const ascii_glyphs = JS.truthy(JS.get(tui_settings, "ascii_glyphs") orelse .null) or
-        JS.truthy(JS.get(tui_settings, "ascii") orelse .null) or
-        agent.cfg.flag("ascii_glyphs", false) or agent.cfg.flag("ascii", false);
+    const ascii_glyphs = asciiGlyphsEnabled(tui_settings, &agent.cfg);
     tctx.theme = tui_render.detectThemeWith(if (JS.string(tui_settings, "theme")) |t| t else null, ascii_glyphs);
     tctx.status_pulse = statusPulseEnabled(tui_settings, &agent.cfg);
     if (JS.string(tui_settings, "show_thinking")) |s| {
@@ -3592,6 +3843,56 @@ test "canonical attachment parts convert to provider-specific image formats" {
     const chat = try providers.user(a, .chat, &parts);
     const chat_s = JS.compact(a, chat) catch "";
     try testing.expect(std.mem.indexOf(u8, chat_s, "\"image_url\":{\"url\":\"data:image/png;base64,") != null);
+}
+
+test "usage text mirrors reference token, cache and cost formatting" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const meta = try JS.parse(a,
+        \\{"model_calls":2,"input_tokens":1500,"cached_tokens":375,"output_tokens":42,
+        \\ "cost_usd":0.123,"cost_known":true,"auth":"api_key"}
+    );
+    try testing.expectEqualStrings(
+        "This session: 2 model calls · in 1,500 (25% cached) · out 42 · $0.12",
+        try usageText(a, meta),
+    );
+
+    const chatgpt = try JS.parse(a,
+        \\{"model_calls":1,"input_tokens":1000,"cached_tokens":1000,"output_tokens":5,
+        \\ "cost_usd":0.5,"cost_known":true,"auth":"chatgpt"}
+    );
+    try testing.expectEqualStrings(
+        "This session: 1 model call · in 1,000 (100% cached) · out 5 · ≈$0.50 at API prices",
+        try usageText(a, chatgpt),
+    );
+
+    const unknown = try JS.parse(a,
+        \\{"model_calls":0,"input_tokens":0,"cached_tokens":0,"output_tokens":0,
+        \\ "cost_usd":9.5,"cost_known":false,"auth":"api_key"}
+    );
+    try testing.expectEqualStrings("This session: 0 model calls · in 0 · out 0", try usageText(a, unknown));
+}
+
+test "export target paths expand home, resolve relative paths and detect markdown" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const home = "/home/tester";
+    try testing.expectEqualStrings(
+        "/work/zhand-20261220-124957-a77cfb.html",
+        try exportTargetPath(a, "/work", "/home/tester/.freehand/sessions/20261220-124957-a77cfb", "", home),
+    );
+    const rel = try exportTargetPath(a, "/work", "/s/2026", "notes/out.md", home);
+    try testing.expectEqualStrings("/work/notes/out.md", rel);
+    try testing.expect(isMarkdownExportPath(rel));
+    try testing.expect(isMarkdownExportPath("/tmp/out.MARKDOWN"));
+    try testing.expect(!isMarkdownExportPath("/tmp/out.html"));
+    const tilde = try exportTargetPath(a, "/work", "/s/2026", "~/exports/page.html", home);
+    try testing.expectEqualStrings("/home/tester/exports/page.html", tilde);
+    try testing.expectEqualStrings("~/exports/page.html", try tildePath(a, tilde, home));
+    try testing.expectEqualStrings("~", try tildePath(a, home, home));
+    try testing.expectEqualStrings("/other/page.html", try tildePath(a, "/other/page.html", home));
 }
 
 test "status values mirror reference context and cost visibility rules" {

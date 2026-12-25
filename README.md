@@ -94,6 +94,8 @@ Core runtime and persistence:
   model catalog cache and pricing overrides.
 - Full agent turn loop with editable-transcript adoption (hash check, tail preservation, token re-estimate, viewed-image
   detection, edit journal/trace/events), progress reminders, status line, max turns/cost, interruption, crash state.
+  Stopping (Ctrl-C, SIGINT, or web interrupt) shuts down active provider HTTP sockets so a stalled request body,
+  response head, or stream unblocks immediately instead of waiting for the network timeout.
 - `bash` tool: `bash -lc` in configured workdir, own process group, timeout/cancel group kill, full output spooled under
   `log/outputs/tNNN_cK.txt`, head/tail 4 MB window, middle truncation in transcript, non-UTF-8 output decoded lossily
   (`U+FFFD`, matching reference) before it enters the transcript/providers, shell environment policy filtering, pre/post hooks.
@@ -156,8 +158,9 @@ Interfaces and tools:
   to narrow) of earlier sessions in this folder excluding the current one (title with ID, age, call count and known
   cost detail), `/resume <session_id>` (unique prefix works) switches directly without the picker, and switching or
   resuming with `-c`/`--resume` clears/replays the trailing session history (bounded to the last 40 steps) on screen;
-  `/sessions` switches including the current session, `/branch`, in-session `/login`/`/logout`, gated `/race`
-  picker/review with explicit apply, permissions/status/session/compact/quit commands, `!`/`!!` shell commands,
+  `/sessions` switches including the current session, `/branch` (also `/fork`), in-session `/login`/`/logout`, gated `/race`
+  picker/review with explicit apply, `/context` transcript editor, `/export` HTML/Markdown, `/rename`, `/usage`, `/theme`,
+  `/mcp`, `/skills`, permissions/status/session/compact/quit commands, `!`/`!!` shell commands,
   `?` shortcut help, filterable Alt-P model picker, Ctrl-O expand/collapse thinking (falling back to full tool output), Ctrl-G `$EDITOR`, Ctrl-L redraw, Ctrl-Z suspend,
   Ctrl-C double-press quit/clear, Ctrl-D delete/quit, and a live turn composer: while a turn is running, raw-mode
   typing stays in the boxed input with the `enter queues a message` footer, Enter queues text for the model's next
@@ -224,7 +227,7 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
 - Full-screen TUI canvas/widget parity with the reference `src/tui`: the Phase 10D inline editor, reference keyboard shortcuts and
   app key handling (multiline editing, word/line motions, filterable Ctrl-R history, boxed input, `?` help, Alt-P,
   Ctrl-O/G/L/Z, Esc clear/rewind, double Ctrl-C, `!`/`!!` shell), CJK cell layout, bracketed paste, Markdown/tool
-  rendering, left-gutter transcript framing and composer spacing, pickers (including filterable `/model`/Alt-P search and typed custom models), image attachments (including Ctrl-V clipboard images while idle or during a turn), `/copy` replies/code/images, snapshot/rewind/branch/auth commands, `/race` review, `@` file/folder
+  rendering, left-gutter transcript framing and composer spacing, pickers (including filterable `/model`/Alt-P search and typed custom models), image attachments (including Ctrl-V clipboard images while idle or during a turn), `/copy` replies/code/images, snapshot/rewind/branch/auth commands, `/context`, `/export`, `/rename`, `/usage`, `/theme`, `/mcp`, `/skills`, `/fork`, `/race` review, `@` file/folder
   completion, and the full-screen in-place live region (persistent boxed input/status bar plus the pending reply
   preview above the input during turns, including a live raw-mode composer and queued-message delivery/up-take at
   model-step boundaries) are implemented; other pickers and some lesser original visual panels remain simpler.

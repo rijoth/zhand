@@ -684,6 +684,7 @@ pub fn readStream(a: Allocator, reader: *Io.Reader, ex: providers.Exchange) !pro
         const net = http.classifyErr(a, e);
         return .{ .err = .{ .interrupted = try net.problem(a) } };
     };
+    if (core.requested()) return .{ .err = .cancelled };
     if (ctx.err) |e| return .{ .err = e };
     if (ctx.snapshot == null) return .{ .err = .{ .interrupted = try a.dupe(u8, "the stream ended before message_start") } };
     var message = ctx.snapshot.?.message;

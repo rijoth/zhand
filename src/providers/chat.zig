@@ -737,6 +737,7 @@ pub fn readStream(a: Allocator, reader: *Io.Reader, ex: providers.Exchange) !pro
         const net = http.classifyErr(a, e);
         return .{ .err = .{ .interrupted = try net.problem(a) } };
     };
+    if (core.requested()) return .{ .err = .cancelled };
     if (ctx.err) |e| return .{ .err = e };
     if (!ctx.done and ctx.finish == null) return .{ .err = .{ .interrupted = try a.dupe(u8, "the stream ended before its final chunk") } };
     if (ctx.started_reasoning) if (ex.onStream(a, "response.reasoning_summary_part.done", JS.obj())) |e| return .{ .err = e };
@@ -804,6 +805,7 @@ fn postOnce(io: Io, a: Allocator, req: providers.Request, url: []const u8, heade
         const net = http.classifyErr(a, e);
         return .{ .err = .{ .interrupted = try net.problem(a) } };
     };
+    if (core.requested()) return .{ .err = .cancelled };
     const data = JS.parse(a, text) catch return .{ .err = .{ .unparseable = @import("responses.zig").decodeError(a, text) } };
     return .{ .ok = data };
 }

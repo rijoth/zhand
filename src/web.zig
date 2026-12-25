@@ -3726,7 +3726,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) i32 {
         const opener: []const u8 = if (@import("builtin").os.tag == .macos) "open" else "xdg-open";
         _ = std.process.spawn(io, .{ .argv = &.{ opener, url }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }) catch {};
     }
-    core.installSigint();
+    core.installSigint(io);
     // Keep the cwd/token alive for the server's lifetime (main's arena normally outlives this).
     workbench.started_at = core.now();
     var hub = Hub{ .io = io, .cwd = cwd, .token = token, .port = actual_port };

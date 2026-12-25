@@ -739,7 +739,7 @@ fn turnEnd(io: Io, a: Allocator, fields: J) i32 {
 
 /// `zhand _turn SESSION_DIR`: one turn of a session for the web server, in its own process.
 pub fn runTurnRole(io: Io, a: Allocator, args: []const []const u8) i32 {
-    core.installSigint();
+    core.installSigint(io);
     if (args.len == 0) return 2;
     const dir = args[0];
     const first = readLine(io, a) orelse return 2;

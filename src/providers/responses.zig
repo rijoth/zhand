@@ -264,6 +264,7 @@ pub fn readStream(a: Allocator, reader: *Io.Reader, ex: providers.Exchange) !pro
     sse.forEach(a, reader, &ctx, StreamCtx.onEvent) catch |e| {
         return .{ .err = readFailure(a, e) };
     };
+    if (@import("../core.zig").requested()) return .{ .err = .cancelled };
     if (ctx.err) |e| return .{ .err = e };
     if (ctx.result) |r| return .{ .ok = r };
     return .{ .err = .{ .interrupted = try a.dupe(u8, "the stream ended before response.completed") } };
@@ -285,6 +286,7 @@ pub fn readReply(a: Allocator, resp: *http.Response, streamed: bool, ex: provide
         return r;
     }
     const text = resp.readAll(a, 10_000_000) catch |e| return .{ .err = readFailure(a, e) };
+    if (@import("../core.zig").requested()) return .{ .err = .cancelled };
     const data = JS.parse(a, text) catch return .{ .err = .{ .unparseable = decodeError(a, text) } };
     return .{ .ok = data };
 }

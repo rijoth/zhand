@@ -23,6 +23,7 @@ Reference `docs/PARITY.md` for the current capability/limitation matrix.
 - `[x]` **DONE** — reference-style full-screen in-place live pending preview, status bar and `@` file/folder completion in the TUI (T-1258..T-1261, 2026-12-19)
 - `[x]` **DONE** — Show TUI reasoning as dimmed collapsible blocks (collapsed by default, Ctrl-O toggles the body), with `full` permanently expanded and `off` hidden (T-1272, 2026-12-20)
 - `[x]` **DONE** — Lossy UTF-8 tool/provider output handling and panic-proof JSON writing (T-1264, 2026-12-19)
+- `[x]` **DONE** — Prompt cancellation: SIGINT/Ctrl-C/web stop shuts down active provider HTTP sockets so stalled model requests stop promptly (2026-12-24; `src/core.zig`, `src/providers/http.zig`, `tests/integration.zig`)
 
 ## 1. Permissions, approvals, and policy
 

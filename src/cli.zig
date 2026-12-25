@@ -408,7 +408,7 @@ fn runHeadless(io: Io, a: Allocator, d: []const u8, as_json: bool, message: ?[]c
 }
 
 pub fn runHeadlessTask(io: Io, a: Allocator, task_in: []const u8, args: RunArgs) i32 {
-    core.installSigint();
+    core.installSigint(io);
     var task: []const u8 = task_in;
     if (std.mem.eql(u8, std.mem.trim(u8, task, " \t\r\n"), "-")) {
         if (Io.Dir.cwd().readFileAlloc(io, "/dev/stdin", a, .limited(16 * 1024 * 1024))) |raw| {
@@ -553,7 +553,7 @@ fn replaceUnderscore(a: Allocator, s: []const u8) ![]u8 {
 }
 
 fn runtimeMode(io: Io, a: Allocator) i32 {
-    core.installSigint();
+    core.installSigint(io);
     const root = if (env.get("FREEHAND_SESSION")) |s| (if (s.len != 0) s else "/freehand") else "/freehand";
     var agent = agent_mod.Agent.init(io, a, root) catch |e| {
         writeStderr(io, std.fmt.allocPrint(a, "cannot open the session {s}: {s}\n", .{ root, @errorName(e) }) catch "");

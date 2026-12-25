@@ -13,6 +13,46 @@ pub var cancel_requested = std.atomic.Value(bool).init(false);
 /// The process-wide flag above still cancels everything (SIGINT / TUI stop).
 pub threadlocal var request_cancel: ?*std.atomic.Value(bool) = null;
 
+/// Open sockets belonging to in-flight HTTP requests. A blocking network read cannot poll the
+/// cancellation flag, so SIGINT/stop shuts these sockets down to unblock the reader promptly.
+const SOCKET_SLOTS = 128;
+var sockets_mutex: Io.Mutex = .init;
+var active_sockets: [SOCKET_SLOTS]std.posix.fd_t = [_]std.posix.fd_t{-1} ** SOCKET_SLOTS;
+
+pub fn registerSocket(io: Io, fd: std.posix.fd_t) void {
+    if (fd < 0) return;
+    sockets_mutex.lockUncancelable(io);
+    defer sockets_mutex.unlock(io);
+    for (active_sockets) |slot| {
+        if (slot == fd) return;
+    }
+    for (&active_sockets) |*slot| {
+        if (slot.* == -1) {
+            slot.* = fd;
+            return;
+        }
+    }
+}
+
+pub fn unregisterSocket(io: Io, fd: std.posix.fd_t) void {
+    if (fd < 0) return;
+    sockets_mutex.lockUncancelable(io);
+    defer sockets_mutex.unlock(io);
+    for (&active_sockets) |*slot| {
+        if (slot.* == fd) slot.* = -1;
+    }
+}
+
+/// Shut down every tracked socket so blocked reads/writes return immediately. Streams that
+/// hit this are mapped to `cancelled` by callers checking `requested()`.
+pub fn shutdownActiveSockets(io: Io) void {
+    sockets_mutex.lockUncancelable(io);
+    defer sockets_mutex.unlock(io);
+    for (active_sockets) |fd| {
+        if (fd >= 0) _ = std.c.shutdown(fd, std.c.SHUT.RDWR);
+    }
+}
+
 pub fn requested() bool {
     if (cancel_requested.load(.acquire)) return true;
     if (request_cancel) |token| return token.load(.acquire);
@@ -35,13 +75,28 @@ fn sigHandler(_: std.posix.SIG) callconv(.c) void {
     cancel_requested.store(true, .release);
 }
 
-pub fn installSigint() void {
+var watcher_started = std.atomic.Value(bool).init(false);
+
+fn cancelWatcher(io: Io) void {
+    while (true) {
+        io.sleep(.fromMilliseconds(20), .awake) catch {};
+        if (cancel_requested.load(.acquire)) shutdownActiveSockets(io);
+    }
+}
+
+pub fn installSigint(io: Io) void {
     var act: std.posix.Sigaction = .{
         .handler = .{ .handler = sigHandler },
         .mask = std.posix.sigemptyset(),
         .flags = 0,
     };
     std.posix.sigaction(std.posix.SIG.INT, &act, null);
+    if (watcher_started.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+    const watcher = std.Thread.spawn(.{}, cancelWatcher, .{io}) catch {
+        watcher_started.store(false, .release);
+        return;
+    };
+    watcher.detach();
 }
 
 /// Sleeps in short slices so Ctrl-C interrupts the wait. False when cancelled.

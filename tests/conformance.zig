@@ -1066,6 +1066,139 @@ test "interactive TUI history, Ctrl-R, bracketed paste, CJK, images, secret logi
     try std.testing.expectEqual(@as(u8, 0), code);
 }
 
+test "interactive TUI context, export, rename, usage, theme, mcp, skills and fork commands" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui4-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-tui4-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    tk.fsutil.makePath(io, try std.fs.path.join(a, &.{ home, "skills", "demo" }));
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "skills", "demo", "SKILL.md" }),
+        \\---
+        \\name: demo
+        \\description: Demo skill for slash listing
+        \\---
+        \\# Demo
+        \\
+    , null);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }),
+        \\{"mcp_servers":{"demo-server":{"command":"echo","args":["hello"]}}}
+        \\
+    , null);
+    const editor = try std.fs.path.join(a, &.{ home, "edit-transcript.sh" });
+    const editor_script = try std.fmt.allocPrint(a,
+        \\#!/bin/sh
+        \\if [ ! -f "{s}/edited-once" ]; then
+        \\  : > "{s}/edited-once"
+        \\  printf ' ' >> "$1"
+        \\fi
+        \\
+    , .{ home, home });
+    try tk.fsutil.writeFile(io, a, editor, editor_script, 0o755);
+
+    var pty = try spawnPtyTuiEnv(a, home, work, &.{}, &.{
+        .{ "EDITOR", editor },
+        .{ "VISUAL", editor },
+    });
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 10000);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(a);
+    try listSessionNames(a, io, home, &names);
+    try std.testing.expectEqual(@as(usize, 1), names.items.len);
+    const sid = names.items[0];
+    const session_dir = try std.fs.path.join(a, &.{ home, "sessions", sid });
+    const transcript_path = try std.fs.path.join(a, &.{ session_dir, "transcript.json" });
+    try tk.fsutil.writeFile(io, a, transcript_path, "{\"items\": []}\n", null);
+
+    // /context invokes $EDITOR on the transcript, reports edits, then reports no change.
+    mark = buf.items.len;
+    ptySend(pty.master, "/context\r");
+    try ptyExpect(pty.master, &buf, a, "Your edits are sent with the next message", mark, 10000);
+    const edited = tk.fsutil.readFile(io, a, transcript_path, 4096) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!std.mem.eql(u8, edited, "{\"items\": []}\n"));
+    try std.testing.expect(std.mem.endsWith(u8, edited, " "));
+    mark = buf.items.len;
+    ptySend(pty.master, "/context\r");
+    try ptyExpect(pty.master, &buf, a, "The context is unchanged.", mark, 10000);
+
+    // /usage prints the session token/cost summary.
+    mark = buf.items.len;
+    ptySend(pty.master, "/usage\r");
+    try ptyExpect(pty.master, &buf, a, "This session: 0 model calls · in 0 · out 0", mark, 10000);
+
+    // /rename updates session.json and confirms with the sanitized title.
+    mark = buf.items.len;
+    ptySend(pty.master, "/rename My renamed title\r");
+    try ptyExpect(pty.master, &buf, a, "Renamed: My renamed title", mark, 10000);
+    const sess_json = tk.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ session_dir, "session.json" })) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("My renamed title", JS.string(sess_json, "title") orelse "");
+
+    // /theme persists the shared setting and reports the active value.
+    mark = buf.items.len;
+    ptySend(pty.master, "/theme dark\r");
+    try ptyExpect(pty.master, &buf, a, "Theme: dark", mark, 10000);
+    const cfg_json = tk.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ home, "config.json" })) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("dark", JS.string(cfg_json, "theme") orelse "");
+    mark = buf.items.len;
+    ptySend(pty.master, "/theme\r");
+    try ptyExpect(pty.master, &buf, a, "Theme: dark · /theme light, /theme dark or /theme auto", mark, 10000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/theme purple\r");
+    try ptyExpect(pty.master, &buf, a, "/theme takes one of: auto, dark, light", mark, 10000);
+
+    // /mcp lists configured servers and points at the CLI tools command.
+    mark = buf.items.len;
+    ptySend(pty.master, "/mcp\r");
+    try ptyExpect(pty.master, &buf, a, "demo-server  echo hello", mark, 10000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/mcp demo-server\r");
+    try ptyExpect(pty.master, &buf, a, "`zhand mcp tools demo-server` lists a server's tools.", mark, 10000);
+
+    // /skills lists discovered skills with descriptions.
+    mark = buf.items.len;
+    ptySend(pty.master, "/skills\r");
+    try ptyExpect(pty.master, &buf, a, "demo", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "Demo skill for slash listing", mark, 10000);
+
+    // /export writes HTML by default and Markdown for .md targets.
+    mark = buf.items.len;
+    ptySend(pty.master, "/export\r");
+    try ptyExpect(pty.master, &buf, a, "Saved ", mark, 10000);
+    const html_path = try std.fmt.allocPrint(a, "{s}/zhand-{s}.html", .{ work, sid });
+    const html = tk.fsutil.readFile(io, a, html_path, 1_000_000) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, html, "<!doctype html>"));
+    mark = buf.items.len;
+    ptySend(pty.master, "/export notes.md\r");
+    try ptyExpect(pty.master, &buf, a, "Saved ", mark, 10000);
+    const md_path = try std.fs.path.join(a, &.{ work, "notes.md" });
+    const md = tk.fsutil.readFile(io, a, md_path, 1_000_000) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, md, "# ") != null);
+
+    // /fork aliases /branch and switches to the copied session.
+    mark = buf.items.len;
+    ptySend(pty.master, "/fork\r");
+    try ptyExpect(pty.master, &buf, a, "Branched to ", mark, 10000);
+    try listSessionNames(a, io, home, &names);
+    try std.testing.expectEqual(@as(usize, 2), names.items.len);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 10000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
 test "interactive TUI model picker filters models and supports typed names" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);

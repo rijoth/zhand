@@ -395,3 +395,114 @@ test "compaction end-to-end archives originals and reduces transcript" {
     try std.testing.expect(found_archive);
     try std.testing.expectEqualStrings("idle", JS.string(agent.meta, "status") orelse "");
 }
+
+const StalledServer = struct {
+    io: Io,
+    srv: Io.net.Server,
+    accepted: std.atomic.Value(bool) = .init(false),
+    hold: std.atomic.Value(bool) = .init(true),
+
+    fn run(ctx: *StalledServer) void {
+        const stream = ctx.srv.accept(ctx.io) catch return;
+        defer stream.close(ctx.io);
+        var rbuf: [4096]u8 = undefined;
+        var r = stream.reader(ctx.io, &rbuf);
+        var head: [8192]u8 = undefined;
+        var n: usize = 0;
+        while (n < head.len) {
+            const b = r.interface.takeByte() catch break;
+            head[n] = b;
+            n += 1;
+            if (n >= 4 and std.mem.eql(u8, head[n - 4 .. n], "\r\n\r\n")) break;
+        }
+        var content_length: usize = 0;
+        var lines = std.mem.splitSequence(u8, head[0..n], "\r\n");
+        while (lines.next()) |line| {
+            if (std.ascii.startsWithIgnoreCase(line, "content-length:")) {
+                content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line["content-length:".len..], " \t"), 10) catch 0;
+            }
+        }
+        var tmp: [4096]u8 = undefined;
+        var left = content_length;
+        while (left > 0) {
+            const want = @min(left, tmp.len);
+            const got = r.interface.readSliceShort(tmp[0..want]) catch break;
+            if (got == 0) break;
+            left -= got;
+        }
+        ctx.accepted.store(true, .release);
+        // Hold the response open until the test finishes (or 3s as a regression fallback so a
+        // broken cancellation path fails on timing instead of hanging the suite).
+        const start = zhand.core.now();
+        while (ctx.hold.load(.acquire) and zhand.core.now() - start < 3.0) {
+            ctx.io.sleep(.fromMilliseconds(10), .awake) catch break;
+        }
+        if (ctx.hold.load(.acquire)) {
+            var wbuf: [512]u8 = undefined;
+            var w = stream.writer(ctx.io, &wbuf);
+            w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}") catch {};
+            w.interface.flush() catch {};
+        }
+    }
+};
+
+const StalledClient = struct {
+    io: Io,
+    url: []const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    cancelled: std.atomic.Value(bool) = .init(false),
+    elapsed_ms: std.atomic.Value(u64) = .init(0),
+
+    fn run(ctx: *StalledClient) void {
+        const start = zhand.core.now();
+        const pe = zhand.providers.http.post(ctx.io, std.heap.c_allocator, ctx.url, &.{}, "{\"x\":1}") catch {
+            ctx.done.store(true, .release);
+            return;
+        };
+        switch (pe) {
+            .response => |resp| resp.deinit(),
+            .cancelled => ctx.cancelled.store(true, .release),
+            else => {},
+        }
+        const ms: u64 = @intFromFloat(@max((zhand.core.now() - start) * 1000.0, 0.0));
+        ctx.elapsed_ms.store(ms, .release);
+        ctx.done.store(true, .release);
+    }
+};
+
+test "cancelling a stalled model response unblocks promptly" {
+    const io = std.testing.io;
+    zhand.core.installSigint(io);
+    defer zhand.core.clear();
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var sctx = StalledServer{ .io = io, .srv = srv };
+    var srv_thread = try std.Thread.spawn(.{}, StalledServer.run, .{&sctx});
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1/chat/completions", .{srv.socket.address.getPort()});
+    var cctx = StalledClient{ .io = io, .url = url };
+    var client_thread = try std.Thread.spawn(.{}, StalledClient.run, .{&cctx});
+    defer {
+        sctx.hold.store(false, .release);
+        srv_thread.join();
+        client_thread.join();
+    }
+    const wait_start = zhand.core.now();
+    while (!sctx.accepted.load(.acquire) and !cctx.done.load(.acquire) and zhand.core.now() - wait_start < 3.0) {
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(sctx.accepted.load(.acquire));
+    const cancel_start = zhand.core.now();
+    zhand.core.request();
+    while (!cctx.done.load(.acquire) and zhand.core.now() - cancel_start < 2.0) {
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(cctx.done.load(.acquire));
+    const cancel_ms: u64 = @intFromFloat(@max((zhand.core.now() - cancel_start) * 1000.0, 0.0));
+    try std.testing.expect(cctx.cancelled.load(.acquire));
+    try std.testing.expect(cancel_ms < 1000);
+    try std.testing.expect(cctx.elapsed_ms.load(.acquire) < 1000);
+}

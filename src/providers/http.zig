@@ -127,6 +127,7 @@ pub const Response = struct {
     content_type: []const u8,
     retry_after: ?f64,
     status: u16,
+    socket_fd: std.posix.fd_t = -1,
     transfer_buf: [64]u8 = undefined,
     reader_ready: bool = false,
 
@@ -162,6 +163,7 @@ pub const Response = struct {
     }
 
     pub fn deinit(self: *Response) void {
+        core.unregisterSocket(self.io, self.socket_fd);
         self.req.deinit();
         self.client.deinit();
         self.a.destroy(self.req);
@@ -177,6 +179,11 @@ pub const PostError = union(enum) {
     fatal: []const u8,
     cancelled,
 };
+
+fn connectionFd(req: *std.http.Client.Request) ?std.posix.fd_t {
+    const conn = req.connection orelse return null;
+    return conn.stream_reader.stream.socket.handle;
+}
 
 pub fn post(io: Io, a: Allocator, url: []const u8, headers: []const std.http.Header, body: []const u8) !PostError {
     if (core.requested()) return .cancelled;
@@ -195,9 +202,12 @@ pub fn post(io: Io, a: Allocator, url: []const u8, headers: []const std.http.Hea
         return classifyPostErr(a, e);
     };
     req_ptr.* = req;
+    const sock_fd = connectionFd(req_ptr);
+    if (sock_fd) |fd| core.registerSocket(io, fd);
     req_ptr.transfer_encoding = .{ .content_length = body.len };
     const cleanup_early = struct {
-        fn f(rp: *std.http.Client.Request, c: *std.http.Client, aa: Allocator) void {
+        fn f(rp: *std.http.Client.Request, c: *std.http.Client, aa: Allocator, io2: Io, fd: ?std.posix.fd_t) void {
+            if (fd) |sock| core.unregisterSocket(io2, sock);
             rp.deinit();
             c.deinit();
             aa.destroy(rp);
@@ -205,23 +215,23 @@ pub fn post(io: Io, a: Allocator, url: []const u8, headers: []const std.http.Hea
         }
     }.f;
     var bw = req_ptr.sendBodyUnflushed(&.{}) catch |e| {
-        cleanup_early(req_ptr, client, a);
+        cleanup_early(req_ptr, client, a, io, sock_fd);
         return classifyPostErr(a, e);
     };
     bw.writer.writeAll(body) catch |e| {
-        cleanup_early(req_ptr, client, a);
+        cleanup_early(req_ptr, client, a, io, sock_fd);
         return classifyPostErr(a, e);
     };
     bw.end() catch |e| {
-        cleanup_early(req_ptr, client, a);
+        cleanup_early(req_ptr, client, a, io, sock_fd);
         return classifyPostErr(a, e);
     };
     req_ptr.connection.?.flush() catch |e| {
-        cleanup_early(req_ptr, client, a);
+        cleanup_early(req_ptr, client, a, io, sock_fd);
         return classifyPostErr(a, e);
     };
     const resp = req_ptr.receiveHead(&.{}) catch |e| {
-        cleanup_early(req_ptr, client, a);
+        cleanup_early(req_ptr, client, a, io, sock_fd);
         return classifyPostErr(a, e);
     };
     const status: u16 = @intFromEnum(resp.head.status);
@@ -238,6 +248,7 @@ pub fn post(io: Io, a: Allocator, url: []const u8, headers: []const std.http.Hea
             .content_type = "",
             .retry_after = retry_after,
             .status = status,
+            .socket_fd = sock_fd orelse -1,
         };
         const raw = tmp.readAll(a, 10_000_000) catch "";
         tmp.deinit();
@@ -253,6 +264,7 @@ pub fn post(io: Io, a: Allocator, url: []const u8, headers: []const std.http.Hea
         .content_type = try a.dupe(u8, ctype),
         .retry_after = retry_after,
         .status = status,
+        .socket_fd = sock_fd orelse -1,
     };
     return .{ .response = out };
 }
@@ -330,6 +342,8 @@ pub fn requestSimple(io: Io, a: Allocator, method: std.http.Method, url: []const
         req.sendBodiless() catch |e| return fromSimpleErr(a, e);
     }
     var resp = req.receiveHead(&.{}) catch |e| return fromSimpleErr(a, e);
+    if (connectionFd(&req)) |fd| core.registerSocket(io, fd);
+    defer if (connectionFd(&req)) |fd| core.unregisterSocket(io, fd);
     const status: u16 = @intFromEnum(resp.head.status);
     const ra = if (retryAfterHeader(resp.head.bytes)) |raw| parseRetryAfter(raw) else null;
     const ctype = if (resp.head.content_type) |ct| (a.dupe(u8, ct) catch "") else "";

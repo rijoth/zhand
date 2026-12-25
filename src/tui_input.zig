@@ -33,13 +33,21 @@ pub const COMMANDS = [_]Command{
     .{ .name = "/resume", .description = "switch to an earlier session in this directory (/resume ID for one)", .takes_arg = true },
     .{ .name = "/session", .description = "show this session's directory" },
     .{ .name = "/sessions", .description = "switch to another session in this folder" },
+    .{ .name = "/rename", .description = "give this session a title", .takes_arg = true },
+    .{ .name = "/context", .description = "open the model's editable transcript in $EDITOR" },
     .{ .name = "/compact", .description = "compact the context now" },
     .{ .name = "/thinking", .description = "show reasoning summaries: titles, full or off", .takes_arg = true },
+    .{ .name = "/theme", .description = "dark or light colours, or auto (the terminal's)", .takes_arg = true },
+    .{ .name = "/usage", .description = "this session's tokens and cost" },
     .{ .name = "/diff", .description = "show files changed since your last message" },
     .{ .name = "/undo", .description = "put files back as they were before your last message" },
     .{ .name = "/branch", .description = "branch this conversation into a new session" },
+    .{ .name = "/fork", .description = "copy this conversation into a new session (also /branch)" },
     .{ .name = "/copy", .description = "copy the model's last reply (/copy 2, /copy code) or an image (/copy image PATH)" },
+    .{ .name = "/export", .description = "save this session as a web page (or Markdown: /export notes.md)", .takes_arg = true },
     .{ .name = "/attach", .description = "attach an image file or data URL to the next message", .takes_arg = true },
+    .{ .name = "/mcp", .description = "your MCP servers", .takes_arg = true },
+    .{ .name = "/skills", .description = "the skills a new session here is told about" },
     .{ .name = "/race", .description = "experimental race: pick, review, cancel or apply", .takes_arg = true },
     .{ .name = "/login", .description = "sign in, or save an API key for a provider/service", .takes_arg = true },
     .{ .name = "/logout", .description = "sign out or remove a saved API key", .takes_arg = true },
@@ -3696,7 +3704,7 @@ test "typing filters, backspace reopens, escape closes, typing reopens" {
 
     editor.insert(a, "he") catch unreachable;
     menu.textChanged(editor.beforeCursor());
-    try testing.expectEqual(@as(usize, 1), menu.len);
+    try testing.expectEqual(@as(usize, 2), menu.len);
     try testing.expectEqualStrings("/help", menu.current().?.name);
 
     editor.backspace();
