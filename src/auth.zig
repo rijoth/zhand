@@ -367,13 +367,34 @@ fn applyTokenResponse(a: Allocator, acct: *J, token: J) !?[]const u8 {
     return null;
 }
 
-pub fn apiKey(io: Io, a: Allocator, env_name: []const u8) ?[]const u8 {
+fn keyEnvAliases(env_name: []const u8) []const []const u8 {
+    if (std.mem.eql(u8, env_name, "OPENCODE_API_KEY")) return &.{"OPENCODE_GO_API_KEY"};
+    if (std.mem.eql(u8, env_name, "OPENCODE_GO_API_KEY")) return &.{"OPENCODE_API_KEY"};
+    return &.{};
+}
+
+/// Looks up an API key variable plus provider-specific aliases (opencode-go accepts OPENCODE_GO_API_KEY).
+pub fn envKey(env_name: []const u8) ?[]const u8 {
     if (env_name.len == 0) return null;
     if (env.get(env_name)) |v| {
         if (v.len != 0) return v;
     }
+    for (keyEnvAliases(env_name)) |alt| {
+        if (env.get(alt)) |v| {
+            if (v.len != 0) return v;
+        }
+    }
+    return null;
+}
+
+pub fn apiKey(io: Io, a: Allocator, env_name: []const u8) ?[]const u8 {
+    if (envKey(env_name)) |v| return v;
     const store = Store.init(io, a) catch return null;
-    return store.apiKey(env_name);
+    if (store.apiKey(env_name)) |v| return v;
+    for (keyEnvAliases(env_name)) |alt| {
+        if (store.apiKey(alt)) |v| return v;
+    }
+    return null;
 }
 
 pub fn sessionKeyOverride() ?[]const u8 {

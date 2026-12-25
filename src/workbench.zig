@@ -1155,10 +1155,7 @@ fn credential(a: Allocator, io: Io, cfg: J) J {
             saved = true;
         };
         var source: []const u8 = "";
-        var env_present = false;
-        if (env.get(env_name)) |v| {
-            if (v.len != 0) env_present = true;
-        }
+        const env_present = auth.envKey(env_name) != null;
         if (std.mem.eql(u8, mode, "none")) {
             source = "none";
         } else if (std.mem.eql(u8, mode, "chatgpt") and auth.Store.hasLogin(io, a)) {

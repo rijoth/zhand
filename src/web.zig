@@ -3020,7 +3020,7 @@ fn handleGet(hub: *Hub, a: Allocator, req: *const Request, parts: []const []cons
         JS.putBool(a, &row, "primary", true) catch {};
         creds.array.append(row) catch {};
         for (connections_mod.SERVICES) |spec| {
-            const env_present = if (env.get(spec.api_key_env)) |v| v.len != 0 else false;
+            const env_present = auth_mod.envKey(spec.api_key_env) != null;
             const saved = if (!env_present and store.root.len != 0) store.apiKey(spec.api_key_env) != null else false;
             var cr = JS.obj();
             JS.putStr(a, &cr, "id", spec.name) catch {};

@@ -46,6 +46,11 @@ Model/profile flags: `--model`, `--effort low|medium|high|xhigh|max`, `--provide
 `openai-chat`, or a named preset: `openai`, `openrouter`, `gemini`, `deepseek`, `kimi`/`kimi-cn`, `qwen`/`qwen-cn`, `zai`,
 `zhipu`, `minimax`/`minimax-cn`, `xai`, `groq`, `mistral`, `opencode`, `opencode-go`, `chatgpt`, `ollama`, `lmstudio`, `vllm`, `custom`: presets fill the
 endpoint, key variable, default model and auth; see [`docs/PROVIDERS.md`](docs/PROVIDERS.md)), `--api-base`, `--api-key-env`.
+Credentials can be set in the environment, saved with `zhand login SERVICE`, or placed in `$FREEHAND_HOME/env`
+(default `~/.config/zhand/env`, mode 0600) as `export KEY=value` lines; zhand loads that file at startup and its values
+override the inherited environment like a sourced shell file. Without `--provider`, zhand uses the saved default
+provider from `$FREEHAND_HOME/config.json` (`openai-responses` if none); `zhand login SERVICE --default` switches it and
+reuses an already configured key instead of prompting for it again.
 Sessions live in `$FREEHAND_HOME` (default `~/.config/zhand`, falling back to a pre-existing `~/.freehand` when `~/.config/zhand` is absent), in the FreeHand-compatible layout:
 `prompt.md`, `config.json`, `session.json`, `transcript.json`, `task.md`, `messages.json`, `snapshots.json`,
 `log/{journal.jsonl,harness.log,outputs/,result.md}`, `.state/{meta.json,transcript.last_good.json,session.lock}`,
@@ -85,7 +90,7 @@ Core runtime and persistence:
   OpenAI-compatible Chat (vendor reasoning/effort fields, Mistral IDs, OpenRouter caching, streamed tool merging).
 - Named provider support for every API service mentioned by the reference plus OpenCode: the 16 original `login`
   services (OpenAI, Anthropic, OpenRouter, Gemini, DeepSeek, Kimi, Qwen, Z.ai/Zhipu, MiniMax, xAI, Groq, Mistral),
-  OpenCode (`opencode`) and OpenCode Go (`opencode-go`, `OPENCODE_API_KEY`), plus ChatGPT sign-in, Ollama, LM Studio,
+  OpenCode (`opencode`) and OpenCode Go (`opencode-go`, `OPENCODE_API_KEY` or `OPENCODE_GO_API_KEY`), plus ChatGPT sign-in, Ollama, LM Studio,
   vLLM and custom compatible services. Names work in `--provider`, `config.json`, `models --provider`, login/logout,
   connection profiles and the workbench; canonical session configs keep the three protocol kinds for FreeHand parity.
   `zhand login --help` and `models --help` list them; see [`docs/PROVIDERS.md`](docs/PROVIDERS.md).
@@ -153,7 +158,7 @@ Interfaces and tools:
   status bar shows model · effort, a compact dim workspace-root
   path taken from the session config (abbreviated from the front like `…/repo` when narrow and unaffected by child
   shells changing directory), plus a gradient context-usage bar with percentage and session cost),
-  session/effort pickers plus a filterable model picker (case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (Ctrl-V reads a clipboard image into an `[Image #N]` placeholder, path/data-URL paste or `/attach`; provider-specific image parts, up to 8 per message), `/copy` for the last reply, nth reply, code block or an image (pending attachment, latest transcript image or `/copy image PATH`) through the system clipboard or OSC 52, a filtered `/` command drop-down with
+  session/effort pickers plus a filterable model picker (refreshes the current provider's live `/models` list into the cache on open, shows every cached model without truncation, case-insensitive search over model names and cached display names, typed custom model fallback), bounded image attachments (Ctrl-V reads a clipboard image into an `[Image #N]` placeholder, path/data-URL paste or `/attach`; provider-specific image parts, up to 8 per message), `/copy` for the last reply, nth reply, code block or an image (pending attachment, latest transcript image or `/copy image PATH`) through the system clipboard or OSC 52, a filtered `/` command drop-down with
   Tab completion and an `@` file/folder completion drop-down (project scan, path ranking, folder drill-down, Tab/Enter insert),
   snapshots (`/diff`, `/undo`, Esc-Esc clear/rewind), `/new` (also `/clear`) clears the screen and starts a fresh session
   in the current folder and prints its unique ID, `/resume` opens a filterable keyboard picker (↑↓/Ctrl-P/Ctrl-N/Tab/Enter/Esc, type

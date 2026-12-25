@@ -124,6 +124,40 @@ fn notifyPrint(ctx: *anyopaque, text: []const u8) void {
     outln(lctx.io, text);
 }
 
+fn serviceExtra(a: Allocator, prov: []const u8, service: []const u8) !J {
+    var extra = JS.obj();
+    const preset = connections.service(service);
+    if (preset != null and std.mem.eql(u8, prov, providers.Kind.chat.name())) {
+        const p = preset.?;
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "api_base", p.api_base }, .{ "api_key_env", p.api_key_env }, .{ "model", p.model },
+        }) |kv| {
+            if (kv[1].len != 0) try JS.putStr(a, &extra, kv[0], kv[1]);
+        }
+    }
+    return extra;
+}
+
+fn switchDefaultMessage(io: Io, a: Allocator, label: []const u8, prov: []const u8, extra: J, said: *std.ArrayList([]const u8)) !?[]const u8 {
+    const dropped: []const []const u8 = switch (try connections.setDefaultProvider(io, a, prov, extra)) {
+        .ok => |d| d,
+        .err => |m| return m,
+    };
+    var removed: std.ArrayList(u8) = .empty;
+    defer removed.deinit(a);
+    if (dropped.len != 0) {
+        try removed.appendSlice(a, " (removed the previous provider's ");
+        for (dropped, 0..) |d, i| {
+            if (i > 0) try removed.appendSlice(a, ", ");
+            try removed.appendSlice(a, d);
+        }
+        const sp = try settings.settingsPath(a);
+        try removed.appendSlice(a, try std.fmt.allocPrint(a, " from {s})", .{sp}));
+    }
+    try said.append(a, try std.fmt.allocPrint(a, "New sessions use {s}{s}.", .{ label, removed.items }));
+    return null;
+}
+
 fn saveKey(io: Io, a: Allocator, label: []const u8, provider: ?[]const u8, name: []const u8, key: []const u8, default: bool, service: []const u8) !union(enum) { ok: struct { said: []const []const u8, other_default: bool }, err: []const u8 } {
     const store = auth.Store.init(io, a) catch |e| return .{ .err = try std.fmt.allocPrint(a, "cannot open auth store: {s}", .{@errorName(e)}) };
     var others = auth.Store.hasLogin(io, a);
@@ -143,16 +177,7 @@ fn saveKey(io: Io, a: Allocator, label: []const u8, provider: ?[]const u8, name:
         try said.append(a, try std.fmt.allocPrint(a, "Name it in the settings that use it: \"api_key_env\": \"{s}\".", .{name}));
         return .{ .ok = .{ .said = try said.toOwnedSlice(a), .other_default = false } };
     };
-    const preset = connections.service(service);
-    var extra = JS.obj();
-    if (preset != null and std.mem.eql(u8, prov, providers.Kind.chat.name())) {
-        const p = preset.?;
-        for ([_]struct { []const u8, []const u8 }{
-            .{ "api_base", p.api_base }, .{ "api_key_env", p.api_key_env }, .{ "model", p.model },
-        }) |kv| {
-            if (kv[1].len != 0) try JS.putStr(a, &extra, kv[0], kv[1]);
-        }
-    }
+    const extra = try serviceExtra(a, prov, service);
     const current = switch (try settings.readSettings(io, a)) {
         .ok => |d| d,
         .err => |m| return .{ .err = m },
@@ -168,22 +193,7 @@ fn saveKey(io: Io, a: Allocator, label: []const u8, provider: ?[]const u8, name:
         }
     }
     if (default or (!same_service and !others)) {
-        const dropped: []const []const u8 = switch (try connections.setDefaultProvider(io, a, prov, extra)) {
-            .ok => |d| d,
-            .err => |m| return .{ .err = m },
-        };
-        var removed: std.ArrayList(u8) = .empty;
-        defer removed.deinit(a);
-        if (dropped.len != 0) {
-            try removed.appendSlice(a, " (removed the previous provider's ");
-            for (dropped, 0..) |d, i| {
-                if (i > 0) try removed.appendSlice(a, ", ");
-                try removed.appendSlice(a, d);
-            }
-            const sp = try settings.settingsPath(a);
-            try removed.appendSlice(a, try std.fmt.allocPrint(a, " from {s})", .{sp}));
-        }
-        try said.append(a, try std.fmt.allocPrint(a, "New sessions use {s}{s}.", .{ label, removed.items }));
+        if (try switchDefaultMessage(io, a, label, prov, extra, &said)) |msg| return .{ .err = msg };
         return .{ .ok = .{ .said = try said.toOwnedSlice(a), .other_default = false } };
     }
     return .{ .ok = .{ .said = try said.toOwnedSlice(a), .other_default = !same_service } };
@@ -210,6 +220,30 @@ pub fn runLogin(io: Io, a: Allocator, args: []const []const u8) i32 {
         };
     }
     if (keyTarget(service, parsed.value("--key-env"))) |target| {
+        if (parsed.flag("--default")) {
+            if (target.provider) |prov| {
+                if (auth.apiKey(io, a, target.name)) |existing| {
+                    if (existing.len != 0) {
+                        var said: std.ArrayList([]const u8) = .empty;
+                        defer said.deinit(a);
+                        const extra = serviceExtra(a, prov, service) catch {
+                            errln(io, "out of memory");
+                            return 1;
+                        };
+                        const switched = switchDefaultMessage(io, a, target.label, prov, extra, &said) catch |e| {
+                            errln(io, @errorName(e));
+                            return 1;
+                        };
+                        if (switched) |msg| {
+                            errln(io, msg);
+                            return 1;
+                        }
+                        for (said.items) |line| outln(io, line);
+                        return 0;
+                    }
+                }
+            }
+        }
         const key_opt = readLine(io, a);
         const key = if (key_opt) |k| k else "";
         if (key.len == 0) {
@@ -394,7 +428,7 @@ pub fn runStatus(io: Io, a: Allocator, args: []const []const u8) i32 {
     for (names.items) |name| {
         if (name.len == 0 or std.mem.eql(u8, name, prev)) continue;
         prev = name;
-        const in_env = env.isSet(name);
+        const in_env = auth.envKey(name) != null;
         var is_saved = false;
         for (saved) |kv| if (std.mem.eql(u8, kv.name, name)) {
             is_saved = true;

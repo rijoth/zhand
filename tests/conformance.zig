@@ -58,6 +58,8 @@ const FakeChatServer = struct {
     replies: []const []const u8,
     requests: std.ArrayList([]u8),
     srv: Io.net.Server,
+    content_type: []const u8 = "text/event-stream",
+    content_encoding: []const u8 = "",
 
     fn run(ctx: *FakeChatServer) void {
         for (ctx.replies) |body| {
@@ -95,7 +97,9 @@ const FakeChatServer = struct {
             ctx.requests.append(ctx.a, raw.toOwnedSlice(ctx.a) catch &.{}) catch {};
             var wbuf: [4096]u8 = undefined;
             var w = stream.writer(ctx.io, &wbuf);
-            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len}) catch continue;
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n", .{ ctx.content_type, body.len }) catch continue;
+            if (ctx.content_encoding.len != 0) w.interface.print("Content-Encoding: {s}\r\n", .{ctx.content_encoding}) catch continue;
+            w.interface.writeAll("\r\n") catch continue;
             w.interface.writeAll(body) catch continue;
             w.interface.flush() catch {};
         }
@@ -810,6 +814,138 @@ test "named provider presets route Chat Completions with built-in endpoint, mode
         } else return error.TestUnexpectedResult;
     }
     try std.testing.expectEqual(@as(usize, 4), count_configs);
+}
+
+test "models decompresses gzip responses from provider endpoints" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-gzip-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-gzip-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    const gzip_json = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xab\x56\xca\x4f\xca\x4a\x4d\x2e\x51\xb2\x52\xca\xc9\x2c\x2e\x51\xd2\x51\x4a\x49\x2c\x49\x54\xb2\x8a\xae\x56\xca\x4c\x01\x0a\xa6\x57\x65\x16\xe8\xe6\xe6\xa7\xa4\xe6\x00\xa5\xf2\x12\x73\x53\x81\x62\xee\x40\x31\x05\x5f\xb0\x58\x6d\x6c\x2d\x00\x37\x40\xb9\x7b\x42\x00\x00\x00";
+    const replies = [_][]const u8{gzip_json};
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeChatServer{ .io = io, .a = std.testing.allocator, .replies = &replies, .requests = .empty, .srv = srv, .content_type = "application/json", .content_encoding = "gzip" };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeChatServer.run, .{&ctx});
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"provider\":\"opencode-go\",\"api_base\":\"{s}\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+    const extra = [_][2][]const u8{.{ "OPENCODE_GO_API_KEY", "gzip-secret" }};
+    const out = try runCliEnv(a, io, home, work, &.{"models"}, &extra);
+    try std.testing.expectEqual(@as(u8, 0), out.rc);
+    try std.testing.expect(std.mem.indexOf(u8, out.stdout, "gzip-model") != null);
+    try group.await(io);
+    try std.testing.expectEqual(@as(usize, 1), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "GET /v1/models HTTP/1.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "accept-encoding: gzip") != null);
+}
+
+test "login --default reuses an already configured key and makes the provider default" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-login-default-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-login-default-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "env" }), "export OPENCODE_GO_API_KEY=go-secret\n", 0o600);
+    const out = try runCliEnv(a, io, home, work, &.{ "login", "opencode-go", "--default" }, &.{});
+    try std.testing.expectEqual(@as(u8, 0), out.rc);
+    try std.testing.expect(std.mem.indexOf(u8, out.stdout, "New sessions use OpenCode Go") != null);
+    const cfg = tk.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ home, "config.json" })) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("openai-chat", JS.string(cfg, "provider").?);
+    try std.testing.expectEqualStrings("https://opencode.ai/zen/go/v1", JS.string(cfg, "api_base").?);
+    try std.testing.expectEqualStrings("OPENCODE_API_KEY", JS.string(cfg, "api_key_env").?);
+    try std.testing.expectEqualStrings("deepseek-v4.1-flash", JS.string(cfg, "model").?);
+}
+
+test "interactive TUI model picker refreshes the live provider list and keeps every model" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-live-models-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-live-models-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    var listed: std.ArrayList(u8) = .empty;
+    listed.appendSlice(a, "{\"object\":\"list\",\"data\":[") catch return error.TestUnexpectedResult;
+    var i: usize = 0;
+    while (i < 120) : (i += 1) {
+        if (i > 0) listed.append(a, ',') catch return error.TestUnexpectedResult;
+        listed.appendSlice(a, try std.fmt.allocPrint(a, "{{\"id\":\"go-model-{d:0>3}\",\"name\":\"OpenCode Go Model {d}\"}}", .{ i, i })) catch return error.TestUnexpectedResult;
+    }
+    listed.appendSlice(a, "]}") catch return error.TestUnexpectedResult;
+    const replies = [_][]const u8{listed.items};
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeChatServer{ .io = io, .a = std.testing.allocator, .replies = &replies, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeChatServer.run, .{&ctx});
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"provider\":\"opencode-go\",\"model\":\"go-default\",\"api_base\":\"{s}\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+    // The OpenCode Go key comes from $FREEHAND_HOME/env under its OPENCODE_GO_API_KEY name.
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "env" }), "# credentials\nexport OPENCODE_GO_API_KEY=\"go-secret\"\n", 0o600);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    // Opening /model refreshes the provider list into models.json; the final entry past 100 is selectable.
+    mark = buf.items.len;
+    ptySend(pty.master, "/model \r");
+    try ptyExpect(pty.master, &buf, a, "Choose a model", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "1 of 129", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "go-model-119");
+    try ptyExpect(pty.master, &buf, a, "filter: go-model-119", mark, 3000);
+    const frame = try lastFrame(a, buf.items, mark);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "go-model-119") != null);
+    try std.testing.expect(std.mem.indexOf(u8, frame, "OpenCode Go Model 119") != null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 3000);
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    try std.testing.expectEqual(@as(usize, 1), ctx.requests.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "GET /v1/models HTTP/1.1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "go-secret") != null);
+    const cache = tk.fsutil.readJson(io, a, try std.fs.path.join(a, &.{ home, "models.json" })) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(JS.getPath(cache, &.{ "models", "go-model-119" }) != null);
 }
 
 test "interactive TUI shows, filters and completes the slash command menu" {

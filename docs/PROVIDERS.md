@@ -29,7 +29,7 @@ workbench connection APIs — and resolves to its protocol plus default endpoint
 | `groq` | Groq | openai-chat | https://api.groq.com/openai/v1 | GROQ_API_KEY | openai/gpt-oss-120b | auto |
 | `mistral` | Mistral | openai-chat | https://api.mistral.ai/v1 | MISTRAL_API_KEY | mistral-large-4 | auto |
 | `opencode` | OpenCode | openai-chat | https://opencode.ai/inference/openai/v1 | OPENCODE_API_KEY | deepseek-v4-pro | auto |
-| `opencode-go` | OpenCode Go | openai-chat | https://opencode.ai/zen/go/v1 | OPENCODE_API_KEY | deepseek-v4.1-flash | auto |
+| `opencode-go` | OpenCode Go | openai-chat | https://opencode.ai/zen/go/v1 | OPENCODE_API_KEY (or `OPENCODE_GO_API_KEY`) | deepseek-v4.1-flash | auto |
 | `chatgpt` | ChatGPT sign-in | openai-responses | https://api.openai.com/v1 | OPENAI_API_KEY | session default | chatgpt |
 | `ollama` | Ollama (local) | openai-chat | http://localhost:11434/v1 | — | (required) | none |
 | `lmstudio` | LM Studio (local) | openai-chat | http://localhost:1234/v1 | — | (required) | none |
@@ -73,7 +73,9 @@ Unknown names still fail with an actionable error.
 
 `opencode` posts Chat Completions to `https://opencode.ai/inference/openai/v1/chat/completions`;
 `opencode-go` posts to `https://opencode.ai/zen/go/v1/chat/completions`. Both accept `OPENCODE_API_KEY` (environment
-or saved through `zhand login opencode` / `zhand login opencode-go`), expose their default model in
+or saved through `zhand login opencode` / `zhand login opencode-go`); `opencode-go` also accepts the
+`OPENCODE_GO_API_KEY` alias, and `$FREEHAND_HOME/env` is loaded at startup so `export OPENCODE_GO_API_KEY=...` in
+`~/.config/zhand/env` works without shell startup sourcing. Both expose their default model in
 `--provider`/`login`/workbench preset lists, and send `x-opencode-session` (stable per-session dashed UUID, matching
 `x-session-id` for OpenRouter) and `User-Agent: zhand` on OpenCode hosts. Unit tests assert the preset names,
 endpoint bases, key variable, default models and service-list entries; the conformance fake Chat server runs both

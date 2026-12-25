@@ -194,6 +194,7 @@ pub fn post(io: Io, a: Allocator, url: []const u8, headers: []const std.http.Hea
     const req = client.request(.POST, uri, .{
         .redirect_behavior = .unhandled,
         .keep_alive = false,
+        .headers = .{ .accept_encoding = .omit },
         .extra_headers = headers,
     }) catch |e| {
         a.destroy(req_ptr);
@@ -348,8 +349,14 @@ pub fn requestSimple(io: Io, a: Allocator, method: std.http.Method, url: []const
     const ra = if (retryAfterHeader(resp.head.bytes)) |raw| parseRetryAfter(raw) else null;
     const ctype = if (resp.head.content_type) |ct| (a.dupe(u8, ct) catch "") else "";
     const sess = if (headerValue(resp.head.bytes, "mcp-session-id")) |v| (a.dupe(u8, v) catch null) else null;
+    const encoding = resp.head.content_encoding;
+    if (encoding == .compress) return .{ .failed = try a.dupe(u8, "unsupported content encoding") };
+    const dec_cap = encoding.minBufferCapacity();
+    const dec_buf: []u8 = if (dec_cap == 0) &.{} else a.alloc(u8, dec_cap) catch return .{ .failed = try a.dupe(u8, "out of memory") };
+    defer if (dec_buf.len != 0) a.free(dec_buf);
     var tbuf: [64]u8 = undefined;
-    const reader = resp.reader(&tbuf);
+    var decompress: std.http.Decompress = undefined;
+    const reader = resp.readerDecompressing(&tbuf, &decompress, dec_buf);
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     var buf: [8192]u8 = undefined;

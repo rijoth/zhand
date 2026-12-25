@@ -23,6 +23,7 @@ const env = @import("env.zig");
 const settings = @import("settings.zig");
 const mcp = @import("mcp.zig");
 const connections = @import("connections.zig");
+const auth = @import("auth.zig");
 const snapshots = @import("snapshots.zig");
 
 const io = std.testing.io;
@@ -1091,4 +1092,27 @@ test "snapshots checkpoint, diff, changes, and undo with real git" {
     try std.testing.expect(!fsutil.exists(io, try std.fs.path.join(a, &.{ work, "b.txt" })));
     try std.testing.expectEqual(@as(usize, 0), snaps.readEntries().array.items.len);
     env.test_home_override = null;
+}
+
+test "home env file loads exports, quotes, comments and the OpenCode Go key alias" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    env.clearFileEnv();
+    defer env.clearFileEnv();
+    const home = try tmpPath(a, "env-home");
+    defer fsutil.removeTree(io, home);
+    fsutil.makePath(io, home);
+    const old = env.test_home_override;
+    env.test_home_override = home;
+    defer env.test_home_override = old;
+    const content = "# credentials\nexport OPENCODE_GO_API_KEY=\"secret-go\"\nPLAIN=value # trailing\nBAD NAME=nope\n";
+    try fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "env" }), content, 0o600);
+    try std.testing.expectEqual(@as(usize, 2), env.loadHomeEnv(io, a));
+    try std.testing.expectEqualStrings("secret-go", env.get("OPENCODE_GO_API_KEY").?);
+    try std.testing.expectEqualStrings("value", env.get("PLAIN").?);
+    try std.testing.expect(env.get("BAD NAME") == null);
+    // Both the Go-specific variable and the shared OpenCode variable resolve.
+    try std.testing.expectEqualStrings("secret-go", auth.envKey("OPENCODE_API_KEY").?);
+    try std.testing.expectEqualStrings("secret-go", auth.envKey("OPENCODE_GO_API_KEY").?);
 }

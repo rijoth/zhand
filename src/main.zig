@@ -3,8 +3,9 @@ const zhand = @import("zhand");
 
 pub fn main(init: std.process.Init) !void {
     zhand.env.current = init.minimal.environ;
-    zhand.process.init();
     const arena = init.arena.allocator();
+    _ = zhand.env.loadHomeEnv(init.io, arena);
+    zhand.process.init();
     const args = try init.minimal.args.toSlice(arena);
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(arena);

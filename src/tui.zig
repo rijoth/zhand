@@ -22,6 +22,7 @@ const permissions = @import("permissions.zig");
 const auth = @import("auth.zig");
 const connections = @import("connections.zig");
 const providers = @import("providers.zig");
+const models = @import("models.zig");
 const commands = @import("commands.zig");
 const tui_input = @import("tui_input.zig");
 const tui_render = @import("tui_render.zig");
@@ -1945,6 +1946,20 @@ fn splitArgs(a: Allocator, rest: []const u8) ![][]const u8 {
     return out.toOwnedSlice(a);
 }
 
+fn refreshCurrentModels(ui: *UiCtx) void {
+    const io = ui.io;
+    const a = ui.a;
+    const kind = providers.Kind.of(&ui.agent.cfg) catch return;
+    const base = ui.agent.cfg.textOr(a, "api_base", providers.defaultApiBase(&ui.agent.cfg)) catch return;
+    if (base.len == 0) return;
+    const env_name = ui.agent.cfg.text("api_key_env") orelse providers.defaultApiKeyEnv(&ui.agent.cfg);
+    const configured_auth = ui.agent.cfg.textOr(a, "auth", "auto") catch "auto";
+    const auth_mode = providers.effectiveAuth(&ui.agent.cfg, configured_auth);
+    var token: []const u8 = "";
+    if (!std.mem.eql(u8, auth_mode, "none")) token = auth.sessionKey(io, a, env_name) orelse "";
+    _ = models.refreshModels(io, a, token, base, kind.name()) catch {};
+}
+
 fn pickModel(ui: *UiCtx) void {
     const io = ui.io;
     const a = ui.a;
@@ -1952,6 +1967,8 @@ fn pickModel(ui: *UiCtx) void {
     var slugs: std.ArrayList([]const u8) = .empty;
     defer slugs.deinit(a);
     slugs.append(a, current) catch return;
+    // Best-effort live refresh so the picker includes the provider's whole current list, not just an old cache.
+    refreshCurrentModels(ui);
     const cache = settings.modelsCache(io, a);
     const known = JS.get(cache, "models");
     if (known != null and known.? == .object) {
@@ -1959,7 +1976,6 @@ fn pickModel(ui: *UiCtx) void {
         var extra: std.ArrayList([]const u8) = .empty;
         defer extra.deinit(a);
         while (it.next()) |e| {
-            if (extra.items.len >= 100) break;
             if (std.mem.eql(u8, e.key_ptr.*, current)) continue;
             extra.append(a, e.key_ptr.*) catch {};
         }
@@ -1972,7 +1988,6 @@ fn pickModel(ui: *UiCtx) void {
     }
     const fallback = [_][]const u8{ "gpt-6-astra", "gpt-5.5", "claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "deepseek-v4-pro", "kimi-k3.1-pro", "qwen3.8-max" };
     for (fallback) |f| {
-        if (slugs.items.len >= 100) break;
         var seen = false;
         for (slugs.items) |s| if (std.mem.eql(u8, s, f)) {
             seen = true;
@@ -2644,6 +2659,35 @@ fn handleLogin(ui: *UiCtx, rest: []const u8) void {
         }
     }
     if (key_env) |name| {
+        if (make_default) {
+            if (service_spec) |spec| {
+                if (auth.apiKey(io, a, name)) |existing| {
+                    if (existing.len != 0) {
+                        var extra = JS.obj();
+                        if (spec.api_base.len > 0) JS.putStr(a, &extra, "api_base", spec.api_base) catch {};
+                        if (spec.api_key_env.len > 0) JS.putStr(a, &extra, "api_key_env", spec.api_key_env) catch {};
+                        if (spec.model.len > 0) JS.putStr(a, &extra, "model", spec.model) catch {};
+                        const def_res = connections.setDefaultProvider(io, a, spec.provider, extra) catch |e| {
+                            printErrMsg(io, a, std.fmt.allocPrint(a, "cannot make {s} the default: {s}", .{ label, @errorName(e) }) catch "cannot save default provider");
+                            return;
+                        };
+                        switch (def_res) {
+                            .ok => {},
+                            .err => |m| {
+                                printErrMsg(io, a, std.fmt.allocPrint(a, "cannot make {s} the default: {s}", .{ label, m }) catch "cannot save default provider");
+                                return;
+                            },
+                        }
+                        JS.putStr(a, &ui.agent.cfg.v, "provider", spec.provider) catch {};
+                        JS.putStr(a, &ui.agent.cfg.v, "api_key_env", spec.api_key_env) catch {};
+                        if (spec.api_base.len > 0) JS.putStr(a, &ui.agent.cfg.v, "api_base", spec.api_base) catch {};
+                        if (spec.model.len > 0) JS.putStr(a, &ui.agent.cfg.v, "model", spec.model) catch {};
+                        writeOut(io, "Switched this session and new sessions to that connection.\n");
+                        return;
+                    }
+                }
+            }
+        }
         const prompt = std.fmt.allocPrint(a, "API key for {s} (hidden): ", .{label}) catch "API key: ";
         const secret_opt = tui_input.readSecret(io, a, prompt);
         if (secret_opt) |secret_raw| {
