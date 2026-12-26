@@ -36,8 +36,8 @@
   `workflow.zig` trusted v1 JSON runner with journal/resume; `sdk.zig`
   Zig SDK + stdio JSON-RPC; `a2a.zig` A2A card/task store, tenant policies/quotas, bounded task event/artifact support; `adapters.zig` signed webhook verification/replay;
   `cmd_ext.zig` experimental CLI commands; `c_api.zig` optional C ABI over the SDK.
-- **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` + `tui_render.zig` (raw-mode line editor with bounded history,
-  Ctrl-R incremental search, cell-width CJK layout, bracketed paste and filtered `/` command menu; safe streaming
+- **Interfaces**: `cli.zig`, `tui.zig` + `tui_input.zig` + `tui_render.zig` (raw-mode line editor with bounded history persisted/shared in `$FREEHAND_HOME/history`,
+  Ctrl-R incremental search, cell-width CJK layout, bracketed paste with large-paste placeholders, turn-end status closures/context warning and filtered `/` command menu; safe streaming
   Markdown/tool-preview renderer; pickers and image attachments; reference-style in-place live region with a persistent
   boxed input/footer and, during turns, a bounded plain pending-reply preview above it via synchronized `Screen`
   paint/commit/cursor tracking),

@@ -1862,6 +1862,51 @@ pub fn renderNoticeLine(a: Allocator, text: []const u8, theme: Theme) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
+/// Renders a wrapped transcript marker block: the first line starts with `mark + " "` in
+/// `mark_style` and continuation lines indent two cells; the text wraps with `text_style`.
+pub fn renderMarkedLines(a: Allocator, mark_in: []const u8, text_in: []const u8, mark_style: Style, text_style: Style, cols: usize, theme: Theme, max_bytes: usize) ![][]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const ar = arena_state.allocator();
+    const cap: usize = if (max_bytes == 0) 1_048_576 else @max(max_bytes, 1);
+    const clean = try sanitize(ar, text_in[0..@min(text_in.len, cap)], cap);
+    const total_cells = @max(cols, 20) -| RIGHT_MARGIN_CELLS;
+    const mark = glyph(mark_in, theme);
+    var rendered: std.ArrayList(RenderLine) = .empty;
+    var it = std.mem.splitScalar(u8, clean, '\n');
+    var first_logical = true;
+    while (it.next()) |raw_line| {
+        var first = RenderLine{};
+        if (first_logical) {
+            try first.push(ar, mark, mark_style);
+            try first.push(ar, " ", Style{});
+        } else {
+            try first.push(ar, GUTTER_INDENT, Style{});
+        }
+        first_logical = false;
+        const rest = try spacesLine(ar, GUTTER_CELLS, Style{});
+        if (std.mem.trim(u8, raw_line, " \t\r").len == 0) {
+            try rendered.append(ar, first);
+            continue;
+        }
+        const spans = [_]RenderSpan{.{ .text = raw_line, .style = text_style }};
+        const wrapped = try wrapSpans(ar, &spans, total_cells, &first, &rest);
+        for (wrapped) |line| try rendered.append(ar, line);
+    }
+    return renderLinesToAnsi(a, rendered.items, theme);
+}
+
+/// Renders a wrapped notice block (`· text`, column-2 continuations) in a chosen style.
+pub fn renderNoticeLines(a: Allocator, text: []const u8, style: Style, cols: usize, theme: Theme, max_bytes: usize) ![][]u8 {
+    return renderMarkedLines(a, "·", text, style, style, cols, theme, max_bytes);
+}
+
+/// Renders a turn-end closure (`✓ Worked for 3s`, `■ Interrupted · …`, `✗ …`) with a colored
+/// mark and wrapped text.
+pub fn renderTurnStatusLines(a: Allocator, mark: []const u8, text: []const u8, mark_style: Style, text_style: Style, cols: usize, theme: Theme, max_bytes: usize) ![][]u8 {
+    return renderMarkedLines(a, mark, text, mark_style, text_style, cols, theme, max_bytes);
+}
+
 /// Status color for a bash/tool call. NO_COLOR terminals turn off the color in `appendSgr`
 /// and rely on the status glyph instead.
 pub const ToolStatus = enum { running, ok, failed };
@@ -1978,10 +2023,31 @@ fn resultPrefixLine(a: Allocator, theme: Theme, style: Style) !RenderLine {
     return line;
 }
 
+fn looksLikeDiff(lines: []const []const u8) bool {
+    for (lines) |line| {
+        if (std.mem.startsWith(u8, line, "@@ ") or std.mem.startsWith(u8, line, "diff --git ") or std.mem.startsWith(u8, line, "+++ ")) return true;
+    }
+    return false;
+}
+
+/// Reference `Thread::diff_style`: bold headers, green additions, red deletions, accent hunks.
+fn diffStyle(line: []const u8) Style {
+    if (std.mem.startsWith(u8, line, "+++") or std.mem.startsWith(u8, line, "---") or std.mem.startsWith(u8, line, "diff ")) return .{ .bold = true };
+    if (std.mem.startsWith(u8, line, "+")) return .{ .fg = .{ .role = .add } };
+    if (std.mem.startsWith(u8, line, "-")) return .{ .fg = .{ .role = .del } };
+    if (std.mem.startsWith(u8, line, "@@")) return .{ .fg = .{ .role = .accent } };
+    return .{ .fg = .{ .role = .dim } };
+}
+
+fn toolOutputLineStyle(line: []const u8, is_diff: bool) Style {
+    return if (is_diff) diffStyle(line) else .{ .fg = .{ .role = .dim } };
+}
+
 /// Renders a tool result block with the tree connector on the first line (`  ⎿  text`) and
 /// continuation lines aligned at `RESULT_TEXT_COL` (five spaces). `all_lines = false` shows
 /// only the first non-empty output line plus `… (+N lines, ctrl+o to expand)`; `true` expands
-/// every line for Ctrl-O. Failures prepend `exit N` in red.
+/// every line for Ctrl-O. Failures prepend `exit N` in red; git-style diffs color headers,
+/// hunks, additions and deletions like the reference.
 pub fn renderToolResultLines(a: Allocator, body_in: []const u8, status: ToolStatus, exit_code: ?i32, cols: usize, theme: Theme, max_bytes: usize, all_lines: bool) ![][]u8 {
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -1995,6 +2061,7 @@ pub fn renderToolResultLines(a: Allocator, body_in: []const u8, status: ToolStat
         if (std.mem.trim(u8, line, " \t").len == 0) continue;
         try source_lines.append(ar, line);
     }
+    const is_diff = looksLikeDiff(source_lines.items);
     const total = @max(cols, 20) -| RIGHT_MARGIN_CELLS;
     const dim = Style{ .fg = .{ .role = .dim } };
     const err_style = Style{ .fg = .{ .role = .err } };
@@ -2028,7 +2095,7 @@ pub fn renderToolResultLines(a: Allocator, body_in: []const u8, status: ToolStat
                 if (idx == 0 and status == .failed) {
                     if (try emit_exit(ar, &spans, exit_code, err_style)) try spans.append(ar, .{ .text = " ", .style = dim });
                 }
-                try spans.append(ar, .{ .text = text, .style = dim });
+                try spans.append(ar, .{ .text = text, .style = toolOutputLineStyle(text, is_diff) });
                 const first_prefix: *const RenderLine = if (idx == 0) &prefix else &continuation;
                 const wrapped = try wrapSpans(ar, spans.items, total, first_prefix, &continuation);
                 for (wrapped) |line| try rendered.append(ar, line);
@@ -2043,7 +2110,7 @@ pub fn renderToolResultLines(a: Allocator, body_in: []const u8, status: ToolStat
             if (status == .failed) {
                 if (try emit_exit(ar, &spans, exit_code, err_style)) try spans.append(ar, .{ .text = " ", .style = dim });
             }
-            try spans.append(ar, .{ .text = source_lines.items[0], .style = dim });
+            try spans.append(ar, .{ .text = source_lines.items[0], .style = toolOutputLineStyle(source_lines.items[0], is_diff) });
             if (source_lines.items.len > 1) {
                 const suffix = try std.fmt.allocPrint(ar, " … (+{d} lines, ctrl+o to expand)", .{source_lines.items.len - 1});
                 try spans.append(ar, .{ .text = suffix, .style = dim });
@@ -2894,6 +2961,35 @@ test "tool headers and result connectors show status, glyph fallback and exit N"
     }
 }
 
+test "tool output colors diff headers, hunks, additions and deletions" {
+    const theme = Theme{ .mode = .true_color, .dark = true };
+    const diff_body = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n context";
+    const lines = try renderToolResultLines(testing.allocator, diff_body, .ok, null, 100, theme, 4096, true);
+    defer freeLines(testing.allocator, lines);
+    try testing.expectEqual(@as(usize, 7), lines.len);
+    try testing.expect(std.mem.indexOf(u8, lines[0], "\x1b[1mdiff --git") != null);
+    try testing.expect(std.mem.indexOf(u8, lines[1], "\x1b[1m--- a/a.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, lines[2], "\x1b[1m+++ b/a.txt") != null);
+    try testing.expect(std.mem.indexOf(u8, lines[3], "\x1b[38;2;110;139;255m@@") != null);
+    try testing.expect(std.mem.indexOf(u8, lines[4], "\x1b[38;2;255;107;94m-old") != null);
+    try testing.expect(std.mem.indexOf(u8, lines[5], "\x1b[38;2;76;195;138m+new") != null);
+    try testing.expect(std.mem.indexOf(u8, lines[6], "\x1b[38;2;162;167;175mcontext") != null);
+
+    // Folded output keeps the first hunk styled with an accent line and a dim suffix.
+    const folded = try renderToolResultLines(testing.allocator, "@@ -1 +1 @@\n-old\n+new", .ok, null, 100, theme, 4096, false);
+    defer freeLines(testing.allocator, folded);
+    try testing.expect(std.mem.indexOf(u8, folded[0], "\x1b[38;2;110;139;255m@@") != null);
+    try testing.expect(std.mem.indexOf(u8, folded[0], "(+2 lines, ctrl+o to expand)") != null);
+
+    // NO_COLOR keeps bold headers but drops add/del colors.
+    const mono = Theme{ .mode = .none, .dark = true };
+    const mono_lines = try renderToolResultLines(testing.allocator, diff_body, .ok, null, 100, mono, 4096, true);
+    defer freeLines(testing.allocator, mono_lines);
+    try testing.expect(std.mem.indexOf(u8, mono_lines[0], "\x1b[1mdiff --git") != null);
+    try testing.expect(std.mem.indexOf(u8, mono_lines[5], "+new") != null);
+    try testing.expect(std.mem.indexOf(u8, mono_lines[5], "38;") == null);
+}
+
 test "startup header renders split wordmark and metadata responsively" {
     const theme = Theme{ .mode = .true_color, .dark = true };
     const info = StartupHeaderInfo{
@@ -3016,4 +3112,45 @@ test "startup header handles clean git, missing git and sanitized metadata" {
     defer testing.allocator.free(long_plain);
     try testing.expect(std.mem.indexOf(u8, long_plain, "dirty") != null);
     try testing.expect(std.mem.indexOf(u8, long_plain, "…") != null);
+}
+
+test "turn-end status lines style marks and wrap with column-2 continuations" {
+    const theme = Theme{ .mode = .true_color, .dark = true };
+    const ok = Style{ .fg = .{ .role = .ok } };
+    const err = Style{ .fg = .{ .role = .err } };
+    const dim = Style{ .fg = .{ .role = .dim } };
+    const warn = Style{ .fg = .{ .role = .warn } };
+    const ok_lines = try renderTurnStatusLines(testing.allocator, "✓", "Worked for 12s", ok, dim, 80, theme, 4096);
+    defer freeLines(testing.allocator, ok_lines);
+    try testing.expectEqual(@as(usize, 1), ok_lines.len);
+    try testing.expect(std.mem.indexOf(u8, ok_lines[0], "38;2;76;195;138") != null);
+    try testing.expect(std.mem.indexOf(u8, ok_lines[0], "38;2;162;167;175") != null);
+    const ok_plain = try plainJoined(testing.allocator, ok_lines);
+    defer testing.allocator.free(ok_plain);
+    try testing.expectEqualStrings("✓ Worked for 12s", ok_plain);
+
+    const err_lines = try renderTurnStatusLines(testing.allocator, "✗", "The conversation no longer fits: a very long summary that must wrap across several lines so the continuation stays under the marker", err, err, 40, theme, 4096);
+    defer freeLines(testing.allocator, err_lines);
+    try testing.expect(err_lines.len > 1);
+    for (err_lines) |line| {
+        try testing.expect(std.mem.indexOf(u8, line, "38;2;255;107;94") != null);
+        const clean = try sanitize(testing.allocator, line, 4096);
+        defer testing.allocator.free(clean);
+        try testing.expect(displayWidth(clean) <= 40);
+    }
+    const err_plain = try plainJoined(testing.allocator, err_lines);
+    defer testing.allocator.free(err_plain);
+    try testing.expect(std.mem.startsWith(u8, err_plain, "✗ The conversation"));
+    var cont = std.mem.splitScalar(u8, err_plain, '\n');
+    _ = cont.next();
+    try testing.expect(std.mem.startsWith(u8, cont.next().?, "  "));
+
+    // NO_COLOR drops the colored marks and keeps wrapped plain text; notices use the warn style.
+    const mono = Theme{ .mode = .none, .dark = true };
+    const notice_lines = try renderNoticeLines(testing.allocator, "The context is 85% full", warn, 40, mono, 4096);
+    defer freeLines(testing.allocator, notice_lines);
+    const notice_plain = try plainJoined(testing.allocator, notice_lines);
+    defer testing.allocator.free(notice_plain);
+    try testing.expectEqualStrings("· The context is 85% full", notice_plain);
+    try testing.expect(std.mem.indexOf(u8, notice_lines[0], "\x1b[") == null);
 }

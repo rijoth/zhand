@@ -497,8 +497,12 @@ pub const LineEditor = struct {
     text: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
     goal: ?usize = null,
+    /// Large bracketed pastes behind `[Pasted text #N +M lines]` placeholders, in insertion order.
+    pastes: std.ArrayList([]u8) = .empty,
 
     pub fn deinit(self: *LineEditor, a: Allocator) void {
+        for (self.pastes.items) |body| a.free(body);
+        self.pastes.deinit(a);
         self.text.deinit(a);
     }
 
@@ -554,6 +558,65 @@ pub const LineEditor = struct {
         const stop = nextBoundary(self.text.items, self.cursor);
         self.text.replaceRangeAssumeCapacity(self.cursor, stop - self.cursor, "");
         self.goal = null;
+    }
+
+    /// Inserts a bracketed paste. Large pastes (over 1500 bytes or 20 lines) collapse behind a
+    /// FreeHand-style `[Pasted text #N +M lines] ` placeholder; small pastes keep the existing
+    /// flattened single-line normalization.
+    pub fn paste(self: *LineEditor, a: Allocator, raw: []const u8) !void {
+        const block = try normalizePasteLines(a, raw);
+        const lines = pasteLineCount(block);
+        if (block.len > 1500 or lines > 20) {
+            self.pastes.append(a, block) catch |e| {
+                a.free(block);
+                return e;
+            };
+            const token = std.fmt.allocPrint(a, "[Pasted text #{d} +{d} lines] ", .{ self.pastes.items.len, lines }) catch |e| {
+                _ = self.pastes.pop();
+                a.free(block);
+                return e;
+            };
+            defer a.free(token);
+            self.insert(a, token) catch |e| {
+                _ = self.pastes.pop();
+                a.free(block);
+                return e;
+            };
+        } else {
+            defer a.free(block);
+            const flat = try normalizePaste(a, raw);
+            defer a.free(flat);
+            try self.insert(a, flat);
+        }
+    }
+
+    /// Replaces every `[Pasted text #N +M lines]` token with its stored body.
+    pub fn expandPastes(self: *const LineEditor, a: Allocator, text: []const u8) ![]u8 {
+        var out = try a.dupe(u8, text);
+        errdefer a.free(out);
+        for (self.pastes.items, 0..) |body, i| {
+            var pat_buf: [64]u8 = undefined;
+            const pat = std.fmt.bufPrint(&pat_buf, "[Pasted text #{d} +{d} lines]", .{ i + 1, pasteLineCount(body) }) catch continue;
+            if (std.mem.indexOf(u8, out, pat) == null) continue;
+            const next = try replaceAll(a, out, pat, body);
+            a.free(out);
+            out = next;
+        }
+        return out;
+    }
+
+    /// Finds the placeholder under the cursor for Backspace (`before`) or Delete.
+    pub fn placeholderAt(self: *const LineEditor, before: bool) ?[2]usize {
+        const text = self.text.items;
+        const pos = self.cursor;
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, text, from, "[Pasted text #")) |start| {
+            const close = std.mem.indexOfScalarPos(u8, text, start, ']') orelse return null;
+            const stop = close + 1;
+            if ((before and start < pos and pos <= stop) or (!before and start <= pos and pos < stop)) return .{ start, stop };
+            from = stop;
+        }
+        return null;
     }
 
     fn lineStart(self: *const LineEditor) usize {
@@ -798,58 +861,45 @@ const PASTE_START = "\x1b[200~";
 const PASTE_END = "\x1b[201~";
 
 /// Turns terminal bytes into keys; escape sequences split across reads wait for the rest.
-/// Bracketed paste payloads are accumulated up to `MAX_PASTE_BYTES` and returned as one key;
-/// pasted newlines therefore never submit the input prematurely.
+/// Bracketed paste payloads are buffered dynamically and returned as one key without a
+/// 16 KiB cap; pasted newlines therefore never submit the input prematurely.
 pub const KeyParser = struct {
+    /// Retained for callers/tests that reference the old paste window; pastes are no longer capped.
     pub const MAX_PASTE_BYTES: usize = 16384;
 
-    buf: [KeyParser.MAX_PASTE_BYTES + 128]u8 = undefined,
-    len: usize = 0,
-    paste_active: bool = false,
-    paste_buf: [MAX_PASTE_BYTES]u8 = undefined,
-    paste_len: usize = 0,
-    paste_truncated: bool = false,
+    buf: std.ArrayListUnmanaged(u8) = .empty,
+    start: usize = 0,
+    paste_buf: std.ArrayListUnmanaged(u8) = .empty,
+
+    pub fn deinit(self: *KeyParser) void {
+        self.buf.deinit(std.heap.c_allocator);
+        self.paste_buf.deinit(std.heap.c_allocator);
+    }
+
+    fn view(self: *const KeyParser) []const u8 {
+        return self.buf.items[self.start..];
+    }
+
+    fn compact(self: *KeyParser) void {
+        if (self.start == 0) return;
+        if (self.start >= self.buf.items.len) {
+            self.buf.clearRetainingCapacity();
+            self.start = 0;
+            return;
+        }
+        const rest = self.buf.items.len - self.start;
+        std.mem.copyForwards(u8, self.buf.items[0..rest], self.buf.items[self.start..]);
+        self.buf.items.len = rest;
+        self.start = 0;
+    }
 
     pub fn feed(self: *KeyParser, bytes: []const u8) void {
-        // A large paste arriving in one chunk is handled directly so its start marker is never
-        // evicted from the fixed parse window.
-        if (self.len == 0 and !self.paste_active and bytes.len > self.buf.len and std.mem.startsWith(u8, bytes, PASTE_START)) {
-            const payload = bytes[PASTE_START.len..];
-            self.paste_len = 0;
-            self.paste_truncated = false;
-            if (std.mem.indexOf(u8, payload, PASTE_END)) |rel| {
-                self.paste_active = true;
-                self.appendPaste(payload[0..rel]);
-                const trailing = payload[rel + PASTE_END.len ..];
-                @memcpy(self.buf[0..PASTE_END.len], PASTE_END);
-                self.len = PASTE_END.len;
-                if (trailing.len > 0) self.feed(trailing);
-            } else {
-                self.paste_active = true;
-                const keep = KeyParser.endPrefixLen(payload);
-                self.appendPaste(payload[0 .. payload.len - keep]);
-                @memcpy(self.buf[0..keep], payload[payload.len - keep ..]);
-                self.len = keep;
-            }
-            return;
-        }
-        if (bytes.len >= self.buf.len) {
-            @memcpy(&self.buf, bytes[bytes.len - self.buf.len ..]);
-            self.len = self.buf.len;
-            return;
-        }
-        const room = self.buf.len - self.len;
-        if (bytes.len > room) {
-            const keep = self.buf.len - bytes.len;
-            std.mem.copyForwards(u8, self.buf[0..keep], self.buf[self.len - keep .. self.len]);
-            self.len = keep;
-        }
-        @memcpy(self.buf[self.len .. self.len + bytes.len], bytes);
-        self.len += bytes.len;
+        self.compact();
+        self.buf.appendSlice(std.heap.c_allocator, bytes) catch {};
     }
 
     pub fn pending(self: *const KeyParser) bool {
-        return self.len > 0 or self.paste_active;
+        return self.start < self.buf.items.len;
     }
 
     fn isPrefixOf(buf: []const u8, marker: []const u8) bool {
@@ -857,95 +907,47 @@ pub const KeyParser = struct {
         return std.mem.eql(u8, buf, marker[0..buf.len]);
     }
 
-    fn endPrefixLen(buf: []const u8) usize {
-        const max = @min(buf.len, PASTE_END.len - 1);
-        var k = max;
-        while (k > 0) : (k -= 1) {
-            if (std.mem.eql(u8, buf[buf.len - k ..], PASTE_END[0..k])) return k;
-        }
-        return 0;
-    }
-
-    fn appendPaste(self: *KeyParser, bytes: []const u8) void {
-        const room = MAX_PASTE_BYTES - self.paste_len;
-        const n = @min(room, bytes.len);
-        if (n > 0) {
-            @memcpy(self.paste_buf[self.paste_len .. self.paste_len + n], bytes[0..n]);
-            self.paste_len += n;
-        }
-        if (bytes.len > n) self.paste_truncated = true;
-    }
-
-    fn nextPaste(self: *KeyParser, flush: bool) ?Key {
-        const buf = self.buf[0..self.len];
-        if (std.mem.indexOf(u8, buf, PASTE_END)) |idx| {
-            self.appendPaste(buf[0..idx]);
-            self.consume(idx + PASTE_END.len);
-            self.paste_active = false;
-            const key = Key{ .paste = .{ .text = self.paste_buf[0..self.paste_len], .truncated = self.paste_truncated } };
-            self.paste_len = 0;
-            self.paste_truncated = false;
-            return key;
-        }
-        if (flush) {
-            self.appendPaste(buf);
-            self.consume(self.len);
-            self.paste_active = false;
-            const key = Key{ .paste = .{ .text = self.paste_buf[0..self.paste_len], .truncated = self.paste_truncated } };
-            self.paste_len = 0;
-            self.paste_truncated = false;
-            return key;
-        }
-        const keep = KeyParser.endPrefixLen(buf);
-        const take = buf.len - keep;
-        if (take > 0) {
-            self.appendPaste(buf[0..take]);
-            self.consume(take);
-        }
-        return null;
-    }
-
     pub fn next(self: *KeyParser, flush: bool) ?Key {
+        self.compact();
         while (true) {
-            if (self.paste_active) return self.nextPaste(flush);
-            if (self.len == 0) return null;
-            const b = self.buf[0..self.len];
+            const b = self.view();
+            if (b.len == 0) return null;
             if (b.len >= PASTE_START.len and std.mem.eql(u8, b[0..PASTE_START.len], PASTE_START)) {
-                self.consume(PASTE_START.len);
-                self.paste_active = true;
-                self.paste_len = 0;
-                self.paste_truncated = false;
-                continue;
+                const payload = b[PASTE_START.len..];
+                if (std.mem.indexOf(u8, payload, PASTE_END)) |idx| {
+                    self.paste_buf.clearRetainingCapacity();
+                    self.paste_buf.appendSlice(std.heap.c_allocator, payload[0..idx]) catch {};
+                    self.start += PASTE_START.len + idx + PASTE_END.len;
+                    return .{ .paste = .{ .text = self.paste_buf.items, .truncated = false } };
+                }
+                if (flush) {
+                    self.paste_buf.clearRetainingCapacity();
+                    self.paste_buf.appendSlice(std.heap.c_allocator, payload) catch {};
+                    self.start += b.len;
+                    return .{ .paste = .{ .text = self.paste_buf.items, .truncated = false } };
+                }
+                return null;
             }
             if (KeyParser.isPrefixOf(b, PASTE_START)) {
                 if (!flush) return null;
                 // Incomplete start marker on flush: emit the leading ESC as a plain escape.
-                self.consume(1);
+                self.start += 1;
                 return .escape;
             }
             const parsed = self.parse(flush);
             switch (parsed) {
                 .incomplete => return null,
-                .skip => |n| self.consume(@min(n, self.len)),
+                .skip => |n| self.start += @min(n, b.len),
                 .key => |k| {
-                    self.consume(@min(k.used, self.len));
+                    self.start += @min(k.used, b.len);
                     return k.value;
                 },
             }
         }
     }
 
-    fn consume(self: *KeyParser, n: usize) void {
-        if (n >= self.len) {
-            self.len = 0;
-            return;
-        }
-        std.mem.copyForwards(u8, self.buf[0 .. self.len - n], self.buf[n..self.len]);
-        self.len -= n;
-    }
-
     fn parseEscape(self: *const KeyParser, flush: bool) Parsed {
-        const b = self.buf[0..self.len];
+        const b = self.view();
         if (b.len == 1) {
             if (flush) return keyParsed(.escape, 1);
             return .incomplete;
@@ -1029,7 +1031,7 @@ pub const KeyParser = struct {
     }
 
     fn parse(self: *const KeyParser, flush: bool) Parsed {
-        const b = self.buf[0..self.len];
+        const b = self.view();
         switch (b[0]) {
             0x1b => return self.parseEscape(flush),
             '\r' => return keyParsed(.enter, 1),
@@ -1911,18 +1913,118 @@ pub const RawMode = struct {
     }
 };
 
-/// In-memory prompt history for one TUI process (bounded, never persisted).
+const LoadedHistoryEntry = struct { text: []u8, here: bool };
+
+/// Prompt history. `init` keeps it in memory only; `initPersistent` loads and appends
+/// `$FREEHAND_HOME/history` in FreeHand's format (a `# time · folder` line, then each message
+/// line after a `+`), with the current folder's entries last so Up reaches them first.
 pub const History = struct {
     a: Allocator,
     entries: std.ArrayList([]u8) = .empty,
+    io: ?Io = null,
+    path: ?[]u8 = null,
+    cwd: ?[]u8 = null,
 
     pub fn init(a: Allocator) History {
         return .{ .a = a };
     }
 
+    /// Loads the shared history file under the zhand/FreeHand home for `cwd`.
+    pub fn initPersistent(io: Io, a: Allocator, cwd: []const u8) !History {
+        const home = try env.freehandHome(a);
+        defer a.free(home);
+        const path = try std.fs.path.join(a, &.{ home, "history" });
+        defer a.free(path);
+        return initPersistentAt(io, a, path, cwd);
+    }
+
+    /// Loads a specific history file, for tests and callers that already know its path.
+    pub fn initPersistentAt(io: Io, a: Allocator, path_in: []const u8, cwd_in: []const u8) !History {
+        const path = try a.dupe(u8, path_in);
+        const cwd = a.dupe(u8, cwd_in) catch |e| {
+            a.free(path);
+            return e;
+        };
+        var h = History{ .a = a, .io = io, .path = path, .cwd = cwd };
+        errdefer h.deinit();
+        try h.load();
+        return h;
+    }
+
     pub fn deinit(self: *History) void {
         for (self.entries.items) |e| self.a.free(e);
         self.entries.deinit(self.a);
+        if (self.path) |p| self.a.free(p);
+        if (self.cwd) |dir| self.a.free(dir);
+        self.path = null;
+        self.cwd = null;
+    }
+
+    /// Reads the file into memory, putting this folder's entries after all others.
+    pub fn load(self: *History) !void {
+        const io = self.io orelse return;
+        const path = self.path orelse return;
+        const cwd = self.cwd orelse return;
+        for (self.entries.items) |e| self.a.free(e);
+        self.entries.clearRetainingCapacity();
+        const raw = fsutil.readFileNoLimit(io, self.a, path) orelse return;
+        defer self.a.free(raw);
+
+        var parsed: std.ArrayList(LoadedHistoryEntry) = .empty;
+        defer {
+            for (parsed.items) |e| if (e.text.len > 0) self.a.free(e.text);
+            parsed.deinit(self.a);
+        }
+        var lines: std.ArrayList([]const u8) = .empty;
+        defer lines.deinit(self.a);
+        var at_here = false;
+        var it = std.mem.splitScalar(u8, raw, '\n');
+        while (it.next()) |line| {
+            if (line.len > 0 and line[0] == '+') {
+                try lines.append(self.a, line[1..]);
+                continue;
+            }
+            try flushLoadedEntry(self.a, &parsed, &lines, at_here);
+            if (std.mem.startsWith(u8, line, "# ")) {
+                const header = line[2..];
+                at_here = false;
+                if (std.mem.indexOf(u8, header, " · ")) |sep| {
+                    const folder = std.mem.trim(u8, header[sep + " · ".len ..], " \t\r\n");
+                    at_here = std.mem.eql(u8, folder, cwd);
+                }
+            }
+        }
+        try flushLoadedEntry(self.a, &parsed, &lines, at_here);
+
+        const total = parsed.items.len;
+        var skip = if (total > MAX_HISTORY) total - MAX_HISTORY else 0;
+        for ([_]bool{ false, true }) |want_here| {
+            for (parsed.items) |*e| {
+                if (e.here != want_here) continue;
+                if (skip > 0) {
+                    skip -= 1;
+                    self.a.free(e.text);
+                    e.text = "";
+                    continue;
+                }
+                try self.entries.append(self.a, e.text);
+                e.text = "";
+            }
+        }
+    }
+
+    fn flushLoadedEntry(a: Allocator, parsed: *std.ArrayList(LoadedHistoryEntry), lines: *std.ArrayList([]const u8), at_here: bool) !void {
+        if (lines.items.len == 0) return;
+        var buf: std.ArrayList(u8) = .empty;
+        errdefer buf.deinit(a);
+        for (lines.items, 0..) |line, i| {
+            if (i > 0) try buf.append(a, '\n');
+            try buf.appendSlice(a, line);
+        }
+        const text = try buf.toOwnedSlice(a);
+        errdefer a.free(text);
+        try parsed.append(a, .{ .text = text, .here = at_here });
+        lines.clearRetainingCapacity();
     }
 
     pub fn len(self: *const History) usize {
@@ -1933,7 +2035,8 @@ pub const History = struct {
         return self.entries.items[index];
     }
 
-    pub fn add(self: *History, text_in: []const u8) !void {
+    /// Keeps a draft recallable in this process without writing it to the shared file.
+    pub fn remember(self: *History, text_in: []const u8) !void {
         const text = std.mem.trim(u8, text_in, " \t\r\n");
         if (text.len == 0) return;
         const bounded = text[0..@min(text.len, MAX_INPUT_BYTES)];
@@ -1946,6 +2049,43 @@ pub const History = struct {
             self.a.free(oldest);
         }
         try self.entries.append(self.a, try self.a.dupe(u8, bounded));
+    }
+
+    /// Remembers a sent prompt and appends it to the shared history file.
+    pub fn add(self: *History, text_in: []const u8) !void {
+        const text = std.mem.trim(u8, text_in, " \t\r\n");
+        if (text.len == 0) return;
+        try self.remember(text_in);
+        self.store(text_in);
+    }
+
+    /// Appends one entry to the shared history file in FreeHand format.
+    pub fn store(self: *const History, text: []const u8) void {
+        const io = self.io orelse return;
+        const path = self.path orelse return;
+        const cwd = self.cwd orelse return;
+        const t = core.now();
+        const lt = core.localTime(t);
+        const frac = t - @floor(t);
+        const micros: u32 = @intFromFloat(@min(@max(frac, 0.0), 0.999999) * 1_000_000.0);
+        var stamp_buf: [64]u8 = undefined;
+        const stamp = std.fmt.bufPrint(&stamp_buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}.{d:0>6}", .{
+            @as(u32, @intCast(@max(lt.year, 0))), lt.month, lt.day, lt.hour, lt.minute, lt.second, micros,
+        }) catch return;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(self.a);
+        buf.appendSlice(self.a, "\n# ") catch return;
+        buf.appendSlice(self.a, stamp) catch return;
+        buf.appendSlice(self.a, " · ") catch return;
+        buf.appendSlice(self.a, cwd) catch return;
+        buf.append(self.a, '\n') catch return;
+        var it = std.mem.splitScalar(u8, text, '\n');
+        while (it.next()) |line| {
+            buf.append(self.a, '+') catch return;
+            buf.appendSlice(self.a, line) catch return;
+            buf.append(self.a, '\n') catch return;
+        }
+        fsutil.appendBytes(io, self.a, path, buf.items);
     }
 
     /// Finds the newest history entry strictly before `before` containing `query`
@@ -2322,6 +2462,74 @@ fn normalizePaste(a: Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(a);
 }
 
+/// Normalizes bracketed-paste line endings (CRLF/CR -> LF), preserves newlines/tabs for
+/// placeholder bodies, and strips terminal control bytes. Invalid UTF-8 is skipped.
+fn normalizePasteLines(a: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < text.len) {
+        const b = text[i];
+        if (b == '\r') {
+            if (i + 1 < text.len and text[i + 1] == '\n') i += 1;
+            try out.append(a, '\n');
+            i += 1;
+            continue;
+        }
+        if (b == '\n' or b == '\t') {
+            try out.append(a, b);
+            i += 1;
+            continue;
+        }
+        if (b < 0x20 or b == 0x7f) {
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            try out.append(a, b);
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(b) catch {
+            i += 1;
+            continue;
+        };
+        if (i + n > text.len) break;
+        _ = std.unicode.utf8Decode(text[i .. i + n]) catch {
+            i += 1;
+            continue;
+        };
+        try out.appendSlice(a, text[i .. i + n]);
+        i += n;
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// FreeHand `paste_lines`: newline count after trimming trailing newlines, plus one.
+fn pasteLineCount(text: []const u8) usize {
+    var end = text.len;
+    while (end > 0 and text[end - 1] == '\n') end -= 1;
+    var count: usize = 1;
+    for (text[0..end]) |b| {
+        if (b == '\n') count += 1;
+    }
+    return count;
+}
+
+fn replaceAll(a: Allocator, haystack: []const u8, needle: []const u8, replacement: []const u8) ![]u8 {
+    if (needle.len == 0) return a.dupe(u8, haystack);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, haystack, pos, needle)) |idx| {
+        try out.appendSlice(a, haystack[pos..idx]);
+        try out.appendSlice(a, replacement);
+        pos = idx + needle.len;
+    }
+    try out.appendSlice(a, haystack[pos..]);
+    return out.toOwnedSlice(a);
+}
+
 fn handleKey(io: Io, a: Allocator, editor: *LineEditor, menu: *Menu, key: Key) Action {
     switch (key) {
         .char => |cp| {
@@ -2366,7 +2574,7 @@ fn handleKey(io: Io, a: Allocator, editor: *LineEditor, menu: *Menu, key: Key) A
             if (menu.visible()) _ = menu.acceptEntry(a, editor, false) catch {};
         },
         .backspace, .ctrl_h => {
-            editor.backspace();
+            if (editor.placeholderAt(true)) |range| editor.cut(range[0], range[1]) else editor.backspace();
             menu.textChanged(editor.beforeCursor());
         },
         .alt_backspace, .ctrl_w => {
@@ -2374,7 +2582,7 @@ fn handleKey(io: Io, a: Allocator, editor: *LineEditor, menu: *Menu, key: Key) A
             menu.textChanged(editor.beforeCursor());
         },
         .delete => {
-            editor.delete();
+            if (editor.placeholderAt(false)) |range| editor.cut(range[0], range[1]) else editor.delete();
             menu.textChanged(editor.beforeCursor());
         },
         .left, .ctrl_b => {
@@ -2413,10 +2621,8 @@ fn handleKey(io: Io, a: Allocator, editor: *LineEditor, menu: *Menu, key: Key) A
             stdoutWrite(io, "\x1b[2J\x1b[H");
         },
         .paste => |p| {
-            const norm = normalizePaste(a, p.text) catch "";
-            editor.insert(a, norm) catch {};
+            editor.paste(a, p.text) catch {};
             menu.textChanged(editor.beforeCursor());
-            if (p.truncated) stdoutWrite(io, "\r\x1b[K  [pasted text truncated to 16384 bytes]\n");
         },
         .escape => {
             if (menu.visible()) menu.close();
@@ -2466,7 +2672,7 @@ fn historyNext(a: Allocator, history: *const History, nav_at: *usize, draft: *co
 }
 
 fn clearInput(a: Allocator, history: *History, editor: *LineEditor, menu: *Menu, nav_at: *usize, state: *DrawState) void {
-    history.add(editor.text.items) catch {};
+    history.remember(editor.text.items) catch {};
     editor.clear();
     menu.textChanged("");
     nav_at.* = history.len();
@@ -2728,10 +2934,7 @@ pub fn handleLiveKey(a: Allocator, editor: *LineEditor, menu: *Menu, history: *c
             menu.textChanged(editor.beforeCursor());
         },
         .paste => |p| {
-            if (normalizePaste(a, p.text)) |norm| {
-                defer a.free(norm);
-                editor.insert(a, norm) catch {};
-            } else |_| {}
+            editor.paste(a, p.text) catch {};
             menu.textChanged(editor.beforeCursor());
         },
         .enter => {
@@ -2763,7 +2966,7 @@ pub fn handleLiveKey(a: Allocator, editor: *LineEditor, menu: *Menu, history: *c
             if (menu.visible()) _ = menu.acceptEntry(a, editor, false) catch {};
         },
         .backspace, .ctrl_h => {
-            editor.backspace();
+            if (editor.placeholderAt(true)) |range| editor.cut(range[0], range[1]) else editor.backspace();
             menu.textChanged(editor.beforeCursor());
         },
         .alt_backspace, .ctrl_w => {
@@ -2771,7 +2974,7 @@ pub fn handleLiveKey(a: Allocator, editor: *LineEditor, menu: *Menu, history: *c
             menu.textChanged(editor.beforeCursor());
         },
         .delete => {
-            editor.delete();
+            if (editor.placeholderAt(false)) |range| editor.cut(range[0], range[1]) else editor.delete();
             menu.textChanged(editor.beforeCursor());
         },
         .left, .ctrl_b => {
@@ -2870,6 +3073,8 @@ pub const InputStyle = struct {
     focused: bool = true,
     /// System clipboard image paste (Ctrl-V) handler; absent in plain test callers.
     paste_image: ?PasteImage = null,
+    /// Paste bodies backing `[Pasted text #N +M lines]` placeholders in `initial` (draft handoff).
+    initial_pastes: []const []const u8 = &.{},
 };
 
 fn styleStatus(style: InputStyle) StatusInfo {
@@ -2909,6 +3114,13 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
     var editor = LineEditor{};
     defer editor.deinit(a);
     if (initial.len > 0) editor.set(a, initial) catch {};
+    for (style.initial_pastes) |body| {
+        const copy = a.dupe(u8, body) catch break;
+        editor.pastes.append(a, copy) catch {
+            a.free(copy);
+            break;
+        };
+    }
     var owned_cwd: ?[]u8 = null;
     defer if (owned_cwd) |p| a.free(p);
     var local_index: FileIndex = undefined;
@@ -2929,6 +3141,7 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
     }
     var menu = Menu{ .files = files_ptr };
     var parser = KeyParser{};
+    defer parser.deinit();
     var picker = HistoryPicker{};
     defer picker.deinit(a);
     var draft: std.ArrayList(u8) = .empty;
@@ -2969,13 +3182,16 @@ pub fn readLineEventStyled(io: Io, a: Allocator, prompt: []const u8, history: *H
                 switch (processTuiKey(io, a, history, &editor, &menu, &picker, &state, &nav_at, &draft, key, allow_esc_rewind, cells, style.paste_image)) {
                     .edit => {},
                     .submit => |text| {
-                        if (clipboard.hasImageToken(text)) {
-                            const kept = clipboard.stripImageTokens(a, text) catch text;
+                        const expanded = editor.expandPastes(a, text) catch null;
+                        defer if (expanded) |e| a.free(e);
+                        const submitted = expanded orelse text;
+                        if (clipboard.hasImageToken(submitted)) {
+                            const kept = clipboard.stripImageTokens(a, submitted) catch submitted;
                             history.add(kept) catch {};
-                            if (kept.ptr != text.ptr) a.free(kept);
-                        } else history.add(text) catch {};
+                            if (kept.ptr != submitted.ptr) a.free(kept);
+                        } else history.add(submitted) catch {};
                         state.screen.clear(io);
-                        return .{ .line = finishSubmit(io, a, prompt, text, state.theme) orelse return .eof };
+                        return .{ .line = finishSubmit(io, a, prompt, submitted, state.theme) orelse return .eof };
                     },
                     .rewind => {
                         state.screen.clear(io);
@@ -3062,6 +3278,7 @@ pub fn readSecret(io: Io, a: Allocator, prompt: []const u8) ?[]const u8 {
     var editor = LineEditor{};
     defer editor.deinit(a);
     var parser = KeyParser{};
+    defer parser.deinit();
     var chunk: [128]u8 = undefined;
     while (true) {
         const n = readBytes(&chunk) orelse return null;
@@ -3257,6 +3474,7 @@ pub fn pickAtWithSubtitle(io: Io, a: Allocator, title: []const u8, subtitle: []c
     var raw = RawMode.enter() catch return null;
     defer raw.leave();
     var parser = KeyParser{};
+    defer parser.deinit();
     var at: usize = @min(initial, items.len - 1);
     var chunk: [128]u8 = undefined;
     var drawn_lines: usize = 0;
@@ -3609,6 +3827,7 @@ pub fn pickFiltered(io: Io, a: Allocator, title: []const u8, subtitle: []const u
     var raw = RawMode.enter() catch return null;
     defer raw.leave();
     var parser = KeyParser{};
+    defer parser.deinit();
     var chunk: [128]u8 = undefined;
     var drawn_lines: usize = 0;
     drawFilterPicker(io, title, subtitle, &picker, &drawn_lines);
@@ -3746,6 +3965,7 @@ test "typing filters, backspace reopens, escape closes, typing reopens" {
 
 test "key parser handles bytes, utf8, controls and split escape sequences" {
     var p = KeyParser{};
+    defer p.deinit();
     p.feed("/\x1b");
     try testing.expectEqual(Key{ .char = '/' }, p.next(false).?);
     try testing.expect(p.next(false) == null);
@@ -3889,8 +4109,65 @@ test "history bounds, dedupes and reverse searches" {
     try testing.expectEqualStrings("entry 259", history.entry(history.len() - 1));
 }
 
+test "persistent history reads and writes FreeHand format with this folder last" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-history-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    defer fsutil.removeTree(io, root);
+    fsutil.makePath(io, root);
+    const path = try std.fs.path.join(a, &.{ root, "history" });
+    const seeded = "\n# 2026-01-02 03:04:05.123456 · /work/a\n+from a\n+second line\n" ++
+        "\n# 2026-01-02 03:04:06.654321 · /work/b\n+from b\n" ++
+        "\n# 2026-01-02 03:04:07.000000 · /work/b\n+from b 2\n";
+    try fsutil.writeFile(io, a, path, seeded, null);
+
+    var here_b = try History.initPersistentAt(io, testing.allocator, path, "/work/b");
+    defer here_b.deinit();
+    try testing.expectEqual(@as(usize, 3), here_b.len());
+    try testing.expectEqualStrings("from a\nsecond line", here_b.entry(0));
+    try testing.expectEqualStrings("from b", here_b.entry(1));
+    try testing.expectEqualStrings("from b 2", here_b.entry(2));
+
+    try here_b.add("new prompt\nsecond line");
+    try testing.expectEqual(@as(usize, 4), here_b.len());
+    try testing.expectEqualStrings("new prompt\nsecond line", here_b.entry(3));
+    try here_b.remember("draft only");
+    try testing.expectEqual(@as(usize, 5), here_b.len());
+
+    const written = fsutil.readFileNoLimit(io, a, path) orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.startsWith(u8, written, seeded));
+    const tail = written[seeded.len..];
+    try testing.expect(std.mem.startsWith(u8, tail, "\n# 20"));
+    try testing.expect(std.mem.endsWith(u8, tail, " · /work/b\n+new prompt\n+second line\n"));
+    const marker = std.mem.indexOf(u8, tail, " · /work/b\n").?;
+    const header = tail["\n# ".len..marker];
+    try testing.expectEqual(@as(usize, 26), header.len);
+    try testing.expectEqual(@as(u8, '-'), header[4]);
+    try testing.expectEqual(@as(u8, '-'), header[7]);
+    try testing.expectEqual(@as(u8, ' '), header[10]);
+    try testing.expectEqual(@as(u8, ':'), header[13]);
+    try testing.expectEqual(@as(u8, ':'), header[16]);
+    try testing.expectEqual(@as(u8, '.'), header[19]);
+
+    var elsewhere = try History.initPersistentAt(io, testing.allocator, path, "/work/c");
+    defer elsewhere.deinit();
+    try testing.expectEqual(@as(usize, 4), elsewhere.len());
+    try testing.expectEqualStrings("from a\nsecond line", elsewhere.entry(0));
+    try testing.expectEqualStrings("new prompt\nsecond line", elsewhere.entry(3));
+
+    var here_a = try History.initPersistentAt(io, testing.allocator, path, "/work/a");
+    defer here_a.deinit();
+    try testing.expectEqualStrings("from b", here_a.entry(0));
+    try testing.expectEqualStrings("from b 2", here_a.entry(1));
+    try testing.expectEqualStrings("new prompt\nsecond line", here_a.entry(2));
+    try testing.expectEqualStrings("from a\nsecond line", here_a.entry(3));
+}
+
 test "bracketed paste parser handles split markers and sanitizes normalization" {
     var parser = KeyParser{};
+    defer parser.deinit();
     parser.feed("abc\x1b[20");
     try testing.expectEqualStrings("abc", blk: {
         for (0..3) |_| try testing.expect(parser.next(false) != null);
@@ -3907,30 +4184,76 @@ test "bracketed paste parser handles split markers and sanitizes normalization" 
     defer testing.allocator.free(norm);
     try testing.expectEqualStrings("line1 line2", norm);
 
-    // Oversized pastes are bounded and flagged.
+    // Large pastes are kept whole (no 16 KiB truncation).
     var big = std.ArrayList(u8).empty;
     defer big.deinit(testing.allocator);
     try big.appendSlice(testing.allocator, "\x1b[200~");
     try big.appendNTimes(testing.allocator, 'x', KeyParser.MAX_PASTE_BYTES + 100);
     try big.appendSlice(testing.allocator, "\x1b[201~");
     parser.feed(big.items);
-    const truncated = parser.next(false).?;
-    try testing.expect(truncated == .paste);
-    try testing.expect(truncated.paste.truncated);
-    try testing.expectEqual(KeyParser.MAX_PASTE_BYTES, truncated.paste.text.len);
+    const full = parser.next(false).?;
+    try testing.expect(full == .paste);
+    try testing.expect(!full.paste.truncated);
+    try testing.expectEqual(KeyParser.MAX_PASTE_BYTES + 100, full.paste.text.len);
 
-    // A paste larger than the fixed parse window still parses from its start marker.
+    // Very large pastes split across feeds still parse from the start marker and keep trailing keys.
     var huge = std.ArrayList(u8).empty;
     defer huge.deinit(testing.allocator);
     try huge.appendSlice(testing.allocator, "\x1b[200~");
     try huge.appendNTimes(testing.allocator, 'y', KeyParser.MAX_PASTE_BYTES + 20000);
     try huge.appendSlice(testing.allocator, "\x1b[201~Z");
-    parser.feed(huge.items);
+    var off: usize = 0;
+    while (off < huge.items.len) {
+        const chunk_end = @min(off + 333, huge.items.len);
+        parser.feed(huge.items[off..chunk_end]);
+        off = chunk_end;
+    }
     const huge_paste = parser.next(false).?;
     try testing.expect(huge_paste == .paste);
-    try testing.expect(huge_paste.paste.truncated);
-    try testing.expectEqual(KeyParser.MAX_PASTE_BYTES, huge_paste.paste.text.len);
+    try testing.expect(!huge_paste.paste.truncated);
+    try testing.expectEqual(KeyParser.MAX_PASTE_BYTES + 20000, huge_paste.paste.text.len);
     try testing.expectEqual(Key{ .char = 'Z' }, parser.next(false).?);
+}
+
+test "large pasted text uses FreeHand placeholders and expands on submit" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var editor = LineEditor{};
+    defer editor.deinit(a);
+    var menu = Menu{};
+
+    try editor.paste(a, "alpha\r\nbeta");
+    try testing.expectEqualStrings("alpha beta", editor.text.items);
+    editor.clear();
+
+    var lines = std.ArrayList(u8).empty;
+    defer lines.deinit(a);
+    for (0..21) |i| {
+        try lines.appendSlice(a, try std.fmt.allocPrint(a, "line {d}\n", .{i + 1}));
+    }
+    try editor.paste(a, lines.items);
+    try testing.expectEqualStrings("[Pasted text #1 +21 lines] ", editor.text.items);
+
+    const single_long = try a.alloc(u8, 1501);
+    @memset(single_long, 'z');
+    try editor.paste(a, single_long);
+    try testing.expectEqualStrings("[Pasted text #1 +21 lines] [Pasted text #2 +1 lines] ", editor.text.items);
+
+    const expanded = try editor.expandPastes(a, editor.text.items);
+    try testing.expect(std.mem.startsWith(u8, expanded, lines.items));
+    try testing.expect(std.mem.indexOf(u8, expanded, "[Pasted text #") == null);
+    try testing.expect(std.mem.indexOf(u8, expanded, "zzzz") != null);
+
+    // Backspace removes the trailing space first, then the placeholder token as one unit.
+    _ = handleKey(testing.io, a, &editor, &menu, .backspace);
+    try testing.expectEqualStrings("[Pasted text #1 +21 lines] [Pasted text #2 +1 lines]", editor.text.items);
+    _ = handleKey(testing.io, a, &editor, &menu, .backspace);
+    try testing.expectEqualStrings("[Pasted text #1 +21 lines] ", editor.text.items);
+    // Delete from inside a placeholder removes the whole token too.
+    editor.cursor = 5;
+    _ = handleKey(testing.io, a, &editor, &menu, .delete);
+    try testing.expectEqualStrings(" ", editor.text.items);
 }
 
 test "frame layout uses CJK cell widths and caps input length" {
@@ -4639,6 +4962,7 @@ test "mention menu only opens for an @ word and renders paths/folders safely" {
 
 test "key parser matches reference newline, word motion, alt and OSC sequences" {
     var p = KeyParser{};
+    defer p.deinit();
     p.feed("a\r");
     try testing.expectEqual(Key{ .char = 'a' }, p.next(false).?);
     try testing.expectEqual(Key.enter, p.next(false).?);
@@ -4924,6 +5248,7 @@ test "key parser and idle composer handle Ctrl-V clipboard image paste" {
     defer arena.deinit();
     const a = arena.allocator();
     var parser = KeyParser{};
+    defer parser.deinit();
     parser.feed("\x16");
     const parsed = parser.next(false) orelse return error.TestUnexpectedResult;
     try testing.expect(parsed == .ctrl_v);

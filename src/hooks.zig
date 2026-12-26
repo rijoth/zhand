@@ -175,4 +175,56 @@ pub const SessionHooks = struct {
         });
         _ = runEvent(self.io, self.a, "post_bash", p, self.cwd, false);
     }
+
+    /// Observes a completed agent outcome (`replied`, `done`, `error`, a stop condition, or
+    /// `context_full`). Interrupted/crashed turns are not reported here, matching reference.
+    pub fn postTurn(self: SessionHooks, status: []const u8, elapsed_s: f64) void {
+        const p = self.payload(&.{
+            .{ .key = "status", .value = JS.str(status) },
+            .{ .key = "elapsed_s", .value = .{ .float = JS.round(elapsed_s, 1) } },
+        });
+        _ = runEvent(self.io, self.a, "post_turn", p, self.cwd, false);
+    }
 };
+
+const testing = std.testing;
+
+test "post_turn hook receives session, cwd, status and rounded elapsed_s" {
+    const io = testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const old_home = env.test_home_override;
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-hooks-home-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    defer fsutil.removeTree(io, home);
+    env.test_home_override = home;
+    defer env.test_home_override = old_home;
+    fsutil.makePath(io, home);
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-hooks-work-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    defer fsutil.removeTree(io, root);
+    fsutil.makePath(io, root);
+    const log = try std.fmt.allocPrint(a, "{s}/turns.jsonl", .{root});
+
+    var cfg = JS.obj();
+    var hooks_j = JS.obj();
+    var list = JS.arr(a);
+    var hook_obj = JS.obj();
+    try JS.putStr(a, &hook_obj, "command", try std.fmt.allocPrint(a, "cat >> '{s}'", .{log}));
+    try JS.putInt(a, &hook_obj, "timeout_s", 5);
+    try list.array.append(hook_obj);
+    try JS.put(a, &hooks_j, "post_turn", list);
+    try JS.put(a, &cfg, "hooks", hooks_j);
+    _ = try fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg);
+
+    const session_dir = try std.fmt.allocPrint(a, "/tmp/zhand-hooks-sessions/sess-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    const sh = SessionHooks.attach(io, a, session_dir, root);
+    sh.postTurn("replied", 1.26);
+
+    const raw = fsutil.readFile(io, a, log, 8192) orelse return error.TestUnexpectedResult;
+    const parsed = try JS.parse(a, std.mem.trim(u8, raw, " \t\r\n"));
+    try testing.expectEqualStrings("post_turn", JS.string(parsed, "event") orelse "");
+    try testing.expectEqualStrings(std.fs.path.basename(session_dir), JS.string(parsed, "session") orelse "");
+    try testing.expectEqualStrings(root, JS.string(parsed, "cwd") orelse "");
+    try testing.expectEqualStrings("replied", JS.string(parsed, "status") orelse "");
+    try testing.expectEqual(@as(f64, 1.3), JS.numberField(parsed, "elapsed_s").?);
+}

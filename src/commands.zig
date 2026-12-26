@@ -833,11 +833,13 @@ pub fn runTurnRole(io: Io, a: Allocator, args: []const []const u8) i32 {
     const parts_slice: []const J = if (parts_j == .array) parts_j.array.items else &.{};
     switch (agent.submitParts(message, parts_slice)) {
         .ok => |o| {
+            const elapsed_raw = core.now() - t0;
+            if (agent.hooks_obj) |h| h.postTurn(o.status, elapsed_raw);
             var f = JS.obj();
             JS.putStr(a, &f, "outcome", "ok") catch {};
             JS.putStr(a, &f, "status", o.status) catch {};
             JS.putStr(a, &f, "summary", o.summary) catch {};
-            JS.putFloat(a, &f, "elapsed_s", JS.round(core.now() - t0, 1)) catch {};
+            JS.putFloat(a, &f, "elapsed_s", JS.round(elapsed_raw, 1)) catch {};
             var notes_j = JS.arr(a);
             for (agent.notes.items) |n| notes_j.array.append(JS.str(n)) catch {};
             JS.put(a, &f, "notes", notes_j) catch {};

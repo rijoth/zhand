@@ -3220,3 +3220,321 @@ test "interactive TUI holds clipboard images pasted while busy until the next me
     try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "input_image") != null);
     try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[1], "data:image/png;base64,") != null);
 }
+
+test "interactive TUI persists and shares prompt history across folders" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-hist-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work_a = try std.fmt.allocPrint(a, "/tmp/zhand-conf-hist-a-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work_a);
+    const work_b = try std.fmt.allocPrint(a, "/tmp/zhand-conf-hist-b-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work_b);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work_a);
+    tk.fsutil.makePath(io, work_b);
+    const cwd_a = tk.fsutil.canonicalize(io, a, work_a);
+    const cwd_b = tk.fsutil.canonicalize(io, a, work_b);
+    const history_path = try std.fs.path.join(a, &.{ home, "history" });
+    const seeded = try std.fmt.allocPrint(a, "\n# 2026-01-02 03:04:05.000000 · /other/folder\n+shared elsewhere\n\n# 2026-01-02 03:04:06.000000 · {s}\n+from folder b\n", .{cwd_b});
+    try tk.fsutil.writeFile(io, a, history_path, seeded, null);
+
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+
+    var pty = try spawnPtyTui(a, home, work_a, &.{});
+    defer pty.cleanup();
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[A");
+    try ptyExpect(pty.master, &buf, a, "› from folder b", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x03");
+    try ptyExpect(pty.master, &buf, a, "Cleared", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty.master, "/status\r");
+    try ptyExpect(pty.master, &buf, a, "[harness] turn 0", mark, 5000);
+    ptySend(pty.master, "\x04");
+    var code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+
+    const written = tk.fsutil.readFileNoLimit(io, a, history_path) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.startsWith(u8, written, seeded));
+    const appended = written[seeded.len..];
+    try std.testing.expect(std.mem.startsWith(u8, appended, "\n# 20"));
+    const status_tail = try std.fmt.allocPrint(a, " · {s}\n+/status\n", .{cwd_a});
+    try std.testing.expect(std.mem.endsWith(u8, appended, status_tail));
+
+    // A second process in another folder loads the shared file with that folder's entries last.
+    var pty2 = try spawnPtyTui(a, home, work_b, &.{});
+    defer pty2.cleanup();
+    mark = buf.items.len;
+    try ptyExpect(pty2.master, &buf, a, "› ", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty2.master, "\x1b[A");
+    try ptyExpect(pty2.master, &buf, a, "› from folder b", mark, 3000);
+    mark = buf.items.len;
+    ptySend(pty2.master, "\x1b[A");
+    try ptyExpect(pty2.master, &buf, a, "› /status", mark, 3000);
+    ptySend(pty2.master, "\x03\x04");
+    code = try ptyWaitExit(pty2.pid, pty2.master, &buf, a, 5000);
+    pty2.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+}
+
+test "interactive TUI uses paste placeholders and colors diff tool output" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-diffpaste-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-diffpaste-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    var cmd_obj = JS.obj();
+    try JS.putStr(a, &cmd_obj, "command", "printf '%s\\n' 'diff --git a/x b/x' '--- a/x' '+++ b/x' '@@ -1 +1 @@' '-old' '+new' ' context'");
+    try JS.putStr(a, &cmd_obj, "description", "Print a diff");
+    const tool_call = try callSse(a, "bash", try JS.compact(a, cmd_obj), "call_diff");
+    const final_reply = try replySse(a, "diff shown");
+    const responses = [_][]const u8{ tool_call, final_reply };
+
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &responses, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTuiEnv(a, home, work, &.{}, &[_][2][]const u8{
+        .{ "COLORTERM", "truecolor" },
+        .{ "NO_COLOR", "" },
+    });
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    var paste_body: std.ArrayList(u8) = .empty;
+    defer paste_body.deinit(a);
+    for (0..21) |i| try paste_body.appendSlice(a, try std.fmt.allocPrint(a, "paste-line-{d:0>2}\n", .{i}));
+
+    // A 21-line bracketed paste collapses to a placeholder; Backspace twice removes the token
+    // whole (trailing space first), and a new paste gets the next number.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x1b[200~");
+    ptySend(pty.master, paste_body.items);
+    ptySend(pty.master, "\x1b[201~");
+    try ptyExpect(pty.master, &buf, a, "[Pasted text #1 +21 lines] ", mark, 5000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "paste-line-20") == null);
+    mark = buf.items.len;
+    ptySend(pty.master, "\x7f\x7f");
+    ptySend(pty.master, "\x1b[200~");
+    ptySend(pty.master, paste_body.items);
+    ptySend(pty.master, "\x1b[201~");
+    try ptyExpect(pty.master, &buf, a, "[Pasted text #2 +21 lines]", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "\r");
+    try ptyExpect(pty.master, &buf, a, "Print a diff", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "diff shown", mark, 10000);
+
+    // The model receives the expanded paste, never the placeholder token.
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "[Pasted text #") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "paste-line-00") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ctx.requests.items[0], "paste-line-20") != null);
+    const history_path = try std.fs.path.join(a, &.{ home, "history" });
+    const history_text = tk.fsutil.readFile(io, a, history_path, 65536) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, history_text, "+paste-line-20\n") != null);
+
+    // Ctrl-O expands the folded diff with header, hunk, addition and deletion colors.
+    mark = buf.items.len;
+    ptySend(pty.master, "\x0f");
+    try ptyExpect(pty.master, &buf, a, "\x1b[1mdiff --git a/x b/x", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "\x1b[38;2;110;139;255m@@ -1 +1 @@", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "\x1b[38;2;255;107;94m-old", mark, 5000);
+    try ptyExpect(pty.master, &buf, a, "\x1b[38;2;76;195;138m+new", mark, 5000);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 2), ctx.requests.items.len);
+}
+
+test "interactive TUI turn-end shows worked closure, 85% context warning and post_turn hook" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-turnend-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-turnend-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+    const hook_log = try std.fs.path.join(a, &.{ work, "post_turn.jsonl" });
+
+    const sse = try std.fmt.allocPrint(a, "{s}{s}", .{
+        try sseDeltaEvent(a, "status reply"),
+        try sseFinishEventsWithUsage(a, "status reply", 90000, 0, 5),
+    });
+    const responses = [_][]const u8{sse};
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = FakeServer{ .io = io, .a = std.testing.allocator, .responses = &responses, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, FakeServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    var cfg = JS.obj();
+    try JS.putStr(a, &cfg, "model", "fake-model");
+    try JS.putStr(a, &cfg, "api_base", api);
+    try JS.putStr(a, &cfg, "auth", "none");
+    try JS.putInt(a, &cfg, "context_window", 100000);
+    var hooks_j = JS.obj();
+    var list = JS.arr(a);
+    var hook_obj = JS.obj();
+    try JS.putStr(a, &hook_obj, "command", try std.fmt.allocPrint(a, "cat >> '{s}'", .{hook_log}));
+    try JS.putInt(a, &hook_obj, "timeout_s", 5);
+    try list.array.append(hook_obj);
+    try JS.put(a, &hooks_j, "post_turn", list);
+    try JS.put(a, &cfg, "hooks", hooks_j);
+    _ = try tk.fsutil.writeJson(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg);
+
+    var pty = try spawnPtyTuiEnv(a, home, work, &.{}, &[_][2][]const u8{
+        .{ "COLORTERM", "truecolor" },
+        .{ "NO_COLOR", "" },
+    });
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+
+    mark = buf.items.len;
+    ptySend(pty.master, "status turn\r");
+    try ptyExpect(pty.master, &buf, a, "status reply", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "Worked for", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "The context is 90% full.", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "/context lets you", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "do it.", mark, 10000);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "38;2;76;195;138") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf.items[mark..], "38;2;229;164;67") != null);
+    const turn_plain = try stripSgr(a, buf.items[mark..]);
+    try std.testing.expect(std.mem.indexOf(u8, turn_plain, "✓ Worked for") != null);
+
+    var names: std.ArrayList([]const u8) = .empty;
+    defer names.deinit(a);
+    try listSessionNames(a, io, home, &names);
+    try std.testing.expectEqual(@as(usize, 1), names.items.len);
+    const hook_raw = tk.fsutil.readFile(io, a, hook_log, 8192) orelse return error.TestUnexpectedResult;
+    const hook_nl = std.mem.indexOfScalar(u8, hook_raw, '\n') orelse hook_raw.len;
+    const hook_line = std.mem.trim(u8, hook_raw[0..hook_nl], " \t\r");
+    const hook_ev = try JS.parse(a, hook_line);
+    try std.testing.expectEqualStrings("post_turn", JS.string(hook_ev, "event") orelse "");
+    try std.testing.expectEqualStrings(names.items[0], JS.string(hook_ev, "session") orelse "");
+    try std.testing.expectEqualStrings(work, JS.string(hook_ev, "cwd") orelse "");
+    try std.testing.expectEqualStrings("replied", JS.string(hook_ev, "status") orelse "");
+    try std.testing.expect(JS.numberField(hook_ev, "elapsed_s") != null);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    try group.await(io);
+    group_done = true;
+    try std.testing.expectEqual(@as(usize, 1), ctx.requests.items.len);
+}
+
+test "interactive TUI interrupted turn shows the reference closure" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.testing.io;
+    const tk = @import("zhand");
+    const home = try std.fmt.allocPrint(a, "/tmp/zhand-conf-interrupt-home-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, home);
+    const work = try std.fmt.allocPrint(a, "/tmp/zhand-conf-interrupt-work-{s}", .{tk.core.randomHex(io, a, 6) catch "000000"});
+    defer tk.fsutil.removeTree(io, work);
+    tk.fsutil.makePath(io, home);
+    tk.fsutil.makePath(io, work);
+
+    const chunks = [_][]const u8{
+        try sseDeltaEvent(a, "partial"),
+        try sseDeltaEvent(a, " later"),
+    };
+    var addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var ctx = SlowSseServer{ .io = io, .a = std.testing.allocator, .chunks = &chunks, .delay_ms = 600, .requests = .empty, .srv = srv };
+    defer {
+        for (ctx.requests.items) |r| std.testing.allocator.free(r);
+        ctx.requests.deinit(std.testing.allocator);
+    }
+    var group: Io.Group = .init;
+    try group.concurrent(io, SlowSseServer.run, .{&ctx});
+    var group_done = false;
+    defer if (!group_done) {
+        _ = group.cancel(io);
+    };
+    const api = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/v1", .{srv.socket.address.getPort()});
+    const cfg = try std.fmt.allocPrint(a, "{{\"model\":\"fake-model\",\"api_base\":\"{s}\",\"auth\":\"none\"}}\n", .{api});
+    try tk.fsutil.writeFile(io, a, try std.fs.path.join(a, &.{ home, "config.json" }), cfg, null);
+
+    var pty = try spawnPtyTui(a, home, work, &.{});
+    defer pty.cleanup();
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var mark: usize = 0;
+    try ptyExpect(pty.master, &buf, a, "› ", mark, 5000);
+    mark = buf.items.len;
+    ptySend(pty.master, "go\r");
+    try ptyExpect(pty.master, &buf, a, "partial", mark, 10000);
+    ptySend(pty.master, "\x1b");
+    try ptyExpect(pty.master, &buf, a, "Interrupted · tell the model what to do instead", mark, 10000);
+    try ptyExpect(pty.master, &buf, a, "? for shortcuts", mark, 5000);
+    const interrupted_plain = try stripSgr(a, buf.items[mark..]);
+    try std.testing.expect(std.mem.indexOf(u8, interrupted_plain, "■ Interrupted · tell the model what to do instead") != null);
+
+    ptySend(pty.master, "/quit\r");
+    const code = try ptyWaitExit(pty.pid, pty.master, &buf, a, 5000);
+    pty.reaped = true;
+    try std.testing.expectEqual(@as(u8, 0), code);
+    _ = group.cancel(io);
+    group_done = true;
+}

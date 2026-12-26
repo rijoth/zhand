@@ -117,6 +117,28 @@ pub fn writeJson(io: Io, a: Allocator, path: []const u8, value: J) ![]u8 {
     return raw;
 }
 
+/// Appends raw bytes (creating parents and the file) with POSIX `O_APPEND` so concurrent
+/// processes don't overwrite each other's writes.
+pub fn appendBytes(io: Io, a: Allocator, path: []const u8, bytes: []const u8) void {
+    _ = a;
+    ensureParent(io, path) catch return;
+    if (@import("builtin").os.tag == .windows) {
+        const file = Io.Dir.cwd().createFile(io, path, .{ .read = true, .truncate = false }) catch return;
+        defer file.close(io);
+        const st = file.stat(io) catch return;
+        file.writePositionalAll(io, bytes, st.size) catch {};
+        return;
+    }
+    const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true, .CLOEXEC = true }, 0o666) catch return;
+    defer _ = std.c.close(fd);
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.c.write(fd, bytes.ptr + off, bytes.len - off);
+        if (n <= 0) return;
+        off += @intCast(n);
+    }
+}
+
 pub fn appendLine(io: Io, a: Allocator, path: []const u8, line: []const u8) void {
     _ = a;
     ensureParent(io, path) catch return;

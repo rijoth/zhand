@@ -55,6 +55,8 @@ Sessions live in `$FREEHAND_HOME` (default `~/.config/zhand`, falling back to a 
 `prompt.md`, `config.json`, `session.json`, `transcript.json`, `task.md`, `messages.json`, `snapshots.json`,
 `log/{journal.jsonl,harness.log,outputs/,result.md}`, `.state/{meta.json,transcript.last_good.json,session.lock}`,
 and the call trace beside the session in `trace/<id>/` (`blobs.jsonl`, `requests.jsonl`).
+Prompt history is shared across folders in `$FREEHAND_HOME/history` (FreeHand's `# time · folder` plus `+`-line format,
+with the current folder's entries last).
 Each session directory is named by its unique ID (`YYYYMMDD-HHMMSS-<6 hex>`, also stored in `session.json`):
 `/new` prints the ID it created, `zhand sessions list` shows IDs in the first column, `/session` prints the active
 session path, `zhand --resume <session_id>` jumps directly to a session (a unique prefix also works), and
@@ -103,7 +105,7 @@ Core runtime and persistence:
   response head, or stream unblocks immediately instead of waiting for the network timeout.
 - `bash` tool: `bash -lc` in configured workdir, own process group, timeout/cancel group kill, full output spooled under
   `log/outputs/tNNN_cK.txt`, head/tail 4 MB window, middle truncation in transcript, non-UTF-8 output decoded lossily
-  (`U+FFFD`, matching reference) before it enters the transcript/providers, shell environment policy filtering, pre/post hooks.
+  (`U+FFFD`, matching reference) before it enters the transcript/providers, shell environment policy filtering, and non-blocking `on_session_start`/`pre_bash`/`post_bash`/`post_turn` lifecycle hooks.
 - FreeHand-compatible session create/list/find/fork/delete/title, context block (environment, AGENTS/CLAUDE files, trust,
   skills, MCP note), compaction (prepare/split/summarize/validate/archive), call trace writer/reader/verify,
   Markdown/HTML export (Markdown byte-matches all reference legacy fixtures, including truncated legacy tool arguments,
@@ -120,9 +122,10 @@ Interfaces and tools:
 - Inline interactive terminal session (functional streaming loop with raw-mode input when on a TTY): first-run
   project trust yes/no prompt before a new session in an untrusted folder (saves the answer, Esc backs out without
   creating a session, resumed sessions skip it), bounded prompt
-  history and reference filterable Ctrl-R history picker, UTF-8/CJK cell-width wrapped multiline editing (Alt/Ctrl/Shift-Enter
+  history persisted and shared across folders in `$FREEHAND_HOME/history`, and reference filterable Ctrl-R history picker, UTF-8/CJK cell-width wrapped multiline editing (Alt/Ctrl/Shift-Enter
   or Ctrl-J new lines, backslash-Enter continuation, word/line motions, Ctrl-A/E/B/F/H/K/U/W, Alt-Backspace, Home/End),
-  bracketed paste, reference-style
+  bracketed paste (large pastes collapse into `[Pasted text #N +M lines]` placeholders expanded on submit),
+  reference-style
   streaming Markdown replies (`●` blocks with the reference palette, headings, lists, tables, quotes and wrapping) and
   reasoning summaries (when a model exposes reasoning, each step renders as a collapsible `◇ Thinking` block: the default
   `show_thinking=titles` commits a collapsed dim-italic `◇ Thinking (ctrl+o to expand)` line, and Ctrl-O toggles the dim
@@ -131,12 +134,14 @@ Interfaces and tools:
   that expose no reasoning render nothing),
   folded/sanitized tool previews (`$ Bash(arg)` header with bold name, dim arg and status color amber running /
   green success / red failure, or `●`/`✓`/`✗` status glyphs under NO_COLOR; results start on the line below with
-  `  ⎿  ` and dim text, show the first line plus `… (+N lines, ctrl+o to expand)` when truncated, and prepend `exit N`
-  in red on failure; while a bash command runs, the last four non-empty output lines stream live dimmed under the
+  `  ⎿  ` and dim text, show the first line plus `… (+N lines, ctrl+o to expand)` when truncated, color git-style
+  diffs (bold headers, green additions, red deletions, accent hunks), and prepend `exit N` in red on failure; while
+  a bash command runs, the last four non-empty output lines stream live dimmed under the
   active tool line, refreshed every 80 ms and cleared when it finishes),
   a live activity line for the running phase (Thinking… / Writing… / Running…) with the amber pulsing `◇ ◈ ◆ ◈`
   glyph (250 ms per frame, `status_pulse` config on by default; `false` keeps a static `◇`) followed by the label and
   the dim elapsed/token/interrupt group (the pulse stays glyph-based under NO_COLOR),
+  turn-end status closures (`✓ Worked for Xs`, `■ Interrupted · tell the model what to do instead`, `✗ …` errors and the `context_full` `/context`/`/new`/`/model` hint) with a warn-colored 85%-context warning, and a non-blocking `post_turn` hook after completed outcomes,
   strict message-stream grid (bullets/glyphs at column 0, all text at column 2, wrapped continuations at column 2,
   wrap width `terminal width - 2 - right margin`, and result continuations at column 5; `> ` user prompts, `● `
   assistant replies, `$ ` tool calls, `◇ ` reasoning and `· ` notices; exactly one blank line between blocks and none
@@ -233,7 +238,8 @@ These items are proposed or deferred in the plan and are **not** claimed as pari
 - Vendor-specific team/chat adapters are deferred; the generic signed webhook adapter and workflow engine are provided.
 - Full-screen TUI canvas/widget parity with the reference `src/tui`: the Phase 10D inline editor, reference keyboard shortcuts and
   app key handling (multiline editing, word/line motions, filterable Ctrl-R history, boxed input, `?` help, Alt-P,
-  Ctrl-O/G/L/Z, Esc clear/rewind, double Ctrl-C, `!`/`!!` shell), CJK cell layout, bracketed paste, Markdown/tool
+  Ctrl-O/G/L/Z, Esc clear/rewind, double Ctrl-C, `!`/`!!` shell), CJK cell layout, bracketed paste with large-paste
+  placeholders, Markdown/tool
   rendering, left-gutter transcript framing and composer spacing, pickers (including filterable `/model`/Alt-P search and typed custom models), image attachments (including Ctrl-V clipboard images while idle or during a turn), `/copy` replies/code/images, snapshot/rewind/branch/auth commands, `/context`, `/export`, `/rename`, `/usage`, `/theme`, `/mcp`, `/skills`, `/fork`, `/race` review, `@` file/folder
   completion, and the full-screen in-place live region (persistent boxed input/status bar plus the pending reply
   preview above the input during turns, including a live raw-mode composer and queued-message delivery/up-take at

@@ -295,6 +295,7 @@ const TurnInput = struct {
         self.deferred.deinit(ca);
         self.flash.deinit(ca);
         self.draft.deinit(ca);
+        self.parser.deinit();
         self.editor.deinit(ca);
     }
 
@@ -684,6 +685,65 @@ const TuiCtx = struct {
         defer ca.free(line);
         const one = [_][]const u8{line};
         self.emitBlockAnsi(false, &one);
+    }
+
+    fn emitMarkedBlock(self: *TuiCtx, mark: []const u8, text: []const u8, mark_style: tui_render.Style, text_style: tui_render.Style) void {
+        const cols = if (self.cols >= 20) self.cols else @max(tui_input.terminalWidth(), 20);
+        const lines = tui_render.renderTurnStatusLines(self.a, mark, text, mark_style, text_style, cols, self.theme, MAX_TUI_BLOCK_BYTES) catch return;
+        defer tui_render.freeLines(self.a, lines);
+        if (lines.len == 0) return;
+        self.emitBlockAnsi(true, lines);
+        self.in_reply = false;
+        self.clearTool();
+    }
+
+    /// Turn-end closure matching reference `App::turn_end`: success elapsed, interrupted, the
+    /// context-full recovery hint, or an error status and summary.
+    fn emitTurnEndStatus(self: *TuiCtx, status: []const u8, summary: []const u8, elapsed: f64) void {
+        const dim = tui_render.Style{ .fg = .{ .role = .dim } };
+        const ok = tui_render.Style{ .fg = .{ .role = .ok } };
+        const err = tui_render.Style{ .fg = .{ .role = .err } };
+        if (std.mem.eql(u8, status, "replied") or std.mem.eql(u8, status, "done")) {
+            const dur = fmtDuration(self.a, elapsed) catch "0s";
+            defer self.a.free(dur);
+            const text = std.fmt.allocPrint(self.a, "Worked for {s}", .{dur}) catch return;
+            defer self.a.free(text);
+            self.emitMarkedBlock("✓", text, ok, dim);
+        } else if (std.mem.eql(u8, status, "interrupted")) {
+            self.emitMarkedBlock("■", "Interrupted · tell the model what to do instead", err, dim);
+        } else if (std.mem.eql(u8, status, "context_full")) {
+            const text = std.fmt.allocPrint(self.a, "The conversation no longer fits: {s}. /context opens the transcript so you can cut it down, /new starts a fresh session, /model can switch to a model with a larger window.", .{summary}) catch return;
+            defer self.a.free(text);
+            self.emitMarkedBlock("✗", text, err, err);
+        } else {
+            const text = if (summary.len == 0)
+                self.a.dupe(u8, status) catch return
+            else
+                std.fmt.allocPrint(self.a, "{s}: {s}", .{ status, summary }) catch return;
+            defer self.a.free(text);
+            self.emitMarkedBlock("✗", text, err, err);
+        }
+    }
+
+    /// Warn when the last request filled at least 85% of the configured context window.
+    fn emitContextWarning(self: *TuiCtx) void {
+        const ag = self.agent orelse return;
+        const window = ag.cfg.number("context_window") orelse return;
+        if (!(window > 0)) return;
+        const used = JS.numberField(ag.meta, "last_context_tokens") orelse return;
+        if (used < 0.85 * window) return;
+        const pct = 100.0 * used / window;
+        const text = std.fmt.allocPrint(self.a, "The context is {d:.0}% full. The model sees this too and can trim its transcript; /context lets you do it.", .{pct}) catch return;
+        defer self.a.free(text);
+        const cols = if (self.cols >= 20) self.cols else @max(tui_input.terminalWidth(), 20);
+        const lines = tui_render.renderNoticeLines(self.a, text, .{ .fg = .{ .role = .warn } }, cols, self.theme, MAX_TUI_BLOCK_BYTES) catch return;
+        defer tui_render.freeLines(self.a, lines);
+        if (lines.len > 0) self.emitBlockAnsi(true, lines);
+    }
+
+    fn emitTurnEnd(self: *TuiCtx, status: []const u8, summary: []const u8, elapsed: f64) void {
+        self.emitTurnEndStatus(status, summary, elapsed);
+        if (!std.mem.eql(u8, status, "context_full")) self.emitContextWarning();
     }
 
     fn discardDrafts(self: *TuiCtx) void {
@@ -1281,14 +1341,20 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
                     .submit => {
                         const raw_text = ti.editor.text.items;
                         const trimmed = std.mem.trim(u8, raw_text, " \t\r\n");
+                        const expanded = ti.editor.expandPastes(ti.alloc, raw_text) catch null;
+                        defer if (expanded) |e| ti.alloc.free(e);
+                        const submitted_raw = expanded orelse raw_text;
+                        const submitted_trimmed = std.mem.trim(u8, submitted_raw, " \t\r\n");
                         if (trimmed.len == 0) {
                             // Nothing to queue.
                         } else if (raw_text.len > 0 and !std.ascii.isWhitespace(raw_text[0]) and trimmed[0] == '/' and handleBusyCommand(tc, ti, trimmed)) {
+                            ti.history.add(submitted_raw) catch {};
                             ti.editor.clear();
                             ti.menu.close();
                             ti.nav_at = ti.history.len();
                         } else if (raw_text.len > 0 and !std.ascii.isWhitespace(raw_text[0]) and trimmed[0] == '/' and ti.appendDeferredLocked(trimmed)) {
                             // A command that needs the idle session runs as soon as this turn ends.
+                            ti.history.add(submitted_raw) catch {};
                             ti.editor.clear();
                             ti.menu.close();
                             ti.nav_at = ti.history.len();
@@ -1302,8 +1368,9 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
                             ti.setFlash(msg, 3.0);
                             ti.menu.close();
                         } else if (ti.appendQueuedLocked(trimmed)) {
+                            ti.history.add(submitted_raw) catch {};
                             const empty_images = JS.arr(std.heap.c_allocator);
-                            ti.agent.queueMessage(trimmed, empty_images);
+                            ti.agent.queueMessage(submitted_trimmed, empty_images);
                             ti.editor.clear();
                             ti.menu.close();
                             ti.nav_at = ti.history.len();
@@ -1314,7 +1381,10 @@ fn turnInputMain(tc: *TuiCtx, ti: *TurnInput) void {
                     .retrieve_queued => {
                         if (ti.queued.items.len > 0) {
                             const last = ti.queued.items[ti.queued.items.len - 1];
-                            if (ti.agent.unqueueMessage(last)) {
+                            const expanded_last = ti.editor.expandPastes(ti.alloc, last) catch null;
+                            defer if (expanded_last) |e| ti.alloc.free(e);
+                            const pending_text = std.mem.trim(u8, expanded_last orelse last, " \t\r\n");
+                            if (ti.agent.unqueueMessage(pending_text)) {
                                 const idx = ti.queued.items.len - 1;
                                 const removed = ti.queued.items[idx];
                                 ti.queued.shrinkRetainingCapacity(idx);
@@ -2201,7 +2271,7 @@ fn replayEntry(tctx: *TuiCtx, e: export_mod.Entry) void {
             const note = export_mod.compactionNote(a, d) catch return;
             replayNotice(tctx, note);
         },
-        .interrupt => replayNotice(tctx, "Interrupted"),
+        .interrupt => tctx.emitTurnEndStatus("interrupted", "", 0.0),
         .shared, .refusal => {},
     }
 }
@@ -3555,13 +3625,17 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
     printStartupHeader(io, a, &agent, cwd, tctx.theme);
     replayHistory(&tctx, session_dir);
 
-    var history = tui_input.History.init(a);
+    // The live composer thread also remembers sent prompts, so keep history on the
+    // thread-safe allocator while the agent's main arena is active.
+    var history = tui_input.History.initPersistent(io, std.heap.c_allocator, cwd) catch tui_input.History.init(std.heap.c_allocator);
     defer history.deinit();
     var file_index = tui_input.FileIndex.init(io, a, agent.cfg.text("workdir") orelse cwd);
     defer file_index.deinit();
     var attachments: std.ArrayList(Attachment) = .empty;
     defer attachments.deinit(a);
     var prefill: ?[]const u8 = null;
+    var prefill_pastes: std.ArrayList([]const u8) = .empty;
+    defer prefill_pastes.deinit(a);
     var ui = UiCtx{
         .io = io,
         .a = a,
@@ -3592,6 +3666,8 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 std.fmt.allocPrint(a, "› [{d} image{s}] ", .{ attachments.items.len, if (attachments.items.len == 1) "" else "s" }) catch "› ";
             const initial = prefill orelse "";
             prefill = null;
+            const initial_pastes = prefill_pastes.items;
+            prefill_pastes.clearRetainingCapacity();
             const status = statusFromAgent(&agent, cwd);
             switch (tui_input.readLineEventStyled(io, a, prompt, &history, true, initial, .{
                 .theme = tctx.theme,
@@ -3601,6 +3677,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 .thought = tctx.thoughtView(),
                 .focused = tctx.terminal_focused,
                 .paste_image = .{ .ctx = &paste_ctx, .paste = pasteImageCallback },
+                .initial_pastes = initial_pastes,
             })) {
                 .eof => {
                     writeOut(io, "\n");
@@ -3660,7 +3737,9 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         turn_input.next_image_id = ui.next_image_id;
         tctx.turn_input = &turn_input;
         tctx.startTurnInput(&turn_input);
+        var turn_started = core.now();
         var res = agent.submitParts(final_message, parts);
+        var outcome_elapsed: f64 = 0;
         // Messages queued after the model's last step become the next turn, like reference
         // Worker Followup. Stop and join the input thread at each turn boundary so the
         // pending set is stable; restart it when a follow-up turn begins.
@@ -3669,6 +3748,8 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 .ok => |outcome| outcome,
                 .stop => break,
             };
+            outcome_elapsed = @max(core.now() - turn_started, 0.0);
+            if (agent.hooks_obj) |h| h.postTurn(o.status, outcome_elapsed);
             const done = std.mem.eql(u8, o.status, "replied") or std.mem.eql(u8, o.status, "done");
             if (!done) break;
             tctx.stopTurnInput(&turn_input);
@@ -3681,6 +3762,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 tctx.outputWholeReplyLocked(o.summary);
                 tctx.unlockUi();
             }
+            tctx.emitTurnEnd(o.status, o.summary, outcome_elapsed);
             tctx.paintLive();
             var joined: std.ArrayList(u8) = .empty;
             defer joined.deinit(a);
@@ -3696,6 +3778,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
             tctx.ringTurnEndBell();
             tctx.beginTurn(model_name, effort_name);
             tctx.startTurnInput(&turn_input);
+            turn_started = core.now();
             res = agent.submitParts(joined.items, &.{});
         }
         tctx.stopTurnInput(&turn_input);
@@ -3712,6 +3795,12 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         }
         if (draft_copy) |draft| {
             if (!rewind_after) ui.adoptTurnImages(&turn_input, draft);
+            if (std.mem.indexOf(u8, draft, "[Pasted text #") != null) {
+                for (turn_input.editor.pastes.items) |body| {
+                    const copy = a.dupe(u8, body) catch continue;
+                    prefill_pastes.append(a, copy) catch {};
+                }
+            }
         }
         turn_input.deinit();
         tctx.flushAll();
@@ -3742,34 +3831,25 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
                 .err => {},
             }
         }
+        const final_elapsed = @max(core.now() - turn_started, 0.0);
         switch (res) {
             .ok => |o| {
                 const done = std.mem.eql(u8, o.status, "replied") or std.mem.eql(u8, o.status, "done");
-                if (!done) {
-                    tctx.endLive();
-                    writeOut(io, "\n[");
-                    writeSanitized(io, a, true, o.status, 128);
-                    writeOut(io, "] ");
-                    writeSanitizedLine(io, a, true, o.summary, 8192);
-                } else if (!tctx.streamed_any) {
-                    tctx.outputWholeReply(o.summary);
-                    tctx.endLive();
-                }
+                if (done and !tctx.streamed_any) tctx.outputWholeReply(o.summary);
+                tctx.emitTurnEnd(o.status, o.summary, outcome_elapsed);
             },
             .stop => |st| {
-                tctx.endLive();
                 switch (st) {
                     .cancelled => {
-                        writeOut(io, "\n[interrupted]\n");
                         agent.interrupted();
+                        tctx.emitTurnEnd("interrupted", "", final_elapsed);
                     },
                     .model => |err| {
-                        const msg = agent.failureText(err);
-                        writeSanitizedLine(io, a, false, msg, 8192);
+                        tctx.emitTurnEnd("error", agent.failureText(err), final_elapsed);
                     },
                     .need_login => |m| {
-                        writeSanitizedLine(io, a, false, m, 8192);
-                        writeOut(io, "Use /login in this session (or run `zhand login`).\n");
+                        tctx.emitTurnEnd("error", m, final_elapsed);
+                        tctx.commitNotice("Use /login in this session (or run `zhand login`).");
                     },
                 }
             },
@@ -3777,6 +3857,7 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         tctx.endLive();
         tctx.ringTurnEndBell();
         if (rewind_after) {
+            prefill_pastes.clearRetainingCapacity();
             rewindLastTurn(&ui);
             continue;
         }
@@ -3802,10 +3883,14 @@ pub fn run(io: Io, a: Allocator, args: runargs.RunArgs) i32 {
         if (returned_text) |rt| {
             if (draft_copy) |d| {
                 prefill = std.fmt.allocPrint(a, "{s}\n\n{s}", .{ rt, d }) catch rt;
-            } else prefill = rt;
+            } else {
+                prefill_pastes.clearRetainingCapacity();
+                prefill = rt;
+            }
         } else if (draft_copy) |d| {
             prefill = d;
         } else if (deferred_unhandled) |t| {
+            prefill_pastes.clearRetainingCapacity();
             prefill = t;
         }
     }
@@ -4396,6 +4481,110 @@ test "session saved summary names the active session id" {
     const a = arena.allocator();
     const line = try sessionSavedText(a, "/tmp/freehand/sessions/20261220-124957-a77cfb");
     try std.testing.expectEqualStrings("Session saved · zhand -c resumes it here (or --resume 20261220-124957-a77cfb)", line);
+}
+
+test "turn-end status emits worked, interrupted, context_full, error and 85% warning" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.fmt.allocPrint(a, "/tmp/zhand-tui-status-{s}", .{core.randomHex(io, a, 6) catch "000000"});
+    defer fsutil.removeTree(io, root);
+    fsutil.makePath(io, root);
+    var ag = try agent_mod.Agent.init(io, a, root);
+    try ag.cfg.set("context_window", JS.int(100000));
+    try JS.putInt(a, &ag.meta, "last_context_tokens", 40000);
+    var tctx = TuiCtx.init(io, a);
+    defer {
+        tctx.live_active = false;
+        tctx.deinit();
+    }
+    tctx.agent = &ag;
+    tctx.live_active = true;
+    tctx.cols = 300;
+    tctx.theme = .{ .mode = .true_color, .dark = true };
+    tctx.printed = true;
+    tctx.last_line_blank = false;
+
+    const TestPlain = struct {
+        fn joined(alloc: Allocator, tc: *TuiCtx) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (tc.commit_lines.items, 0..) |line, i| {
+                if (i > 0) try out.append(alloc, '\n');
+                const clean = try tui_render.sanitize(alloc, line, 4096);
+                defer alloc.free(clean);
+                try out.appendSlice(alloc, clean);
+            }
+            return out.toOwnedSlice(alloc);
+        }
+        fn rawJoined(alloc: Allocator, tc: *TuiCtx) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (tc.commit_lines.items) |line| try out.appendSlice(alloc, line);
+            return out.toOwnedSlice(alloc);
+        }
+    };
+
+    // Success closure: green ✓, dim elapsed text, no warning below 85%.
+    tctx.emitTurnEnd("replied", "", 12.0);
+    {
+        const plain = try TestPlain.joined(a, &tctx);
+        try testing.expect(std.mem.indexOf(u8, plain, "✓ Worked for 12s") != null);
+        try testing.expect(std.mem.indexOf(u8, plain, "The context is") == null);
+        const raw = try TestPlain.rawJoined(a, &tctx);
+        try testing.expect(std.mem.indexOf(u8, raw, "38;2;76;195;138") != null);
+    }
+    tctx.freeCommits();
+    tctx.printed = true;
+    tctx.last_line_blank = false;
+
+    // 85% threshold warns after the closure with the reference text and warn role.
+    try JS.putInt(a, &ag.meta, "last_context_tokens", 85000);
+    tctx.emitTurnEnd("done", "", 2.0);
+    {
+        const plain = try TestPlain.joined(a, &tctx);
+        try testing.expect(std.mem.indexOf(u8, plain, "✓ Worked for 2s") != null);
+        try testing.expect(std.mem.indexOf(u8, plain, "The context is 85% full.") != null);
+        try testing.expect(std.mem.indexOf(u8, plain, "/context lets you do it.") != null);
+        const raw = try TestPlain.rawJoined(a, &tctx);
+        try testing.expect(std.mem.indexOf(u8, raw, "38;2;229;164;67") != null);
+    }
+    tctx.freeCommits();
+    tctx.printed = true;
+    tctx.last_line_blank = false;
+
+    // Interrupted closure uses a red ■ and dim instruction.
+    tctx.emitTurnEndStatus("interrupted", "", 1.0);
+    {
+        const plain = try TestPlain.joined(a, &tctx);
+        try testing.expect(std.mem.indexOf(u8, plain, "■ Interrupted · tell the model what to do instead") != null);
+        const raw = try TestPlain.rawJoined(a, &tctx);
+        try testing.expect(std.mem.indexOf(u8, raw, "38;2;255;107;94") != null);
+        try testing.expect(std.mem.indexOf(u8, raw, "38;2;162;167;175") != null);
+    }
+    tctx.freeCommits();
+    tctx.printed = true;
+    tctx.last_line_blank = false;
+
+    // context_full points at /context, /new and /model and skips the 85% warning.
+    tctx.emitTurnEnd("context_full", "the context no longer fits the model's window", 1.0);
+    {
+        const plain = try TestPlain.joined(a, &tctx);
+        try testing.expect(std.mem.indexOf(u8, plain, "✗ The conversation no longer fits: the context no longer fits the model's window.") != null);
+        try testing.expect(std.mem.indexOf(u8, plain, "/context opens the transcript") != null);
+        try testing.expect(std.mem.indexOf(u8, plain, "/new starts a fresh session") != null);
+        try testing.expect(std.mem.indexOf(u8, plain, "/model can switch to a model with a larger window.") != null);
+        try testing.expect(std.mem.indexOf(u8, plain, "The context is") == null);
+    }
+    tctx.freeCommits();
+    tctx.printed = true;
+    tctx.last_line_blank = false;
+
+    // Other statuses show status: summary in the error role.
+    tctx.emitTurnEnd("stopped_max_turns", "max_turns=3 reached", 1.0);
+    {
+        const plain = try TestPlain.joined(a, &tctx);
+        try testing.expect(std.mem.indexOf(u8, plain, "✗ stopped_max_turns: max_turns=3 reached") != null);
+    }
 }
 
 test "copy helpers find the last code block and transcript image" {
